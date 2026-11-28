@@ -10,6 +10,7 @@
 // without them falls back to the built-in defaults below, never an error.
 use crate::app::Threadbear;
 use crate::{call, icons};
+use gpui_kit::component::Sizable as _;
 use gpui_kit::prelude::*;
 use gpui_kit::*;
 use serde_json::{json, Value};
