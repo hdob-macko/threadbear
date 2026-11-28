@@ -11,6 +11,7 @@
 // to a test counts, though it changes nothing that runs), and a tree whose
 // release crashed at startup isn't tried again until main changes.
 import { execFile, spawn, spawnSync } from 'node:child_process';
+import { hwtSkipFollowChecks } from './hwt/follow-checks.ts'; // hwt:
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -854,7 +855,7 @@ export class RunnerUpdater {
       log.info('building a release of main', { commit: main.short, subject: main.subject, ...(passed ? { checksLeftOut: passed } : {}) });
       await Promise.resolve().then(() => this.deps.beforeBuild?.()).catch((e: unknown) => log.warn('could not free disk before the build', { error: String(e) }));
       if (this.stopped) return decision;
-      let result = await (this.deps.deploy ?? runDeploy)(path.join(dir, release.prefix), home, updateLogPath(home), release.checkout, { skipChecks: Boolean(passed) });
+      let result = await (this.deps.deploy ?? runDeploy)(path.join(dir, release.prefix), home, updateLogPath(home), release.checkout, { skipChecks: Boolean(passed) || hwtSkipFollowChecks(home) }); // hwt: skip the full suite on follow-main (runner.json hwt.followMainChecks)
       if (this.stopped) return decision;
       // Counted per build tree, as failedAlready keys a failure, so a commit
       // that only fixes a test starts its own count (Codex, 9 Nov).
