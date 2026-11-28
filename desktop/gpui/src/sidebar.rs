@@ -1997,6 +1997,7 @@ impl Threadbear {
     /// The projects' icons, for the tiles: on connect and whenever a
     /// project changes (`projects.updated`).
     pub(crate) fn load_projects(&mut self, cx: &mut Context<Self>) {
+        crate::hwt_task_icons::load(self.client.clone(), cx); // hwt:
         let client = self.client.clone();
         cx.spawn(async move |this, cx| {
             if let Ok(v) = call(client, "projects.list", json!({ "archived": true })).await {
@@ -3808,6 +3809,7 @@ impl Threadbear {
                 .child(content)
                 .into_any_element()
         };
+        if let Some(f) = crate::hwt_task_icons::tile_face(t, side, side * 0.3, p.tile, p.secondary) { return f; } // hwt:
         match (rows::tile(t).0, project_icon) {
             (
                 Tile::Letter(letter),
@@ -3906,7 +3908,7 @@ fn render_tile(
             .child(content)
             .into_any_element()
     };
-    let face = match (&tile, project_icon) {
+    let face = if let Some(f) = crate::hwt_task_icons::tile_face(t, tile_size, 7., p.tile, p.secondary) { f } else { match (&tile, project_icon) { // hwt:
         (Tile::Folder, _) => {
             let glyph = match &runner_tile {
                 Some((symbol, _)) => icon(symbol, scaled(16.), p.secondary),
@@ -3973,7 +3975,7 @@ fn render_tile(
                 .child(letter.clone())
                 .into_any_element(),
         ),
-    };
+    } }; // hwt:
     let mark: Option<AnyElement> = if look.status == rows::RowStatus::Failed {
         // Its last turn failed: a diamond where the dot would be, so it reads
         // apart from needs you by shape, not just by its colour (issue #67).

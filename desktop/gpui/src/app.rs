@@ -1226,6 +1226,7 @@ impl Threadbear {
                     }
                 }
                 "pools.updated" => self.logins.set_pools(&params["pools"]),
+                "hwt.icons.updated" => crate::hwt_task_icons::set(&params["icons"]), // hwt:
                 "instructions.updated" => {
                     self.standing_instructions = Some(
                         threadbear_core::runner_settings::StandingInstructions::decode(
