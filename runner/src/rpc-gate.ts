@@ -56,6 +56,7 @@ export const GATED_READS: ReadonlySet<string> = new Set([
   'connectors.status',
   'usage.stats',
   'media.import',
+  'hwt.icons.get', // hwt: task icons
 ]);
 
 type ThreadLike = { permissionMode?: PermissionMode; title: string; status?: string };
@@ -203,6 +204,7 @@ export class CallerGate {
     };
     if (known?.mode === 'full') return method === 'threads.send' ? coordinatorInput(p) : p;
     if (GATED_READS.has(method)) return p;
+    if (method === 'hwt.threadIcon.set' && str(p, 'threadId') === threadId) return p; // hwt: a thread may set its own task icon
     if (!known) throw new RpcError(ErrorCode.notAllowed, "This thread isn't one the runner knows now, so it can only read. Ask the user to do it in the app.");
     const caller = known;
     const who = `This thread is on ${MODE_NAMES[caller.mode]}`;

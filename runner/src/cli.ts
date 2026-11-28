@@ -1,6 +1,7 @@
 // tb: a small command line client for testing and scripting the runner.
 import { parseArgs } from 'node:util';
 import { startedByFlags } from './started-by-flags.ts';
+import { hwtIconCommand, withTaskIcon } from './hwt/task-icons-cli.ts'; // hwt: task icons
 import fs from 'node:fs';
 import path from 'node:path';
 import { loadConfig, runnerUrl, RunnerJsonError } from './config.ts';
@@ -55,6 +56,7 @@ const OPTIONS = {
   from: { type: 'string' },
   why: { type: 'string' },
   icon: { type: 'string' },
+  'task-icon': { type: 'string' }, // hwt: task icons
   to: { type: 'string' },
   'until-done': { type: 'boolean' },
   at: { type: 'string' },
@@ -102,7 +104,7 @@ const OPTIONS = {
 const HELP = `tb: talk to the Threadbear runner
 
   tb new "text" [--cwd DIR] [--pool ID | --account ID] [--model M] [--effort L] [--ask | --auto | --plan | --full] [--image FILE]... [--wait]
-                [--from NAME] [--why WORDS] [--icon SYMBOL]
+                [--from NAME] [--why WORDS] [--icon SYMBOL] [--task-icon KEY]
                                   --pool runs it on a pool (the login with room, moving when
                                   one runs dry); --account pins it to one login. With no mode
                                   it's runner.json's defaults.permissionMode, else full. --from says a
@@ -154,6 +156,8 @@ const HELP = `tb: talk to the Threadbear runner
   tb librarian run [<threadId>]   a look at a thread now; with none, at every recent thread it hasn't seen
   tb librarian pause|resume
   tb settings [--json]            what the Settings window shows
+  tb icon <threadId|self> <key>   the task icon on a thread's row (hwt; "none" clears it)
+  tb icons list [--json]          the task icon library, folder icons and mode (hwt)
   tb settings full on|off         tool output to Convex too (from the next start)
   tb models [--json]              the small-model pool and private folders
   tb models pool <pool|off>       which pool's Claude logins answer small jobs (off: none, so no titles or librarian)
@@ -207,7 +211,9 @@ ${DEV_HELP}`;
 // The flags each command reads. Any other is refused rather than ignored:
 // `tb events <id> --from 3` used to print every event as if it had worked.
 const COMMAND_FLAGS: Record<string, string[]> = {
-  new: ['cwd', 'account', 'pool', 'model', 'effort', 'ask', 'auto', 'plan', 'full', 'image', 'wait', 'json', 'from', 'why', 'icon'],
+  icon: ['json'], // hwt
+  icons: ['json'], // hwt
+  new: ['cwd', 'account', 'pool', 'model', 'effort', 'ask', 'auto', 'plan', 'full', 'image', 'wait', 'json', 'from', 'why', 'icon', 'task-icon'], // hwt: task-icon
   send: ['image', 'wait', 'json'],
   list: ['snoozed', 'archived', 'all', 'json'],
   search: ['json'],
@@ -513,6 +519,8 @@ async function run(client: RunnerClient, cmd: string, args: string[], f: Flags):
     }
     return out;
   };
+  // hwt: tb icon / tb icons
+  if (cmd === 'icon' || cmd === 'icons') return hwtIconCommand(client, cmd, args, f, resolveId);
   switch (cmd) {
     case 'new': {
       const params: Record<string, unknown> = { text: args[0] ?? '', images: await images() };
@@ -529,6 +537,7 @@ async function run(client: RunnerClient, cmd: string, args: string[], f: Flags):
       else if (f.full) params.permissionMode = 'full';
       const startedBy = startedByFlags(f, process.env.THREADBEAR_THREAD_ID);
       if (startedBy) params.startedBy = startedBy;
+      if (f['task-icon']) params.startedBy = withTaskIcon(startedBy ?? { kind: 'tool', label: f.from ? String(f.from) : 'Task' }, String(f['task-icon'])); // hwt: task icons
       const r = await client.call<{ thread: ThreadSummary; turnId: string }>('threads.create', params);
       console.log(r.thread.id);
       if (f.wait) return tail(client, r.thread.id, { from: 0, json: Boolean(f.json), untilTurn: r.turnId });
