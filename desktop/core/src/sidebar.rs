@@ -284,7 +284,7 @@ pub fn byline(t: &ThreadSummary) -> Option<Byline> {
         _ => started
             .icon
             .clone()
-            .filter(|i| !i.is_empty())
+            .filter(|i| !i.is_empty() && !i.starts_with("hwt:")) // hwt: task icons draw on the tile
             .unwrap_or_else(|| "wrench.and.screwdriver".into()),
     };
     let from = started.thread_title.clone().filter(|s| !s.is_empty());

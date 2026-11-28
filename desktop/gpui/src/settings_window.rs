@@ -38,6 +38,7 @@ use threadbear_core::runner_settings::{
 
 pub(crate) mod devices;
 mod keyboard;
+mod folders_icons; // hwt:
 mod pools;
 // Pools for the specs: the list as it's drawn, and a drag of one row onto
 // another's place (features/settings-pools.feature).
@@ -56,16 +57,18 @@ pub(crate) enum Tab {
     Runners,
     Devices,
     Keyboard,
+    FoldersIcons, // hwt:
 }
 
 impl Tab {
-    pub(crate) const ALL: [Tab; 6] = [
+    pub(crate) const ALL: [Tab; 7] = [ // hwt: +FoldersIcons
         Tab::General,
         Tab::Models,
         Tab::Pools,
         Tab::Runners,
         Tab::Devices,
         Tab::Keyboard,
+        Tab::FoldersIcons, // hwt:
     ];
 
     pub(crate) fn title(self) -> &'static str {
@@ -76,6 +79,7 @@ impl Tab {
             Tab::Runners => "Runners",
             Tab::Devices => "Phone & browser",
             Tab::Keyboard => "Keyboard",
+            Tab::FoldersIcons => "Folders & icons", // hwt:
         }
     }
 
@@ -87,6 +91,7 @@ impl Tab {
             Tab::Runners => "server.rack",
             Tab::Devices => "iphone",
             Tab::Keyboard => "keyboard",
+            Tab::FoldersIcons => "folder", // hwt:
         }
     }
 
@@ -99,6 +104,7 @@ impl Tab {
             Tab::Runners => "runners",
             Tab::Devices => "devices",
             Tab::Keyboard => "keyboard",
+            Tab::FoldersIcons => "folders-icons", // hwt:
         }
     }
 
@@ -230,6 +236,8 @@ pub(crate) struct SettingsWindow {
     devices: devices::DevicesDraft,
     /// Keyboard's search and the key being listened for (`settings_window/keyboard.rs`).
     keyboard: keyboard::KeyboardDraft,
+    /// hwt: Settings › Folders & icons.
+    hwt_icons: folders_icons::FoldersIconsDraft,
     /// The ding's volume (Notifications).
     volume: Entity<SliderState>,
     scroll: ScrollHandle,
@@ -434,6 +442,7 @@ impl SettingsWindow {
             pools: Default::default(),
             devices: Default::default(),
             keyboard: Default::default(),
+            hwt_icons: Default::default(), // hwt:
             volume,
             scroll: ScrollHandle::new(),
             sidebar_focus: cx.focus_handle(),
@@ -2253,6 +2262,7 @@ impl Render for SettingsWindow {
             Tab::Runners => self.render_runners(window, cx),
             Tab::Devices => self.render_devices(cx),
             Tab::Keyboard => Vec::new(),
+            Tab::FoldersIcons => self.render_folders_icons(window, cx), // hwt:
         };
         // The last change that didn't take, under the form (`SettingsErrorRow`).
         if let Some(error) = error.filter(|_| matches!(self.tab, Tab::General | Tab::Models)) {
