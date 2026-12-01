@@ -127,7 +127,7 @@ impl Threadbear {
 
     /// The pills over the list, in the sidebar's own look: the picked one
     /// filled as a selected row is, the rest quiet until hovered. A long row
-    /// scrolls sideways rather than wrapping.
+    /// wraps onto a second line, so every pill stays in sight.
     pub(crate) fn hwt_render_filter_bar(
         &mut self,
         p: &Palette,
@@ -156,7 +156,7 @@ impl Threadbear {
             .pt(px(6.))
             .pb(px(2.))
             .gap(px(2.))
-            .overflow_x_scroll();
+            .flex_wrap();
         for (ix, (id, title)) in choices.into_iter().enumerate() {
             let active = id == picked;
             let count = id
