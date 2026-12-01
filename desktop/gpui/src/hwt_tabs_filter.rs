@@ -1,8 +1,9 @@
 // hwt: Harry's project filter and tabs (1 Dec 2026). Not upstream: every hook
 // into Mike's files is a one-liner marked `// hwt:`.
 //
-// - A row of pills over the thread list: All, then each project. Picking one
-//   shows only that project's threads. `[` and `]` step through them while
+// - A row of pills over the thread list: All, each project, then each other
+//   runner with threads ("Cloud server"). Picking one shows only that
+//   project's or runner's threads. `[` and `]` step through them while
 //   the list has the keyboard, so they never take a bracket being typed.
 // - Open in New Tab on a thread's menu: the thread opens as a tab beside the
 //   main panel, rather than a split that then has to be dragged into place.
@@ -52,51 +53,71 @@ pub(crate) fn bind_keys(cx: &mut App, list_context: &'static str) {
     ]);
 }
 
-fn in_project(t: &ThreadSummary, id: &str) -> bool {
-    t.projects
-        .as_ref()
-        .is_some_and(|ps| ps.iter().any(|p| p.id == id))
+/// A pill's key: `p:<project id>` for one of this Mac's projects, `r:<runner
+/// id>` for another runner's threads (harry-core's, say, which belong to none
+/// of this Mac's projects).
+fn matches(t: &ThreadSummary, key: &str) -> bool {
+    if let Some(runner) = key.strip_prefix("r:") {
+        return t.runner_id.as_deref() == Some(runner);
+    }
+    key.strip_prefix("p:").is_some_and(|id| {
+        t.projects
+            .as_ref()
+            .is_some_and(|ps| ps.iter().any(|p| p.id == id))
+    })
 }
 
 impl Threadbear {
-    /// The pills' order: All, then each project that isn't archived.
+    /// The pills' order: All, each project that isn't archived, then each
+    /// other runner that has threads, by its name ("Cloud server").
     fn hwt_filter_choices(&self) -> Vec<(Option<String>, String)> {
         let mut out = vec![(None, "All".to_string())];
         out.extend(
             self.all_projects
                 .iter()
                 .filter(|(_, _, archived)| !archived)
-                .map(|(id, title, _)| (Some(id.clone()), title.clone())),
+                .map(|(id, title, _)| (Some(format!("p:{id}")), title.clone())),
+        );
+        let mut with_threads: Vec<&str> = Vec::new();
+        for t in self.threads.values() {
+            if let Some(r) = t.runner_id.as_deref() {
+                if !with_threads.contains(&r) {
+                    with_threads.push(r);
+                }
+            }
+        }
+        out.extend(
+            self.remote
+                .runners
+                .iter()
+                .filter(|r| with_threads.contains(&r.id.as_str()))
+                .map(|r| (Some(format!("r:{}", r.id)), r.name.clone())),
         );
         out
     }
 
-    /// The filter in force: one whose project went away counts as All.
-    fn hwt_filter(&self) -> Option<String> {
-        current().filter(|id| {
-            self.all_projects
-                .iter()
-                .any(|(p, _, archived)| p == id && !archived)
-        })
+    /// The filter in force: one whose project or runner went away counts as All.
+    fn hwt_filter(&self, choices: &[(Option<String>, String)]) -> Option<String> {
+        current().filter(|key| choices.iter().any(|(c, _)| c.as_deref() == Some(key)))
     }
 
-    /// Leaves only the filtered project's threads in the list's sections.
+    /// Leaves only the filtered project's or runner's threads in the list's sections.
     pub(crate) fn hwt_filter_sections(
         &self,
         sections: &mut Rc<Vec<Section<Arc<ThreadSummary>>>>,
     ) {
-        let Some(id) = self.hwt_filter() else {
+        let Some(key) = self.hwt_filter(&self.hwt_filter_choices()) else {
             return;
         };
         for section in Rc::make_mut(sections) {
-            section.rows.retain(|t| in_project(t, &id));
+            section.rows.retain(|t| matches(t, &key));
         }
     }
 
     /// `[` (-1) and `]` (+1): the previous or next pill, round the ends.
     pub(crate) fn hwt_step_filter(&mut self, step: isize, cx: &mut Context<Self>) {
         let choices = self.hwt_filter_choices();
-        let now = self.hwt_filter();
+        let now = self.hwt_filter(&choices);
         let at = choices.iter().position(|(id, _)| *id == now).unwrap_or(0) as isize;
         let len = choices.len() as isize;
         let next = (at + step).rem_euclid(len) as usize;
@@ -113,17 +134,20 @@ impl Threadbear {
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let choices = self.hwt_filter_choices();
-        let picked = self.hwt_filter();
-        // Threads per project, not counting archived or hibernating ones:
-        // one pass over them all, as there can be well over a thousand.
-        let mut counts: HashMap<&str, usize> = HashMap::new();
+        let picked = self.hwt_filter(&choices);
+        // Threads per pill, not counting archived or hibernating ones: one
+        // pass over them all, as there can be well over a thousand.
+        let mut counts: HashMap<String, usize> = HashMap::new();
         for t in self
             .threads
             .values()
             .filter(|t| !t.is_archived() && t.snoozed_until.is_none())
         {
             for project in t.projects.iter().flatten() {
-                *counts.entry(project.id.as_str()).or_default() += 1;
+                *counts.entry(format!("p:{}", project.id)).or_default() += 1;
+            }
+            if let Some(r) = t.runner_id.as_deref() {
+                *counts.entry(format!("r:{r}")).or_default() += 1;
             }
         }
         let mut bar = h_flex()
@@ -140,7 +164,10 @@ impl Threadbear {
                 .and_then(|id| counts.get(id).copied())
                 .unwrap_or(0);
             let tip = match &id {
-                None => "Show threads from every project ([ and ] step through)".to_string(),
+                None => "Show every thread ([ and ] step through)".to_string(),
+                Some(key) if key.starts_with("r:") => {
+                    format!("Show only threads on {title} ([ and ] step through)")
+                }
                 Some(_) => format!("Show only {title} threads ([ and ] step through)"),
             };
             let (fg, secondary, faint, hover, selected) =
