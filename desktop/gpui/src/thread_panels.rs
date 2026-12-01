@@ -151,6 +151,10 @@ impl Threadbear {
     /// transcript with it, and the main panel goes to a new thread. One
     /// that's in a panel already comes to the front.
     pub(crate) fn open_thread_in_panel(&mut self, id: String, cx: &mut Context<Self>) {
+        self.open_thread_in_panel_as(id, false, cx); // hwt: as a tab too (hwt_tabs_filter.rs)
+    }
+
+    pub(crate) fn open_thread_in_panel_as(&mut self, id: String, as_tab: bool, cx: &mut Context<Self>) { // hwt:
         let panel = thread_panel(&id);
         if self.has_thread_panel(&id, cx) {
             self.dock.update(cx, |m, cx| {
@@ -178,6 +182,7 @@ impl Threadbear {
             self.new_thread(cx);
         }
         let drop = match self.dock.read(cx).layout().group_containing(MAIN) {
+            Some(main) if as_tab => DockDrop::tab(main.id), // hwt:
             Some(main) => DockDrop::edge(main.id, DockEdge::Right),
             None => DockDrop::window(DockEdge::Right),
         };

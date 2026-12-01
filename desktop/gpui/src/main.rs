@@ -74,6 +74,7 @@ mod files;
 mod files_store;
 mod fit_picture;
 mod hwt_task_icons; // hwt: task icons
+mod hwt_tabs_filter; // hwt: project filter and tabs
 mod folders;
 mod fonts;
 #[cfg(feature = "frame-stats")]

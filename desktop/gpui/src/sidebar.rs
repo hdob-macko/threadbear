@@ -68,6 +68,7 @@ impl Render for SidebarView {
         // keyboard (GPUI focuses the innermost focusable thing pressed), as
         // clicking a row does the Swift list's.
         let (up, down, escape) = (self.app.clone(), self.app.clone(), self.app.clone());
+        let (hwt_prev, hwt_next) = (self.app.clone(), self.app.clone()); // hwt:
         div()
             .size_full()
             .track_focus(&focus)
@@ -81,6 +82,8 @@ impl Render for SidebarView {
             .on_action(move |_: &BackToInbox, window, cx| {
                 escape.update(cx, |t, cx| t.list_escape(window, cx)).ok();
             })
+            .on_action(move |_: &crate::hwt_tabs_filter::PreviousProjectFilter, _, cx| { hwt_prev.update(cx, |t, cx| t.hwt_step_filter(-1, cx)).ok(); }) // hwt:
+            .on_action(move |_: &crate::hwt_tabs_filter::NextProjectFilter, _, cx| { hwt_next.update(cx, |t, cx| t.hwt_step_filter(1, cx)).ok(); }) // hwt:
             .child(content)
             .into_any_element()
     }
@@ -104,6 +107,7 @@ pub(crate) fn bind_keys(cx: &mut App) {
             KeyBinding::new("down", SelectNextThread, Some(LIST_CONTEXT)),
             KeyBinding::new("escape", BackToInbox, Some(LIST_CONTEXT)),
         ]);
+        crate::hwt_tabs_filter::bind_keys(cx, LIST_CONTEXT); // hwt:
     });
 }
 
@@ -412,6 +416,7 @@ pub(crate) enum MenuAction {
     Sort(InboxOrder),
     /// A thread in a panel of its own, and back (thread_panels.rs).
     OpenInPanel,
+    OpenInNewTab, // hwt:
     MoveToMainPanel,
     /// The header's ... menu (header.rs).
     CopyTranscript,
@@ -1421,6 +1426,7 @@ impl Threadbear {
             MenuAction::CopyId => cx.write_to_clipboard(ClipboardItem::new_string(id)),
             // BearDock isn't in this app yet, so a thread opens in the main pane.
             MenuAction::OpenInPanel => self.open_thread_in_panel(id, cx),
+            MenuAction::OpenInNewTab => self.hwt_open_in_new_tab(id, cx), // hwt:
             MenuAction::MoveToMainPanel => self.move_to_main_panel(id, window, cx),
             MenuAction::CopyTranscript => {
                 // The menu's thread: in the main panel, or a panel of its own.
@@ -1492,6 +1498,7 @@ impl Threadbear {
             },
             MenuRow::submenu("Hibernate", "moon.zzz", self.snooze_menu_rows()),
         ];
+        if !self.has_thread_panel(&t.id, cx) { rows.insert(1, MenuRow::item("Open in New Tab", "plus.square.on.square", MenuAction::OpenInNewTab)); } // hwt:
         if t.snoozed_until.is_some() {
             rows.push(MenuRow::item("Wake", "sun.max", MenuAction::Wake));
         }
@@ -2031,6 +2038,7 @@ impl Threadbear {
         let query = self.search.read(cx).value().trim().to_lowercase();
         let searching = !query.is_empty();
         let mut sections = self.shown_sections(cx, now);
+        self.hwt_filter_sections(&mut sections); // hwt:
         let drag_active = self.sidebar.section_drag.is_active();
         let dragged_key = self.sidebar.section_drag.dragged_key();
         if let Some(preview) = self.sidebar.section_drag.preview_order() {
@@ -2325,6 +2333,7 @@ impl Threadbear {
                     .child(self.render_search(&p, cx))
                     .child(self.render_new_thread(new_thread_active, &p, cx)),
             )
+            .child(self.hwt_render_filter_bar(&p, cx)) // hwt:
             // Nothing about the connection here: the banner over the thread
             // says it, as the Swift app's does, and only once it's worth
             // saying (`connection_banner`). The raw error showed here in the
