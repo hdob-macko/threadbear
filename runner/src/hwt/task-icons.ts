@@ -8,11 +8,11 @@
 import { peekRunnerJson, readRunnerJson, writeRunnerJson, type RunnerJson } from '../config.ts';
 import { ErrorCode, RpcError, type ThreadStartedBy, type ThreadSummary } from '../protocol.ts';
 
-export const HWT_ICON_PREFIX = 'hwt:';
+const HWT_ICON_PREFIX = 'hwt:';
 export const EVENT_INBOX_FOLDER = '/home/harry/event-inbox-worker';
 
-export type IconEntry = { title: string; picture?: string; symbol?: string };
-export type IconMode = 'task' | 'folder';
+type IconEntry = { title: string; picture?: string; symbol?: string };
+type IconMode = 'task' | 'folder';
 export type TaskIcons = {
   mode: IconMode;
   // Key for a folder with no entry of its own; "" keeps the normal tile.
@@ -22,7 +22,7 @@ export type TaskIcons = {
   library: Record<string, IconEntry>;
 };
 
-export const DEFAULT_LIBRARY: Record<string, IconEntry> = {
+const DEFAULT_LIBRARY: Record<string, IconEntry> = {
   'event-inbox': { title: 'Event Inbox', symbol: 'tray.full' },
   fillout: { title: 'Fillout', picture: 'fillout.png' },
   make: { title: 'Make', picture: 'make.png' },
@@ -52,7 +52,7 @@ export function defaultTaskIcons(): TaskIcons {
 }
 
 const KEY_RE = /^[a-z0-9][a-z0-9._-]{0,39}$/;
-export function isIconKey(k: unknown): k is string {
+function isIconKey(k: unknown): k is string {
   return typeof k === 'string' && KEY_RE.test(k);
 }
 
