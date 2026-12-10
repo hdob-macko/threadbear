@@ -14,7 +14,6 @@ use gpui_kit::component::Sizable as _;
 use gpui_kit::prelude::*;
 use gpui_kit::*;
 use serde_json::{json, Value};
-use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::{Arc, RwLock};
 use threadbear_core::inbox::ThreadSummary;
@@ -134,7 +133,7 @@ fn parse(raw: &Value, from_runner: bool) -> Settings {
                 .collect()
         })
         .unwrap_or_default();
-    folders.sort_by(|a, b| b.0.len().cmp(&a.0.len()));
+    folders.sort_by_key(|a| std::cmp::Reverse(a.0.len()));
     let library = v["library"]
         .as_object()
         .map(|m| {
@@ -314,9 +313,4 @@ pub(crate) fn face(look: Look, side: f32, radius: f32, fill: Hsla, tint: Hsla) -
 /// One library entry's face, for Settings › Folders & icons.
 pub(crate) fn preview(e: &Entry, side: f32, fill: Hsla, tint: Hsla) -> Option<AnyElement> {
     look_of(e).map(|l| face(l, side, side * 0.3, fill, tint))
-}
-
-#[allow(dead_code)]
-pub(crate) fn library_map() -> HashMap<String, Entry> {
-    current().library.into_iter().collect()
 }

@@ -72,7 +72,6 @@ impl Render for SidebarView {
         // keyboard (GPUI focuses the innermost focusable thing pressed), as
         // clicking a row does the Swift list's.
         let (up, down, escape) = (self.app.clone(), self.app.clone(), self.app.clone());
-        let (hwt_prev, hwt_next) = (self.app.clone(), self.app.clone()); // hwt:
         div()
             .relative()
             .size_full()
@@ -87,16 +86,6 @@ impl Render for SidebarView {
             .on_action(move |_: &BackToInbox, window, cx| {
                 escape.update(cx, |t, cx| t.list_escape(window, cx)).ok();
             })
-            .on_action(
-                move |_: &crate::hwt_tabs_filter::PreviousProjectFilter, _, cx| {
-                    hwt_prev.update(cx, |t, cx| t.hwt_step_filter(-1, cx)).ok();
-                },
-            ) // hwt:
-            .on_action(
-                move |_: &crate::hwt_tabs_filter::NextProjectFilter, _, cx| {
-                    hwt_next.update(cx, |t, cx| t.hwt_step_filter(1, cx)).ok();
-                },
-            ) // hwt:
             .child(clear_hitboxes)
             .child(content)
             .into_any_element()
@@ -121,7 +110,7 @@ pub(crate) fn bind_keys(cx: &mut App) {
             KeyBinding::new("down", SelectNextThread, Some(LIST_CONTEXT)),
             KeyBinding::new("escape", BackToInbox, Some(LIST_CONTEXT)),
         ]);
-        crate::hwt_tabs_filter::bind_keys(cx, LIST_CONTEXT); // hwt:
+        crate::hwt_tabs_filter::bind_keys(cx); // hwt:
     });
 }
 
@@ -2336,7 +2325,6 @@ impl Threadbear {
         let query = self.search.read(cx).value().trim().to_lowercase();
         let searching = !query.is_empty();
         let mut sections = self.shown_sections(cx, now);
-        self.hwt_filter_sections(&mut sections); // hwt:
         let drag_active = self.sidebar.section_drag.is_active();
         let dragged_key = self.sidebar.section_drag.dragged_key();
         if let Some(preview) = self.sidebar.section_drag.preview_order() {
@@ -2660,7 +2648,6 @@ impl Threadbear {
                     .child(self.render_search(&p, cx))
                     .child(self.render_new_thread(new_thread_active, &p, cx)),
             )
-            .child(self.hwt_render_filter_bar(&p, cx)) // hwt:
             // Nothing about the connection here: the banner over the thread
             // says it, as the Swift app's does, and only once it's worth
             // saying (`connection_banner`). The raw error showed here in the
