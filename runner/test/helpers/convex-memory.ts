@@ -1,3 +1,5 @@
+import { matchesScheduleAuthority, storedScheduleAuthority } from '../../src/schedule-authority.ts';
+import * as projectTaskLimits from '../../src/project-task-limits.ts';
 // The backend's functions (convex/*.ts) run against an in-memory database,
 // so a test can call a mutation's handler the way a runner or phone would
 // and look at what it left. Each module is loaded from its source with the
@@ -17,6 +19,8 @@ import path from 'node:path';
 import { createRequire, stripTypeScriptTypes } from 'node:module';
 import { pathToFileURL } from 'node:url';
 import { v } from 'convex/values';
+import * as imageBudget from '../../src/image-budget.ts';
+import * as artifactTables from '../../src/artifact-tables.ts';
 import { objectProblem, problem } from './convex-validate.ts';
 
 const CONVEX = path.join(import.meta.dirname, '../../../convex');
@@ -77,6 +81,14 @@ function fitProblem(fields: unknown, doc: Record<string, unknown>): string | nul
 }
 
 const fakes: Record<string, Record<string, unknown>> = {
+  // Stepping-stone fixtures copy convex/ alone; shared pure modules keep
+  // using their real implementation outside that temporary folder.
+  '../runner/src/image-budget.ts': imageBudget,
+  '../runner/src/schedule-authority': { matchesScheduleAuthority, storedScheduleAuthority },
+  '../runner/src/artifact-tables': artifactTables,
+  '../runner/src/artifact-tables.ts': artifactTables,
+  '../../../runner/src/artifact-tables': artifactTables,
+  '../runner/src/project-task-limits': projectTaskLimits,
   'convex/values': { v, ConvexError },
   // An http.ts's router keeps its routes, so a test can call one's handler
   // (relay-clear.test.ts plays the relay's /clear).
@@ -158,7 +170,7 @@ export function memoryBackend(root = CONVEX) {
   };
   const find = (id: string) => Object.values(tables).flat().find((x) => x._id === id) ?? null;
   // Inside a function (call), every row written is checked against its table.
-  const inCall = { depth: 0 };
+  const inCall = { depth: 0, paginated: 0 };
   const tableOf = (id: string) => Object.keys(tables).find((t) => tables[t]!.some((r) => r._id === id));
   // (table, id): the id must be that table's, as Convex checks; (id) alone as it is.
   const byTable = (a: string, b?: string): string => {
@@ -232,12 +244,21 @@ export function memoryBackend(root = CONVEX) {
         },
         // A page in the index's order, its cursor the last row's key, as
         // Convex's are: rows deleted along the way don't shift the next page.
-        async paginate({ numItems, cursor }: { numItems: number; cursor: string | null }) {
+        // `maximumBytesRead` ends it early, as Convex may: once the rows
+        // read reach it, at least one row a page.
+        async paginate({ numItems, cursor, maximumBytesRead }: { numItems: number; cursor: string | null; maximumBytesRead?: number }) {
           const keyOf = (r: Row) => [...order.map((f) => get(r, f)), r._creationTime];
           const after = (k: unknown[], c: unknown[]) => k.reduce<number>((acc, x, i) => acc || cmp(x, c[i]), 0) > 0;
           const last = cursor ? (JSON.parse(cursor) as unknown[]) : undefined;
           const all = rows().filter((r) => !last || after(keyOf(r), last));
-          const page = all.slice(0, numItems);
+          // Convex runs one paginated query a function, no more.
+          if (inCall.depth && ++inCall.paginated > 1) throw new Error('convex-memory: a function ran more than one paginated query, which Convex refuses');
+          let page = all.slice(0, numItems);
+          if (maximumBytesRead !== undefined) {
+            let bytes = 0;
+            const fit = page.findIndex((r, i) => (bytes += Buffer.byteLength(JSON.stringify(r))) > maximumBytesRead && i > 0);
+            if (fit >= 0) page = page.slice(0, fit);
+          }
           page.forEach(read);
           const end = page.at(-1);
           return { page, isDone: page.length >= all.length, continueCursor: end ? JSON.stringify(keyOf(end)) : (cursor ?? '') };
@@ -371,6 +392,17 @@ export function memoryBackend(root = CONVEX) {
     jobs.set(id, { _id: id, name: typeof name === 'string' ? name : String(fn), args: [args], scheduledTime: at, state: { kind: 'pending' } });
     return id;
   };
+  // The artifactData component (API 121) runs for real, on tables of its own
+  // as the deployment keeps them apart from the app's.
+  let component: ReturnType<typeof memoryBackend> | undefined;
+  const artifactData = (fn: unknown) => {
+    const name = String(fn);
+    const prefix = 'components.artifactData.lib.';
+    if (root !== CONVEX || !name.startsWith(prefix)) return null;
+    const componentRoot = path.join(CONVEX, 'components', 'artifactData');
+    component ??= memoryBackend(componentRoot);
+    return { ctx: component.ctx, fn: load('lib', componentRoot)[name.slice(prefix.length)] };
+  };
   // The history component's facts (the library's one call to it per step).
   const history: Record<string, any>[] = [];
   const ctx = {
@@ -389,10 +421,14 @@ export function memoryBackend(root = CONVEX) {
       },
     },
     runMutation: async (fn: unknown, args: any) => {
+      const inComponent = artifactData(fn);
+      if (inComponent) return call(inComponent.ctx, inComponent.fn, args);
       if (String(fn).endsWith('lib.record')) return (history.push(...args.facts.map((f: Record<string, unknown>) => ({ ...f, at: Date.now() }))), null);
       throw new Error(`convex-memory: runMutation(${String(fn)}) isn't faked`);
     },
     runQuery: async (fn: unknown, args: any) => {
+      const inComponent = artifactData(fn);
+      if (inComponent) return call(inComponent.ctx, inComponent.fn, args);
       if (!String(fn).endsWith('lib.list')) throw new Error(`convex-memory: runQuery(${String(fn)}) isn't faked`);
       const page = history.filter((h) => h.machine === args.machine && h.subject === args.subject);
       return { page: args.order === 'desc' ? page.reverse() : page, isDone: true, continueCursor: '' };
@@ -403,6 +439,19 @@ export function memoryBackend(root = CONVEX) {
   return {
     ctx,
     rows: (t: string) => all(t),
+    componentRows: (t: string) => component?.rows(t) ?? [],
+    // Runs the artifactData component's scheduled jobs, the ones they
+    // schedule included, as the deployment's scheduler would.
+    drainComponent: async () => {
+      if (!component) return 0;
+      const lib = load('lib', path.join(CONVEX, 'components', 'artifactData'));
+      let ran = 0;
+      for (let next = component.scheduled.shift() as { fn: string; args: Record<string, unknown> } | undefined; next; next = component.scheduled.shift() as typeof next) {
+        await call(component.ctx, lib[next.fn.split('.').at(-1)!], next.args);
+        ran++;
+      }
+      return ran;
+    },
     file: (id: string, size = 1024) => (files.add(id), fileSizes.set(id, size), id),
     hasFile: (id: string) => files.has(id),
     deleted,
@@ -440,13 +489,21 @@ export const THREAD_BASICS = { cwd: '/Users/m/x', accountId: 'claude-main', prov
 export async function call(ctx: unknown, fn: { handler: (ctx: any, args: any) => unknown; args?: unknown; returns?: unknown }, args: Record<string, unknown>): Promise<any> {
   const argsProblem = fitProblem(fn.args, args);
   if (argsProblem) throw new ArgumentValidationError(`convex-memory: args its validators don't allow, at ${argsProblem}`);
-  const inCall = (ctx as Record<symbol, { depth: number } | undefined>)[CALLS];
-  if (inCall) inCall.depth++;
+  const inCall = (ctx as Record<symbol, { depth: number; paginated: number } | undefined>)[CALLS];
+  // Each function its own count of paginated queries, a nested one's too.
+  const outer = inCall?.paginated ?? 0;
+  if (inCall) {
+    inCall.depth++;
+    inCall.paginated = 0;
+  }
   let out: unknown;
   try {
     out = await fn.handler(ctx, args);
   } finally {
-    if (inCall) inCall.depth--;
+    if (inCall) {
+      inCall.depth--;
+      inCall.paginated = outer;
+    }
   }
   if (isValidator(fn.returns)) {
     // Convex returns null for a handler that returned nothing.

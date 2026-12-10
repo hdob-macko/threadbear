@@ -1,4 +1,4 @@
-// Making threads: create, Quick Ask's threads, the tour's sample threads, and checking the settings a new thread asks for.
+// Making threads: create, the tour's sample threads, and checking the settings a new thread asks for.
 // Part of the Runner (runner.ts), split out on 4 Nov 2026 as a plain move so a
 // fork's change to one area doesn't clash with another's. Each method's `this`
 // is the Runner; runner.ts puts them on its prototype.
@@ -10,29 +10,53 @@ import { ErrorCode, LIMITS, RpcError } from '../protocol.ts';
 import type { ThreadRecord } from '../store.ts';
 import { expandHome, peekRunnerJson } from '../config.ts';
 import { isDirectory } from '../fsutil.ts';
+import { ceilingMode, higherMode, LOWERED_SINCE, raises } from '../access.ts';
 import { standInFor } from '../pools.ts';
-import { ASK_CODEX_MODEL, HAIKU } from '../models/index.ts';
 import fs from 'node:fs';
 import path from 'node:path';
 import crypto from 'node:crypto';
 import type { ThreadState } from '../runner.ts';
-import { checkImages, oneLine, titleFrom, userMessage } from './messages.ts';
+import { checkImages, checkVideos, oneLine, titleFrom, userMessage } from './messages.ts';
+import type { PhoneVideoInput } from '../media.ts';
 import { effortTitle, explicitModelKind, modelRow, modelTitle, ModelListsPending, nativeModelProvider } from './models.ts';
 import { newRuntime } from './runtime.ts';
 import { providerInfo, providerName } from '../providers.ts';
 import { cutSafely } from '../safe-cut.ts';
 import type { Spare } from './warm-start.ts';
+import { heldMode } from './outside.ts';
+
+// What a box's thread says when it was made again (boxThreadLost).
+export const BOX_THREAD_LOST_NOTE = "This thread's earlier messages are gone: its last cloud machine stopped before it saved them. It carries on here in a fresh copy of the repo.";
+
+// The most access a new thread may have when its first message reaches
+// its agent (runner/ceiling.ts), kept on its record so a queue, a restart
+// or a handover keeps it too (Daybreak finding 224, 2 Dec 2026: an Ask
+// thread's child raised to Full while its worktree was made got the Ask
+// thread's words at Full). Another thread's: what that thread had as it
+// asked (creatorMode), or the child's own mode if Mike allowed more on a
+// card; with no creatorMode (another Mac's thread asked), the child's own
+// mode, as for one another Mac's thread asked for (fromThread). A
+// schedule's: the mode it starts the thread at, as its maker was allowed
+// to set it. Mike's own and the runner's: none.
+export function startCeiling(params: { origin?: MessageOrigin; startedBy?: ThreadStartedBy; creatorMode?: PermissionMode; fromThread?: true }, mode: PermissionMode): { scheduleStartCeiling?: PermissionMode } {
+  const own = ceilingMode(mode);
+  if (params.creatorMode !== undefined) return { scheduleStartCeiling: higherMode(ceilingMode(params.creatorMode), own) };
+  if (params.fromThread || params.origin === 'schedule' || params.startedBy?.kind === 'thread' || params.startedBy?.kind === 'schedule') return { scheduleStartCeiling: own };
+  return {};
+}
 
 export const newThreadsPart = {
   create(this: Runner, params: {
     text: string;
     images?: ImageRef[];
+    videos?: PhoneVideoInput[];
     cwd?: string;
     accountId?: string;
     poolId?: string;
     provider?: Provider;
     onlyProvider?: Provider;
     model?: string;
+    modelFallback?: boolean;
     effort?: EffortLevel;
     permissionMode?: PermissionMode;
     title?: string;
@@ -43,6 +67,11 @@ export const newThreadsPart = {
     // worktree per thread.
     worktree?: boolean;
     startedBy?: ThreadStartedBy;
+    // The saved mode startedBy's thread had when this was allowed (the RPC
+    // gate's, or create_thread's caller): lowered since, while the call
+    // waited, nothing is made (Daybreak finding 222). Left out, nothing is
+    // checked (Mike's, the runner's own).
+    creatorMode?: PermissionMode;
     // Not to sit under the thread in startedBy in the sidebar
     // (docs/protocol/threads.md, "Nested threads").
     detached?: boolean;
@@ -56,9 +85,19 @@ export const newThreadsPart = {
     // The CLI the app had started ahead of it (threads.warm,
     // runner/warm-start.ts): the thread is made under its id.
     warmId?: string;
-  }): { thread: ThreadSummary; turnId: string } {
-    if (!params.text && !params.images?.length) throw new RpcError(ErrorCode.badParams, 'text or images required');
+    // Its first message is another thread's words though no startedBy says
+    // so: a create relayed from the main Mac for one of its threads
+    // (sync.ts). Held to the new thread's own mode (startCeiling).
+    fromThread?: true;
+    // Its first message is outside content (an email) with nobody watching:
+    // held back until Mike writes there (runner/outside.ts). A thread that
+    // a held-back one starts is held back too.
+    outside?: string;
+  }, { probed }: { probed?: ReadonlySet<string> } = {}): { thread: ThreadSummary; turnId: string } {
+    if (!params.text && !params.images?.length && !params.videos?.length) throw new RpcError(ErrorCode.badParams, 'text or images required');
     checkImages(params.images ?? []);
+    checkVideos(params.videos ?? []);
+    this.checkCreator(params.startedBy?.threadId, params.creatorMode);
     const projectIds = params.projectIds ?? [];
     if (projectIds.length) {
       const projects = this.projects;
@@ -67,11 +106,21 @@ export const newThreadsPart = {
       for (const p of projectIds) projects.get(p);
     }
     const warmId = params.id === undefined && !projectIds.length ? params.warmId : undefined;
-    const { st, notes, loginNote, spare } = this.makeThread(params, warmId);
+    const { st, notes, loginNote, spare } = this.makeThread(params, warmId, probed);
     if (params.starred) st.rec.starredAt = this.isoNow();
     if (spare) this.cli(st, { kind: 'claim', spare });
     if (projectIds.length) this.projects!.changeMembership(st.rec.id, { add: projectIds, by: 'mike' });
-    const turnId = this.sendTo(st, params.text ?? '', params.images ?? [], { origin: params.origin, wakeReason: params.wakeReason, scheduleId: params.scheduleId });
+    const by = params.startedBy;
+    // Started (or its schedule made or changed) by a thread outside content
+    // holds back: it starts held back too (runner/outside.ts).
+    const starters = [by?.threadId ?? (by?.kind === 'schedule' ? by.scheduledBy : undefined), ...(by?.kind === 'schedule' ? (by.editedBy ?? []) : [])];
+    const outside = params.outside ?? starters.map((id) => (id ? this.threads.get(id)?.rec.outside?.source : undefined)).find(Boolean);
+    const turnId = this.sendTo(st, params.text ?? '', params.images ?? [], {
+      origin: params.origin, wakeReason: params.wakeReason, scheduleId: params.scheduleId,
+      ceiling: st.rec.scheduleStartCeiling,
+      ...(outside ? { outside } : {}),
+      ...(params.videos?.length ? { videos: params.videos } : {}),
+    });
     // Under the first turn, so they read as part of starting it.
     for (const text of notes) this.emit(st, { type: 'system.note', text }, st.rt.turn?.turnId ?? turnId);
     // Kept on show by its shape, as moveLogin's is (is_login_note).
@@ -80,56 +129,64 @@ export const newThreadsPart = {
     return { thread: this.summary(st), turnId };
   },
 
-  // A quick ask the phone already answered out loud (docs/protocol/moves.md, Sync,
-  // "quickAsk"), kept as a thread so Mike can carry on in it. It's made as a
-  // create with no folder would be, but no turn runs: the exchange is
-  // written as a finished turn, seen, and the first message sent to it
-  // starts a fresh session with a handoff note saying how it began.
-  quickAsk(this: Runner, params: { question: string; answer: string; sources?: { title: string; url: string }[]; askedAt?: number }): { thread: ThreadSummary } {
-    const question = params.question.trim();
-    const answer = params.answer.trim();
-    if (!question || !answer) throw new RpcError(ErrorCode.badParams, 'question and answer required');
-    // A follow-up is usually spoken and waited on, so it starts on a small
-    // quick model. Mike picked Haiku 5.5 over GPT-6-Luna on 31 Oct as the
-    // smarter of the two, though Luna is quicker on long replies (about 10 s
-    // for 300 words against 21 to 31). Luna is for a runner with no Claude
-    // login. With neither it's the account's default, as naming a model the
-    // login can't run would write a note into the thread.
-    const usable = this.usableAccounts();
-    const speed = usable.some((a) => a.provider === 'claude')
-      ? { model: HAIKU, onlyProvider: 'claude' as const }
-      : usable.some((a) => a.provider === 'codex')
-        ? { model: ASK_CODEX_MODEL, onlyProvider: 'codex' as const, effort: 'low' as const }
-        : {};
-    const { st, notes } = this.makeThread({ text: question, origin: 'phone', worktree: false, ...speed });
-    const { rec } = st;
-    delete rec.explicitModel;
-    const turnId = crypto.randomUUID();
-    const sources = (params.sources ?? []).filter((x) => x?.url).slice(0, 10);
-    const links = sources.map((x) => `- [${(x.title || x.url).replace(/[[\]]/g, '')}](${x.url})`).join('\n');
-    const text = links ? `${answer}\n\n${links}` : answer;
-    // In the order startTurn writes them: a user.message after turn.started
-    // would read as one sent while the turn ran.
-    this.emit(st, userMessage({ turnId, text: question, images: [], origin: 'phone' }), turnId);
-    this.emit(st, { type: 'turn.started', turnId }, turnId);
-    this.emit(st, { type: 'assistant.text', itemId: crypto.randomUUID(), text }, turnId);
-    this.emit(st, { type: 'system.note', text: 'Answered by Ask from Agent Archive' }, turnId);
-    for (const note of notes) this.emit(st, { type: 'system.note', text: note }, turnId);
-    const askedAt = params.askedAt !== undefined && Number.isFinite(params.askedAt) ? params.askedAt : this.clock.now();
-    const done = this.emit(st, { type: 'turn.completed', turnId, outcome: 'completed', durationMs: Math.max(0, this.clock.now() - askedAt), needs: 'nothing' }, turnId);
-    rec.needs = { seq: done.seq, needs: 'nothing' };
-    rec.preview = oneLine(answer, LIMITS.previewChars);
-    rec.lastTurnCompletedSeq = done.seq;
-    rec.lastSeenSeq = done.seq;
-    // The answer came from a fast model, not a session of this thread's.
-    rec.handoff = { fromCwd: rec.cwd, fromAccountId: rec.accountId, quickAsk: true };
+  // A thread a thread starts is allowed at the mode that thread had as it
+  // asked (create's creatorMode). Lowered since, while the call waited on a
+  // folder, a card or the model lists, nothing is made: create runs in one
+  // go from here, so no other call lowers it in between. One a draining
+  // runner has goes by the mode that runner says; one deleted meanwhile, or
+  // not known here at all, counts as Ask (a create relayed from another Mac
+  // carries no creatorMode: it was checked where it asked).
+  checkCreator(this: Runner, threadId: string | undefined, creatorMode: PermissionMode | undefined): void {
+    if (!threadId || creatorMode === undefined) return;
+    const st = this.threads.get(threadId);
+    const now = st && !st.rt.deleted ? heldMode(st.rec) : (this.modeElsewhere?.(threadId) ?? 'ask');
+    if (raises(ceilingMode(creatorMode), ceilingMode(now))) throw new RpcError(ErrorCode.notAllowed, LOWERED_SINCE);
+  },
+
+  // A thread's send_message, allowed at `mode` (runner.ts SendOptions
+  // sender): lowered since, refused here as it's queued (finding 226). On a
+  // draining runner a sender it doesn't know is the primary's, sending to a
+  // thread it still has, and was checked there just before; on the primary
+  // one it doesn't know (deleted meanwhile) counts as Ask, as for a creator.
+  checkSender(this: Runner, sender: { threadId: string; mode: PermissionMode }): void {
+    const st = this.threads.get(sender.threadId);
+    const now = st && !st.rt.deleted ? heldMode(st.rec) : (this.modeElsewhere?.(sender.threadId) ?? (this.draining ? undefined : 'ask'));
+    if (now !== undefined && raises(ceilingMode(sender.mode), ceilingMode(now))) throw new RpcError(ErrorCode.notAllowed, LOWERED_SINCE);
+  },
+
+  // Box mode: the box's thread never reached it. Its last box stopped
+  // before it saved anything, so this one started with nothing to restore,
+  // and the create was that box's. Before, it said there was nothing to
+  // save every time it was asked, so it never slept and ran until its
+  // day's hours were up. The thread is made again here as it was named,
+  // with no turn and a note saying what was lost, so it saves and sleeps,
+  // and the next message carries on from it.
+  // Fails closed to `ask` if the original permissionMode isn't known, and
+  // seeds the event log past `afterSeq` so new events never collide with
+  // seqs already mirrored on the backend.
+  boxThreadLost(this: Runner, params: { id: string; cwd: string; title?: string; model?: string; permissionMode?: PermissionMode; afterSeq?: number }): ThreadSummary {
+    const { st } = this.makeThread({
+      text: params.title?.trim() || 'Cloud thread',
+      id: params.id,
+      cwd: params.cwd,
+      accountId: 'claude-main',
+      ...(params.title?.trim() ? { title: params.title } : {}),
+      ...(params.model ? { model: params.model } : {}),
+      permissionMode: params.permissionMode ?? 'ask',
+      worktree: false,
+      keepPick: true,
+    });
+    if (params.afterSeq && params.afterSeq > 0) {
+      this.store.log(st.rec.id).seedSeq(params.afterSeq);
+      st.rec.lastSeq = params.afterSeq;
+    }
+    this.emit(st, { type: 'system.note', text: BOX_THREAD_LOST_NOTE, boxLost: true });
     this.markDirty(st);
-    void this.titleFromModel(st, question, answer);
-    return { thread: this.summary(st) };
+    return this.summary(st);
   },
 
   // The tour's sample threads (docs/protocol.md, threads.samples; samples.ts):
-  // made up exchanges written as finished turns, like a quick ask, in the
+  // made up exchanges written as finished turns, in the
   // folder the app gives (~/ThreadbearThreads/Welcome, where its example patch
   // is), so someone new has threads to hibernate, archive and look round.
   // Asking again makes them afresh; remove deletes them all, archived and
@@ -176,12 +233,15 @@ export const newThreadsPart = {
   // its folder, login, model and effort as create picks them.
   makeThread(this: Runner, params: {
     text: string;
+    images?: ImageRef[];
+    videos?: PhoneVideoInput[];
     cwd?: string;
     accountId?: string;
     poolId?: string;
     provider?: Provider;
     onlyProvider?: Provider;
     model?: string;
+    modelFallback?: boolean;
     effort?: EffortLevel;
     permissionMode?: PermissionMode;
     title?: string;
@@ -189,16 +249,19 @@ export const newThreadsPart = {
     scheduleId?: string;
     worktree?: boolean;
     startedBy?: ThreadStartedBy;
+    creatorMode?: PermissionMode;
+    fromThread?: true;
     detached?: boolean;
     coordinatorHelperFor?: string;
     id?: string;
-  }, warmId?: string): { st: ThreadState; notes: string[]; loginNote?: string; spare?: Spare } {
+    keepPick?: boolean;
+  }, warmId?: string, probed?: ReadonlySet<string>): { st: ThreadState; notes: string[]; loginNote?: string; spare?: Spare } {
     // A request waiting for model catalogs can try again with the warm CLI.
     const warm = warmId && this.spare?.id === warmId && !this.threads.has(warmId) ? this.spare : undefined;
     let draft;
     try {
       this.checkAccepting();
-      draft = this.draftRecord(params, warm);
+      draft = this.draftRecord(params, warm, probed);
     } catch (e) {
       if (!(e instanceof ModelListsPending)) this.claimSpare(warm?.id)?.session.kill();
       throw e;
@@ -215,7 +278,7 @@ export const newThreadsPart = {
     this.threads.set(rec.id, st);
     // What Mike picked last is what the next thread starts on, so a
     // schedule's own login or pool (a 9:00 standup's) doesn't move it.
-    if (params.origin === 'schedule' || params.coordinatorHelperFor) {
+    if (params.keepPick || params.origin === 'schedule' || params.coordinatorHelperFor) {
       /* keep the last pick */
     } else if (!poolId) this.rememberAccount(account.id);
     else if (params.poolId !== undefined) this.rememberPool(poolId);
@@ -227,12 +290,15 @@ export const newThreadsPart = {
   // (runner/warm-start.ts), under the ids given.
   draftRecord(this: Runner, params: {
     text: string;
+    images?: ImageRef[];
+    videos?: PhoneVideoInput[];
     cwd?: string;
     accountId?: string;
     poolId?: string;
     provider?: Provider;
     onlyProvider?: Provider;
     model?: string;
+    modelFallback?: boolean;
     effort?: EffortLevel;
     permissionMode?: PermissionMode;
     title?: string;
@@ -240,10 +306,12 @@ export const newThreadsPart = {
     scheduleId?: string;
     worktree?: boolean;
     startedBy?: ThreadStartedBy;
+    creatorMode?: PermissionMode;
+    fromThread?: true;
     detached?: boolean;
     coordinatorHelperFor?: string;
     id?: string;
-  }, ids?: { id: string; sessionId: string }): { rec: ThreadRecord; account: Account; poolId?: string; notes: string[]; loginNote?: string } {
+  }, ids?: { id: string; sessionId: string }, probed?: ReadonlySet<string>): { rec: ThreadRecord; account: Account; poolId?: string; notes: string[]; loginNote?: string } {
     // A box runs one thread (docs/virtual-runners.md, decision 1): only that
     // one, once, under its own id. Anything else asks the main Mac
     // (create_thread from a box files a request, as from any runner key).
@@ -259,9 +327,15 @@ export const newThreadsPart = {
     // keepAccount pins new threads to its own account.
     let poolId: string | undefined;
     let accountId = params.accountId;
+    let model = params.model;
+    let usesFallback = false;
+    const modelFallback = Boolean(params.origin === 'schedule' && params.poolId && params.model && params.modelFallback && !accountId);
     if (accountId === undefined && (params.poolId !== undefined || !peekRunnerJson(this.cfg.home).defaults?.keepAccount)) {
-      const picked = this.pickForNew({ poolId: params.poolId, cwd, model: params.model, provider: params.provider, onlyProvider: params.onlyProvider });
-      if (picked) ({ poolId, accountId } = picked);
+      const picked = this.pickForNew({ poolId: params.poolId, cwd, model, modelFallback, provider: params.provider, onlyProvider: params.onlyProvider, probed });
+      if (picked) {
+        ({ poolId, accountId } = picked);
+        usesFallback = picked.useDefaultModel === true;
+      }
     }
     // A schedule pinned to a signed-out login runs this time on a pool
     // holding it (pools.ts, standInFor), saying so as a pool move would.
@@ -279,24 +353,29 @@ export const newThreadsPart = {
     accountId ??= this.defaultAccountId();
     const account = this.accounts.get(accountId);
     if (!account) throw new RpcError(ErrorCode.accountNotFound, `No account called ${accountId}`);
+    const fallbackModel = usesFallback ? this.scheduleFallbackModel(account, this.clock.now()) : undefined;
+    if (usesFallback) model = fallbackModel ?? undefined;
     this.checkProvider(account);
-    if (params.model && account.models === undefined && account.provider !== 'claude' && account.provider !== 'codex') throw new ModelListsPending([account]);
+    if (model && account.models === undefined && account.provider !== 'claude' && account.provider !== 'codex') throw new ModelListsPending([account]);
     if (!isDirectory(cwd)) throw new RpcError(ErrorCode.badParams, `Folder not found: ${cwd}`);
     // A folder the old sandbox experiment shut threads in (config.ts).
     const retired = this.retiredSandbox(cwd);
     if (retired) throw new RpcError(ErrorCode.badParams, retired);
     const now = this.isoNow();
     const id = params.id ?? ids?.id ?? crypto.randomUUID();
+    const permissionMode = params.permissionMode ?? this.cfg.defaults.permissionMode ?? 'full';
     const rec: ThreadRecord = {
       id,
-      title: params.title?.trim() ? cutSafely(params.title.trim(), 200) : titleFrom(params.text),
+      title: params.title?.trim() ? cutSafely(params.title.trim(), 200) : titleFrom(params.text, !params.images?.length && params.videos?.length ? 'Video' : 'Image'),
       titleSet: Boolean(params.title?.trim()),
       cwd,
       accountId,
       ...(poolId ? { poolId } : {}),
+      ...(poolId && modelFallback ? { modelFallback: true as const } : {}),
+      ...startCeiling(params, permissionMode),
       provider: account.provider,
       // None named: runner.json's default (a new install's is auto), else full.
-      permissionMode: params.permissionMode ?? this.cfg.defaults.permissionMode ?? 'full',
+      permissionMode,
       status: 'idle',
       createdAt: now,
       updatedAt: now,
@@ -311,10 +390,17 @@ export const newThreadsPart = {
       pendingApprovals: [],
       ...(params.coordinatorHelperFor ? { coordinatorHelperFor: params.coordinatorHelperFor } : {}),
     };
-    const checked = this.checkSettings(account, params.model || this.defaultModelFor(account.provider), params.effort ?? this.defaultEffortFor(account.provider));
+    const selectedModel = usesFallback ? model : model || this.defaultModelFor(account.provider);
+    const checked = this.checkSettings(account, selectedModel, params.effort ?? this.defaultEffortFor(account.provider));
+    if (usesFallback && fallbackModel !== null) {
+      const uses = checked.model ?? account.defaultModel;
+      checked.notes.unshift(`${params.model} is unavailable in the schedule's pool, so this run uses ${uses ? modelTitle(account, uses) : "the account's default model"}.`);
+    }
     if (checked.model) {
       rec.model = checked.model;
-      if (params.model === checked.model) rec.explicitModel = explicitModelKind(account, checked.model);
+      if (!usesFallback && model === checked.model) {
+        rec.explicitModel = explicitModelKind(account, checked.model);
+      }
     }
     if (checked.effort) rec.effort = checked.effort;
     // Whether the first turn should look for a worktree patch. Reading the
@@ -322,7 +408,8 @@ export const newThreadsPart = {
     // files at all (most of them) starts its CLI straight away as before.
     if (params.worktree !== false && this.mayWantWorktree(cwd)) rec.worktreePending = true;
     if (params.origin === 'schedule' && params.scheduleId) rec.schedule = { id: params.scheduleId, title: params.title?.trim() || rec.title };
-    const startedBy = params.origin === 'schedule' && params.scheduleId ? { kind: 'schedule' as const, label: 'Schedule' } : params.startedBy;
+    const { scheduledBy, editedBy } = params.startedBy?.kind === 'schedule' ? params.startedBy : {};
+    const startedBy = params.origin === 'schedule' && params.scheduleId ? { kind: 'schedule' as const, label: 'Schedule', ...(scheduledBy ? { scheduledBy } : {}), ...(editedBy?.length ? { editedBy } : {}) } : params.startedBy;
     if (startedBy) {
       // Its title as it is now, for the row's tooltip: that thread may be
       // renamed, archived or deleted later.

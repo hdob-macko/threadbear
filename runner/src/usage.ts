@@ -21,7 +21,7 @@ import type { UsageHistory } from './usage-history.ts';
 // room or its block (Gemini's Claude and GPT group): a block never waits on
 // their reset, and a recheck finding them out isn't one still out
 // (Runner.recordReading).
-export type UsageReading = { windows: UsageWindow[]; blocked?: boolean; blockedUntil?: number; email?: string; plan?: string; resets?: UsageResets; aside?: string[] };
+export type UsageReading = { windows: UsageWindow[]; full?: boolean; blocked?: boolean; blockedUntil?: number; email?: string; plan?: string; resets?: UsageResets; aside?: string[] };
 
 // The windows of a reading that can decide its room or block.
 export function decidingWindows(reading: { windows: UsageWindow[]; aside?: string[] }): UsageWindow[] {
@@ -45,6 +45,11 @@ export const STALE_MS = 15 * 60_000;
 export const POLL_MS = 60_000;
 // The longest delay setTimeout takes (scheduleWake).
 export const MAX_TIMER_MS = 2 ** 31 - 1;
+// How long another runner's block with no window at its limit to end it
+// counts here after its reading: the 30 minutes a turn's own gets
+// (pools.ts UNKNOWN_WAIT_MS). That runner's row can say blocked for good
+// once it's away (asleep, say).
+export const SHARED_BLOCK_MS = 30 * 60_000;
 
 const WINDOW_KINDS: readonly UsageWindowKind[] = ['five_hour', 'weekly', 'weekly_model', 'daily', 'monthly', 'allowance', 'other'];
 // Kinds an account has at most one of. The rest (per-model weeks,
@@ -53,6 +58,14 @@ const SINGLE_KINDS = new Set<UsageWindowKind>(['five_hour', 'weekly', 'daily', '
 
 function windowKey(w: UsageWindow): string {
   return SINGLE_KINDS.has(w.kind) ? w.kind : `${w.kind}:${w.title}`;
+}
+
+// How long a window without a resetsAt can remain after a newer reading omits
+// it before it's treated as a retired/legacy window and dropped.
+function timelessMaxAgeMs(kind: UsageWindowKind): number {
+  if (kind === 'five_hour') return 5 * 3_600_000;
+  if (kind === 'daily') return 24 * 3_600_000;
+  return 7 * 24 * 3_600_000;
 }
 
 // ---- limits.json ----
@@ -200,11 +213,23 @@ export class UsageStore {
     this.clock = o.clock;
     this.log = o.log;
     const saved = readJsonSync<UsageFile>(this.usageFile);
+    let ended = false;
     if (saved?.version === 1 && saved.accounts && typeof saved.accounts === 'object') {
       for (const [id, a] of Object.entries(saved.accounts)) {
-        if (a && typeof a.at === 'number' && Array.isArray(a.windows)) this.live.set(id, a);
+        if (!a || typeof a.at !== 'number' || !Array.isArray(a.windows)) continue;
+        // A block saved with no end: a runner before 4 Dec 2026 could save
+        // one for a Claude login, which nothing then ended. It ends
+        // SHARED_BLOCK_MS from now unless a reading says otherwise first
+        // (a login a recheck reads is read again well before that), and is
+        // saved so, or each restart would start those minutes again.
+        if (a.blocked && a.blockedUntil === undefined) {
+          a.blockedUntil = this.clock.now() + SHARED_BLOCK_MS;
+          ended = true;
+        }
+        this.live.set(id, a);
       }
     }
+    if (ended) this.persist();
     this.loadBaseline();
   }
 
@@ -248,8 +273,19 @@ export class UsageStore {
   record(accountId: string, reading: UsageReading): void {
     const now = this.clock.now();
     const have = this.live.get(accountId);
-    const next: LiveAccount = have ? { ...have, windows: [...have.windows] } : { at: now, windows: [] };
+    // Signing another email into the same login folder (e.g. `codex login`)
+    // must drop the old account's windows, block, plan and resets rather than
+    // carrying stale 0% windows or reset counts over to the new email. Fall
+    // back to the known/baseline email when an earlier poll persisted windows
+    // without an email (before `readLimits` queried `account/read`).
+    const known = this.known.get(accountId);
+    const prevEmail = have?.email ?? known?.email ?? (known ? this.baselineFor(known)?.email : undefined);
+    const switched = Boolean(reading.email && prevEmail && reading.email.toLowerCase() !== prevEmail.toLowerCase());
+    const next: LiveAccount = have && !switched ? { ...have, windows: [...have.windows] } : { at: now, windows: [] };
     next.at = now;
+    // Full snapshots (e.g. LimitRecheck) list every live window for the
+    // login, so retired/renamed legacy windows don't linger forever.
+    if (reading.full && reading.windows.length > 0) next.windows = [];
     for (const w of reading.windows) {
       const key = windowKey(w);
       const i = next.windows.findIndex((x) => windowKey(x) === key);
@@ -268,13 +304,18 @@ export class UsageStore {
         else if (reading.blockedUntil !== undefined && Number.isFinite(reading.blockedUntil)) next.blockedUntil = reading.blockedUntil;
       } else delete next.blocked;
     }
+    const identityChanged = Boolean(
+      (reading.email && reading.email !== have?.email) ||
+      (reading.plan && reading.plan !== have?.plan) ||
+      (switched && (have?.plan !== undefined || have?.email !== undefined)),
+    );
     if (reading.email) next.email = reading.email;
     if (reading.plan) next.plan = reading.plan;
     // When it was read, so the newest read of them wins on every runner.
     if (reading.resets) next.resets = { ...reading.resets, readAt: reading.resets.readAt ?? new Date(now).toISOString() };
     this.live.set(accountId, next);
     this.persist();
-    this.changed(false, [accountId]);
+    this.changed(false, [accountId], identityChanged ? [accountId] : []);
   }
 
   // Other runners' readings (setShared from sync.ts, with this runner's own
@@ -294,10 +335,11 @@ export class UsageStore {
   }
 
   // Email and plan for titles: limits.json first (it comes from the
-  // profile endpoint), then the account's own last reading.
+  // profile endpoint), then the account's own last reading — unless live
+  // saw a different email signed into the same folder since limits.json.
   identityFor(account: KnownAccount): { email?: string; plan?: string } {
-    const base = this.baselineFor(account);
     const live = this.live.get(account.id);
+    const base = this.effectiveBaseline(account, live);
     const out: { email?: string; plan?: string } = {};
     const email = base?.email ?? live?.email;
     if (email) out.email = email;
@@ -306,10 +348,24 @@ export class UsageStore {
     return out;
   }
 
+  private effectiveBaseline(account: KnownAccount, live: LiveAccount | undefined): BaselineAccount | undefined {
+    const base = this.baselineFor(account);
+    if (base?.email && live?.email && base.email.toLowerCase() !== live.email.toLowerCase() && live.at >= base.readAt) return undefined;
+    return base;
+  }
+
   // The store's clock, so the hint the registry works out from a reading
   // (reset-hint.ts) is on the same time as the reading.
   now(): number {
     return this.clock.now();
+  }
+
+  // When a live timed block (e.g. a 30-minute fallback when a 5-hour limit
+  // hit without a cached reset) expires, if still active.
+  blockedUntil(accountId: string): number | undefined {
+    const live = this.live.get(accountId);
+    if (!live?.blocked || live.blockedUntil === undefined) return undefined;
+    return live.blockedUntil > this.clock.now() ? live.blockedUntil : undefined;
   }
 
   usageFor(account: KnownAccount): AccountUsage | undefined {
@@ -321,9 +377,9 @@ export class UsageStore {
 
   private compute(account: KnownAccount): AccountUsage | undefined {
     const now = this.clock.now();
-    const base = this.baselineFor(account);
     const live = this.live.get(account.id);
-    const email = (account.email ?? live?.email ?? base?.email)?.toLowerCase();
+    const base = this.effectiveBaseline(account, live);
+    const email = (live?.email ?? account.email ?? base?.email)?.toLowerCase();
     const shared = email ? this.shared.get(`${account.provider}:${email}`) : undefined;
     // Newer wins, window by window: Token Stats, this runner's own turns,
     // then other runners' readings of the same login.
@@ -340,13 +396,14 @@ export class UsageStore {
       if (!have || shared!.at > have.at) merged.set(windowKey(w), { w, at: shared!.at, from: 'shared' });
     }
     // Another machine found it at its limit after this one last read it:
-    // blocked here too, until a window at the limit resets.
+    // blocked here too, until a window at the limit resets, or with none
+    // to say, for SHARED_BLOCK_MS after that reading.
     const sharedBlocked =
       !!shared?.usage.blocked &&
       shared.at > (live?.at ?? 0) &&
       (() => {
         const ends = shared.usage.windows.filter((w) => w.remainingPercent < 1 && w.resetsAt).map((w) => Date.parse(w.resetsAt!));
-        return ends.length === 0 || ends.some((t) => t > now);
+        return ends.length === 0 ? now < shared.at + SHARED_BLOCK_MS : ends.some((t) => t > now);
       })();
     const blocked = (!!live?.blocked && (live.blockedUntil === undefined || now < live.blockedUntil)) || sharedBlocked;
     if (merged.size === 0 && !blocked) return undefined;
@@ -364,6 +421,7 @@ export class UsageStore {
       // only one after it counts.
       const reset = m.w.resetsAt ? Date.parse(m.w.resetsAt) : NaN;
       if (reset <= now && latest > m.at && latest > reset) continue;
+      if (!m.w.resetsAt && latest > m.at && latest - m.at > timelessMaxAgeMs(m.w.kind)) continue;
       windows.push(afterReset(m.w, now));
     }
     if (live && live.at > newest.at) newest = { at: live.at, from: 'live' };
@@ -452,6 +510,7 @@ export class UsageStore {
       times.push(...resetHintTimes(u));
     }
     if (this.baseline) times.push(this.baseline.generatedAt + STALE_MS + 1);
+    for (const s of this.shared.values()) if (s.usage.blocked) times.push(s.at + SHARED_BLOCK_MS);
     const next = Math.min(...times.filter((t) => t > now));
     if (!Number.isFinite(next)) return;
     if (this.wakeTimer && this.wakeAt === next) return;
@@ -469,7 +528,7 @@ export class UsageStore {
   // Tells listeners which accounts' usage changed since it was last
   // reported. A live reading only counts once a window has moved by a
   // point; a new limits.json or a reset counts whatever changed.
-  private changed(exact: boolean, also: string[] = []): void {
+  private changed(exact: boolean, also: string[] = [], forced: string[] = []): void {
     const ids: string[] = [];
     for (const a of this.known.values()) {
       const now = this.compute(a);
@@ -478,13 +537,13 @@ export class UsageStore {
       const hint = JSON.stringify(resetHint({ usage: now }, this.clock.now()) ?? null);
       const hintWas = this.sentHint.get(a.id);
       this.sentHint.set(a.id, hint);
-      if (!sameUsage(was, now, exact) || (hintWas !== undefined && hintWas !== hint)) {
+      if (forced.includes(a.id) || !sameUsage(was, now, exact) || (hintWas !== undefined && hintWas !== hint)) {
         this.sent.set(a.id, now);
         ids.push(a.id);
       }
     }
     // An account no client has asked about yet still gets reported once.
-    for (const id of also) if (!this.known.has(id) && !ids.includes(id)) ids.push(id);
+    for (const id of [...also, ...forced]) if (!this.known.has(id) && !ids.includes(id)) ids.push(id);
     this.scheduleWake();
     if (!ids.length) return;
     for (const fn of this.listeners) {

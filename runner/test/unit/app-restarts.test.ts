@@ -415,7 +415,7 @@ test('a build due after a handover is dropped when the app rolls back', () => {
   assert.ok(watcher.isWatching(thread.id));
 });
 
-test('the Swift app\'s tree is its app and dock folders\' trees', async () => {
+test('a tree joins its folders\' trees with +', async () => {
   const { execFileSync } = await import('node:child_process');
   const fs = await import('node:fs');
   const { realGit } = await import('../../src/app-restarts.ts');
@@ -423,15 +423,16 @@ test('the Swift app\'s tree is its app and dock folders\' trees', async () => {
   const repo = h.runner.get(thread.id).cwd;
   const git = (...a: string[]) => execFileSync('git', ['-C', repo, ...a], { encoding: 'utf8' }).trim();
   git('init', '-q', '-b', 'main');
-  for (const d of ['app', 'dock']) {
+  for (const d of ['desktop', 'shared']) {
     fs.mkdirSync(`${repo}/${d}`, { recursive: true });
     fs.writeFileSync(`${repo}/${d}/f`, d);
   }
   git('add', '.');
   git('-c', 'user.name=t', '-c', 'user.email=t@t', 'commit', '-qm', 'x');
-  // As app/build-app.sh makes it.
-  const expected = git('rev-parse', 'HEAD:app', 'HEAD:dock').split('\n').join('+');
-  assert.equal(realGit.tree!(repo, git('rev-parse', 'HEAD'), ['app', 'dock']), expected);
+  const head = git('rev-parse', 'HEAD');
+  // As desktop/scripts/make-bundle.sh makes it.
+  assert.equal(realGit.tree!(repo, head, ['desktop']), git('rev-parse', 'HEAD:desktop'));
+  assert.equal(realGit.tree!(repo, head, ['desktop', 'shared']), git('rev-parse', 'HEAD:desktop', 'HEAD:shared').split('\n').join('+'));
 });
 
 test('a done turn waiting on the app restart hibernates until it comes, then wakes', () => {
@@ -459,6 +460,23 @@ test('a done turn waiting on the app restart hibernates until it comes, then wak
   assert.equal(t.awaitingAppRestart, undefined);
   assert.ok(['starting', 'running'].includes(t.status), 'the restart message started a turn');
   assert.match(said(h, thread.id).message, /Check Edit shows beside Copy\./);
+});
+
+test('a done turn waiting on the app restart stays up while its own work runs, as hibernating would stop it', () => {
+  let watcher!: AppRestarts;
+  const h = makeHarness(undefined, {}, { awaitingAppRestart: (id) => watcher.isWatching(id) });
+  watcher = new AppRestarts({ runner: h.runner, home: h.home, clock: h.clock, log: nullLogger });
+  const { thread } = h.runner.create({ text: 'Add Edit to draft boxes', accountId: 'claude-3' });
+  const s = h.adapter.last;
+  s.init();
+  watcher.appHello(D1, 'desktop');
+  watcher.watch(thread.id);
+  s.out({ kind: 'tasks', tasks: [{ id: 'a1', type: 'local_agent', kind: 'agent', description: 'Fix the dock' }] });
+  s.out({ kind: 'event', event: { type: 'tool.call', itemId: 'e1', name: 'mcp__threadbear__end_turn', kind: 'mcp', title: 'end_turn', input: { needs: 'nothing' } } });
+  s.text('m1', 'Landed; the dock fix is still going.');
+  s.result('completed');
+  assert.equal(h.runner.get(thread.id).snoozedUntil, undefined);
+  assert.equal(s.killed, false);
 });
 
 test("Mike hibernating a thread that waits on the app makes it his own snooze", () => {
@@ -543,4 +561,41 @@ test('a wait with no commit to look for is still listed', () => {
   });
   watcher.watch(thread.id);
   assert.deepEqual(watcher.waitingFor(thread.id), {});
+});
+
+test('a thread hibernating for a timed snooze only gets a note and stays asleep', () => {
+  const { h, watcher, thread } = setUp();
+  h.adapter.last.result('completed');
+  watcher.appHello(A);
+  watcher.watch(thread.id);
+  const tomorrow = new Date(h.clock.now() + 20 * 60 * 60_000).toISOString();
+  h.runner.update({ threadId: thread.id, snoozedUntil: tomorrow });
+  watcher.appHello(B);
+  assert.equal(said(h, thread.id).message, undefined, 'does not wake early');
+  assert.match(String(said(h, thread.id).note), /this thread is hibernating/);
+  assert.equal(h.runner.get(thread.id).snoozedUntil, tomorrow, 'keeps its timed snooze');
+});
+
+test('a thread hibernating for the app restart itself still wakes when the app comes back', () => {
+  const { h, watcher, thread } = setUp();
+  h.adapter.last.result('completed');
+  h.runner.awaitingAppRestart = (id) => watcher.isWatching(id);
+  watcher.appHello(A);
+  watcher.watch(thread.id);
+  const until = new Date(h.clock.now() + 24 * 60 * 60_000).toISOString();
+  h.runner.update({ threadId: thread.id, snoozedUntil: until }, { thenPark: [{ kind: 'forApp' }] });
+  watcher.appHello(B);
+  assert.match(String(said(h, thread.id).message), /restarted onto bbbb222/);
+  assert.equal(h.runner.get(thread.id).snoozedUntil, undefined, 'woken for the app restart');
+});
+
+test('a thread with an agent backstop snooze alongside wait_for_app_restart still wakes on app restart', () => {
+  const { h, watcher, thread } = setUp();
+  h.adapter.last.result('completed');
+  watcher.appHello(A);
+  watcher.watch(thread.id);
+  const later = new Date(h.clock.now() + 2 * 60 * 60_000).toISOString();
+  h.runner.update({ threadId: thread.id, snoozedUntil: later, byAgent: true });
+  watcher.appHello(B);
+  assert.match(String(said(h, thread.id).message), /restarted onto bbbb222/);
 });

@@ -9,20 +9,24 @@ Agents that speak the [Agent Client Protocol](https://agentclientprotocol.com)
 Where one's CLI isn't installed and logged in, no account or pool of its
 appears. `runner.json`'s `cursorPath`,
 `opencodePath`, `grokPath` and `antigravityPath` set a binary by hand; otherwise each is found
-where it installs (Antigravity: an `agy_acp_server.par` on the PATH).
+where it installs (Antigravity: `~/.local/bin/agy`, `agy` on the PATH on a Mac, or an `agy_acp_server.par` on the PATH, the first signed in, as the file a link leads to).
 
 - **One login each**, per machine, ids `opencode-main`, `cursor-main`,
   `grok-main` (signed in: `~/.grok/auth.json` exists, never opened) and
-  `antigravity-main` (signed in: `$GEMINI_HOME/antigravity-acp/acp_token.json`,
-  `~/.gemini` by default, exists, never opened). No
+  `antigravity-main` (signed in: `$GEMINI_HOME/antigravity-acp/acp_token.json`
+  for a `.par`, or `$GEMINI_HOME/antigravity-cli/cache/onboarding.json`
+  for `agy`, `~/.gemini` by default, exists, never opened; `agy` keeps its
+  token in the Keychain, so a turn or `agy usage --json` refused for its
+  sign-in counts it signed out, as a refused Codex one does). No
   usage readings, so a pool can't move a thread by room.
 - **Which program.** The process must say it's that agent in `initialize`, or
   the thread doesn't start. `agent` is a generic name: a file only counts as
   Cursor's by where it really lives (`~/.local/share/cursor-agent/...`), and
   only as Grok's when that's named `grok` or `grok-<version>...`. Antigravity's
-  `agy_acp_server.par` and the `localharness_external` beside it must both be
-  signed by Google (team `EQHXZ8M8AV`, checked with `codesign` on a Mac), and
-  it must call itself `antigravity-acp`.
+  `agy_acp_server.par` (with the `localharness_external` beside it) or the
+  Antigravity CLI `agy` (run as `agy acp`) must be signed by Google (team
+  `EQHXZ8M8AV`, checked with `codesign` on a Mac), and it must call itself
+  `antigravity-acp` or `Antigravity ACP Server`.
 - **Asking.** Every tool comes to the runner first. OpenCode gets `*: ask` as
   inline config, with `OPENCODE_DISABLE_PROJECT_CONFIG=1` (and 2's
   `OPENCODE_CONFIG_PROJECT_DISABLE=1`), `OPENCODE_CONFIG` blanked, a config
@@ -91,39 +95,72 @@ where it installs (Antigravity: an `agy_acp_server.par` on the PATH).
   `use_tool` naming `<server>__<tool>`: one of the session's own
   `threadbear__` tools is allowed as it comes, as the MCP server gates it. A
   rejected call ends Grok's turn (`stopReason: "cancelled"`).
-- **Antigravity** (Google's `antigravity-acp`, shown as Gemini) asks before
+- **Antigravity** (Google's `agy` CLI running `agy acp` as `Antigravity ACP
+  Server`, or legacy `antigravity-acp`, shown as Gemini) asks before
   every tool in its `default` mode, so it's never moved off it (`auto_edit`
   and `yolo` would approve by themselves), and each request is answered from
   the thread's mode. A read whose files are all inside the thread's folder
-  (as the disk has them, links followed) goes ahead without a card. It writes
-  `skills/system/run-workflow/SKILL.md` into the folder its session opens in,
-  so each session (new or resumed) opens in an empty temp folder of its own,
-  removed when the session ends, with the thread's folder in
-  `additionalDirectories`, and the first message says where the work is. Its
-  shell tool's `CommandLine` and `Cwd` are read as `command` and `cwd`, and
-  its MCP calls say `_meta.mcp: { server, tool }`. Keys for Google's API in
-  the runner's environment are blanked, so its Google sign-in is what's used.
-  It has no updater, so Update does nothing for it.
+  (as the disk has them, links followed) goes ahead without a card. Legacy
+  `agy_acp_server.par` writes `skills/system/run-workflow/SKILL.md` into the
+  folder its session opens in, so each session (new or resumed) opens in an
+  empty temp folder of its own, removed when the session ends, with the
+  thread's folder in `additionalDirectories`, and the first message says
+  where the work is. Its shell tool's `CommandLine` and `Cwd` are read as
+  `command` and `cwd`. Its MCP calls say `_meta.mcp: { server, tool }`
+  (`antigravity-acp`) or run through `call_mcp_tool` with `rawInput: {
+  ServerName, ToolName, Arguments }` (`agy acp`), which the normalizer
+  unwraps to `mcp__<ServerName>__<ToolName>`. Keys for Google's API in the
+  runner's environment are blanked, so its Google sign-in is what's used. It
+  has no updater, so Update does nothing for it.
 - **Gemini's plan usage** (since 23 Nov 2026). Antigravity's turns carry no
-  usage reading, so the runner reads the Google plan's quota itself with the
-  server's own `/usage` command, which it answers in its ACP layer with no
-  model turn and no quota spent: a short-lived process in an empty temp folder
-  (`session/new`, then `session/prompt` with the text `/usage` only if the
-  session's `available_commands_update` lists `usage`, then `session/close`).
+  usage reading, so the runner reads the Google plan's quota itself, with no
+  model turn and no quota spent, in an empty temp folder. With `agy`, it runs
+  `agy usage --json` (since 8 Dec 2026): `command.data.groups`, each with
+  `buckets` of `window` `"weekly"` or `"5h"`, `remaining_fraction` (0 to 1)
+  and `reset_time` (missing, or `1970-01-01T00:00:00Z`, for one not used
+  yet: no reset). A `.par` is asked its own `/usage` command, which it
+  answers in its ACP layer: a short-lived process (`session/new`, then
+  `session/prompt` with the text `/usage` only if the session's
+  `available_commands_update` lists `usage`, then `session/close`), whose
+  markdown is read only where it reads as expected (resets only when they
+  say UTC). A signed-out `agy usage --json` counts the login signed out.
   It's read a minute after the runner starts, whenever its last reading or
   try is 10 minutes old (`LIMITS_POLL_MS`), and 5 seconds after a Gemini turn
-  ends, at most every 2 minutes (`runner/src/limit-recheck.ts`). The answer
-  is markdown, not a contract (`runner/src/adapters/acp/agy-usage.ts`): the
-  "Gemini Models" group's weekly and 5-hour lines become the login's
-  `weekly` and `five_hour` windows (remaining percent, resets read only when
-  they say UTC), which decide its room as Claude's and Codex's do, with
-  `blocked` when either is under 1%. Any other group ("Claude and GPT
-  models") adds a `weekly_model` window, `Weekly <group>`, and an `other`
-  one, `5-hour <group>`, which never decide it: nor when a block ends, nor
-  whether a login a turn ran dry is back. `plan` is session/new's
-  `_meta.antigravity.tier.name` ("Google AI Ultra"), sent only with a reading. An answer that doesn't
-  read, or no Gemini group (or two), is no reading: nothing is recorded and
-  nothing is shown as an error. The login's token is never read.
+  ends, at most every 2 minutes (`runner/src/limit-recheck.ts`). Either way
+  (`runner/src/adapters/acp/agy-usage.ts`) the "Gemini Models" group's weekly
+  and 5-hour become the login's `weekly` and `five_hour` windows, and any
+  other group ("Claude and GPT models") adds a `weekly_model` window,
+  `Weekly <group>`, and an `other` one, `5-hour <group>`. On a `.par`, which
+  runs only Gemini, the Gemini windows decide the login's room as Claude's
+  and Codex's do, `blocked` when either is under 1%, and the others never
+  decide it: nor when a block ends, nor whether a login a turn ran dry is
+  back. On `agy`, once its model list shows Claude models, each group decides
+  for its own models (`viewForModel` in `runner/src/runner/models.ts`): the
+  login is `blocked` only when every group is out (until the first that says
+  when resets), a turn that runs out marks only its own group's window at 0%,
+  held there until its reset (a reading that shows any of the group's
+  windows out gives it, the last of their resets, earlier or later than
+  the one it had, and a pinned thread's wait shortens with it) or a
+  reading with more room in that group than the last real reading had (a
+  reading showing it out sets that; a turn's group is the model the agent
+  says its prompt went on), and pools, waits, schedules and coordinators
+  judge each login by the group of the model a turn there would run (on
+  another provider, the one a move or a new thread gives it; a schedule's
+  fallback waits for whichever group is back first). Either group coming
+  back counts a login a turn ran dry back. A model list that couldn't be
+  read is tried again 5 minutes on, and read again when the install
+  changes (an `agy` signed in where a `.par` ran, or updated in place).
+  Remaining fractions are rounded down. `plan` is session/new's `_meta.antigravity.tier.name`
+  ("Google AI Ultra"), sent only with a reading (for `agy`, the one its last
+  model list saw). An answer that doesn't read, or no Gemini group (or two),
+  is no reading: nothing is recorded and nothing is shown as an error. The
+  login's token is never read.
+- **Cursor's plan usage** (since 29 Nov 2026). With a Cursor user API key in
+  `<data dir>/secrets/cursor-api-key` (or `CURSOR_API_KEY`), the runner trades
+  it for a token at api2.cursor.sh and asks the dashboard's usage, plan and
+  account RPCs on Gemini's timetable, with no process. Without one, there's no
+  reading and the card says "Needs a Cursor API key"; the rest is in
+  `runner/src/adapters/acp/cursor-usage.ts`.
 - **Cards for ACP tools.** Every frame of a tool call (its updates and its
   permission requests) is kept by id for the session, and a call is judged
   on all of them: what it said earlier can't be washed out by a later
@@ -156,6 +193,9 @@ where it installs (Antigravity: an `agy_acp_server.par` on the PATH).
   version feed to compare with: `clis.list` has a row for each, and
   `clis.update` runs the agent's own updater when asked. `clis.setPolicy` does
   nothing for them, and `THREADBEAR_CLI_UPDATES=off` turns updating off.
+- **Gemini startup.** Antigravity can take longer to launch on a busy Mac.
+  When starting or resuming a thread on Gemini, the runner gives ACP
+  `initialize` the same 90-second limit as opening a session.
 - **Not offered:** rewind, steering
   (a message sent during a turn runs next).
 
@@ -294,7 +334,7 @@ type StandingInstructions = {
   message, not in a fresh session's instructions, can fade in a compaction, as a
   project's joined line can.
 
-With the `recipes` experiment on, the habits of the recipes the user has
+The habits of the recipes the user has
 switched on are given after these, in the same message and the same note
 when either changes (projects.md, "Habits").
 
@@ -363,126 +403,13 @@ thread, gone on quit); each follow-up sends the earlier answers again as
 `earlier`. Private folders, the pool and the budget apply as for any
 model call.
 
-## Hibernate in words
-
-Besides the presets and a picked time, Mike can say when a thread should
-come back in his own words: "tomorrow morning", "Friday 9am", "at the
-weekend", "in a few weeks", "next time I talk about woodworking". Plain
-time expressions (relative durations like "2h" or "in 2 weeks", times of
-day, "tomorrow", "tonight", "at the weekend", weekdays, calendar dates
-and ISO timestamps) are worked out locally right away (`parseWakeTime` in
-`wake-when.ts`), with no model call, so they still work when every login
-is out of room or models are off. Topics, events and fuzzy phrases
-hibernate the thread straight away (`snoozedUntil` 9999-12-31,
-`wakeWhen: { said, pending: true }`), then ask the pool's strong model
-(job `decide`: Opus on Claude first, spilling over to other small-job
-providers in the pool if Claude is out of room; feature `wake-when`) with
-the local time and time zone, the thread's title, first message and
-brief, and his words. It answers with a time, a topic, or both:
-
-- **A time** becomes `snoozedUntil`, and the thread wakes as any snooze
-  does.
-- **A topic** ("woodworking") waits for the librarian. While any thread is
-  waiting on one, every look lists them, and its answer's `wake` names the
-  ones Mike's own messages in the looked-at thread are about. Each wakes,
-  unread, with a `system.note` saying where ("Woke up: you talked about
-  woodworking in "Router table jig"."). A topic with no time has the far-off
-  `snoozedUntil`; with one, whichever comes first wakes it.
-
-The thread's own agent can ask the same in end_turn's snooze ("until the
-GPUI app replaces the Swift app"). Then the model is told it's an agent
-waiting for something to happen, and a topic is that thing said as done
-("the GPUI app has replaced the Swift app"). The runner keeps who asked
-(`by: 'agent'`, never in a `ThreadSummary`), the librarian's look lists
-those separately and wakes one only when the looked-at thread shows it has
-happened, not when it's planned or talked about, and the thread wakes
-("Woke up: to check whether …, from "GPUI Port Coordinator".") with a
-runner message giving the agent a turn to check for itself and snooze again
-with the same words if it hasn't. That message names the other thread's id
-only when send_message would let it without a card.
-
-**A check is quiet.** Both wakes that give the agent a turn to check (the
-librarian's, above, and one at a wait's latest time, below) go through
-`Runner.wakeToCheck`. The wake doesn't mark the thread unread (no `woke`
-on its summary, no notification or push): on 20 Nov 2026 a wrong guess by
-the librarian woke a thread for 26 seconds and pinged Mike's phone. How
-the check's turn ends says whether he's needed. Back to sleep (a snooze,
-`waitFor`, an archive): nothing. Anything else leaves it in the inbox,
-unread and with its "Woke up", whatever `needs` it ended with, as the
-thing has happened or the agent wants him; so does a snooze that doesn't
-take, and a turn that ends with the check still owed (it failed, or was
-stopped as it finished). Not while the runner is about to carry the turn
-on (a full login, a lost network), nor after a turn Mike's own message
-was in, and a helper thread that archives itself (A quiet inbox) is marked
-only if it stays. A mark left from before the thread slept is cleared as
-the check wakes it. A check that can't start (behind a queued message or a move, or
-held for Mike because the thread has more access than when it wrote its
-words, `runner/src/runner/ceiling.ts`) is unread at once, as any wake is. Until the check's
-turn completes, the record keeps why it woke as a line for the agent
-(`wakeNews`, with `check`: the check's message id), which goes in front of
-any other message: one that runs ahead of a check still queued is told the
-check comes next, and one after a check that never reached the agent (its
-folder gone, a restart while it was queued, Stop) is told to do the check
-then.
-
-**The latest time passing.** A wait in words with a time as well wakes at
-that time if nothing else woke it first (`Runner.wakeAtTime`; the words
-and numbers are in `wake-when.ts`):
-
-- **Mike's own** comes back as it always has, in the inbox with no turn,
-  but its `system.note` says why ("Woke up after 2 days: you haven't
-  talked about woodworking, and this was the latest it would wait
-  (Saturday 31 October, 9 am).").
-- **Its agent's** gets a turn to check for itself, as when the librarian
-  thinks it has happened: a note ("Woke up after 18 hours: still no sign
-  that …, and this was the latest it would wait (…). Its agent is checking
-  for itself.") and a runner message (`wakeReason` "The latest it would
-  wait passed") that says the time ran out with nothing seen, to check the
-  work itself, to snooze again with the same words if it hasn't happened,
-  or to end the turn with no snooze and `needs: "you"` if it never will or
-  Mike should chase it. It's quiet, as above. No check starts while the runner is still
-  starting, handing its threads over or waiting to restart: the thread
-  sleeps on, its time passed, and the next runner (or this one, a minute
-  on) gives it. The record counts these (`lateChecks: { n, waitedMs,
-  since, backOff? }`, never in a `ThreadSummary`) until Mike next writes to
-  the thread, whatever words the agent snoozes with. A snooze in words at
-  the end of the check's own turn (or of one the runner carried it on
-  with) has a latest time at least twice as far off as the last sleep was
-  meant to be, a week at most (the model's own when that is later). While
-  checks are counted a wait in words always has a latest time, even when
-  the model gives none, and a snooze that doesn't take leaves the thread
-  unread. After three checks in a row the next latest time runs no turn:
-  the thread lands in the inbox, its note adding how long it has waited
-  and that it's Mike's to decide.
-- A wake at a latest time that ran no turn is kept as a line for the agent
-  (`wakeNews`, "Note from Threadbear: this thread woke by itself on …"),
-  which goes in front of the thread's next message as news of a button
-  press does, is told again if that turn doesn't complete or the thread
-  moves to a fresh session within three days, and is dropped when the
-  thread next sleeps. A check keeps one too until its turn completes, so a
-  check that never reached the agent (its folder gone, a restart while it
-  was queued, Stop) is said with the next message, which asks for the
-  check then; a message that runs ahead of a check still queued is told
-  the check comes next.
-
-A thread archived while it slept ends its sleep quietly, as before. A
-runner that was down at the latest time gives the check once it's
-listening. A time alone (a preset, "2h", words read as only a time) wakes
-as before.
-
-The thread gets a `system.note` saying what was worked out ("Hibernating
-until Saturday 31 October, 9 am. You said "at the weekend"."). A model
-that can't say (no pool room, an answer that isn't a time or a topic)
-puts the thread back and fails the call. A private folder's thread is
-asked about with his words alone. Any other snooze, a wake or a message
-clears `wakeWhen`, and a runner that restarts while one is pending wakes
-the thread, as the answer is lost.
-
 ## Usage history
 
 The Usage panel shows more than what's left: how many tokens each login
 has spent today, how fast, and how its limits have gone down over the
-week. `usage.stats` answers with what the runner has kept:
+week. `usage.stats` answers with what the runner has kept, and
+`usage.refresh` refreshes token counts and readable login limits on demand
+before returning the same `UsageStats`:
 
 ```ts
 type UsageStats = {
@@ -598,7 +525,9 @@ thread to another login when the one it's on runs out of room.
   window, and `usage.source` is `"shared"` when another runner's was the
   newest. A shared reading Token Stats called stale is left out, and one
   that says `blocked`, taken after this runner last read the login,
-  blocks it here too until a window at its limit resets. Only readings
+  blocks it here too until a window at its limit resets, or, with none
+  at its limit to say, for 30 minutes after it was read (that runner's
+  row can say blocked for good once it's away). Only readings
   marked `byOwnerKey` (backend API 53) count, the ones the main Mac's key
   wrote; a runner key's go to nobody, and a runner takes no unmarked one
   (all of them, from an older backend). Which logins a runner key's
@@ -608,7 +537,12 @@ thread to another login when the one it's on runs out of room.
   `poolId` if given, else the pool whose `folders` holds `cwd` (the
   longest match), else `defaults.poolId` (`runner.json`'s, the pool last
   named in a `threads.create`; failing that, the pool holding
-  `defaults.accountId`). When a `model` is named, the runner looks for
+  `defaults.accountId`). A pool with `folders` is never that default, and
+  naming it isn't saved as `defaults.poolId` (nor a login only such pools
+  hold as `defaults.accountId`, nor picked as the default login): it's
+  for its folders' threads and the one it was named for, and a named
+  `model` doesn't spill over into it from another folder. The Mac app
+  keeps the same rule for its own last pool, its synced `lastPicker` and for Unpin. Runner heartbeats carry `folderKept: true` on `usagePools` entries with `folders` (backend API 130) so phones skip them when falling back and never remember them as `lastPicker.poolId` either. When a `model` is named, the runner looks for
   logins listing that model. With a named pool it looks inside that pool,
   using `provider` if given. Otherwise it tries the preferred pool first,
   then the other pools in order, looking for a matching login with room.
@@ -712,7 +646,12 @@ thread to another login when the one it's on runs out of room.
     another runner. A box (virtual runner) refuses them. The runner refuses
     either call once it's over 5 minutes old (by the command's
     `createdAt`): one left waiting in the backend while it was away could
-    otherwise put back logins switched off since.
+    otherwise put back logins switched off since. It also refuses a
+    `logins.share` older than the newest one it has applied (by
+    `createdAt`, kept in `accounts/.shared-newest.json`, so across a
+    restart too): a take whose answer was lost goes again with the next
+    heartbeat, maybe after a later share landed, and would otherwise put
+    back logins switched off or removed by that later one.
   - **On that runner.** It opens each box with its private key (one that
     doesn't open, or isn't what it should be, is `failed` and the rest
     go on; the error never quotes it), tells the scrubber the token at
@@ -819,7 +758,7 @@ thread to another login when the one it's on runs out of room.
   too, it moves on again while another login has room (since 12 Nov 2026;
   it used to wait after one move). It can't loop: each login that runs dry
   stays blocked until its window resets.
-- **Signed out** (since 16 Nov 2026). From Claude Code 2.1.325 a Claude
+- **Signed out** (since 16 Nov 2026; Codex since 1 Dec 2026). From Claude Code 2.1.325 a Claude
   sign-in ends 28 days after it was made, and the CLI can't renew it: every
   turn fails with `errorKind: "auth"` until someone signs in again through
   claude.ai's captcha. The runner asks each Claude login's CLI
@@ -830,19 +769,17 @@ thread to another login when the one it's on runs out of room.
   hours after, on an access token it can't renew), or for an hour after a
   turn on it was refused, unless a new sign-in (another `loginExpiresAt`)
   or a working turn is seen first. The hour is so a one-off refusal
-  doesn't keep a good login out until its end date. A turn refused with "Your organization has disabled Claude subscription access for Claude Code" or "Claude Code can't use your Claude subscription, usually because a payment is past due" (org access or billing: nothing in the profile or `auth status` shows it) holds a day instead. Refusals still held are kept in the data dir's `sign-in-refusals.json` across restarts, and the dev runner's login (`runner/src/test-login.ts`) skips them. `loginEndsAt` is that `loginExpiresAt`. Pools and
+  doesn't keep a good login out until its end date. A turn refused with "Your organization has disabled Claude subscription access for Claude Code" or "Claude Code can't use your Claude subscription, usually because a payment is past due" (org access or billing: nothing in the profile or `auth status` shows it) holds a day instead. A Codex login refused with an auth error (`unauthorized`, HTTP 401, `token_expired`, or a spent refresh token such as `refresh token was already used` / `Please log out and sign in again`), from either a thread turn or a small job, is marked `signedOut` too (an hour for generic 401s, a day for a spent refresh token when `auth.json` is on disk) and clears as soon as `codex login` rewrites `auth.json` (checked by `stat`ing its modification time only, never reading token bytes) or a turn succeeds. Refusals still held are kept in the data dir's `sign-in-refusals.json` across restarts, and the dev runner's login (`runner/src/test-login.ts`) skips them. `loginEndsAt` is that `loginExpiresAt`. Pools, small jobs, automatic reviews and
   new threads skip a signed-out login whatever its room. A pool thread
-  whose turn on a Claude login is refused moves like one at its limit
-  (only Claude: a Codex refusal isn't remembered, so moving on it could
-  bounce a thread between two refused logins), with the
+  whose turn on a Claude or Codex login is refused moves like one at its limit, with the
   runner-origin message "Your last login was signed out, so this thread
   has moved to another one. Carry on from where you left off." and the
   note "Moved to <login>: <login> is signed out."; with nowhere to go, or
   pinned, it stays put with the app's sign-in line, which names the login.
   A signed-out login brings no wait: nothing says when it's back.
-  A schedule's new thread pinned to a signed-out Claude login starts on a
+  A schedule's new thread pinned to a signed-out Claude or Codex login starts on a
   pool holding that login instead (the folder's pool first), on another
-  Claude login there that's OK, with the same note marked `login`. A
+  login of the same provider there that's OK, with the same note marked `login`. A
   login alone in its pools has nowhere to go: its run makes its thread as
   usual, and while that thread is still out, failed, on the same login,
   later runs skip with the note "<login> is signed out. The last run's
@@ -933,6 +870,14 @@ thread to another login when the one it's on runs out of room.
   refused), or when Grok says a prepaid or on-demand balance is carrying it.
   Signed-out and plan-ended logins aren't read. A login with no reading at
   all is read once, so a Grok login shows its room before its first turn.
+  A Codex read refused with a sign-in error (an expired access token, which
+  this read doesn't renew) asks Codex to refresh it (`account/read` with
+  `refreshToken`) and reads once more. A refresh refused for a spent
+  refresh token, or a read refused again, counts the login signed out, as
+  after a refused turn, with no warning (since 8 Dec 2026). Not when the
+  refresh failed another way (offline), when a turn's reading landed while
+  the read was out, or when `codex login` wrote auth.json since the read
+  started.
 - **Grok's readings** (`runner/src/adapters/acp/grok-billing.ts`). Grok's
   `_x.ai/billing` gives the share of the plan's period used
   (`creditUsagePercent`) and the period (`USAGE_PERIOD_TYPE_WEEKLY`, its
@@ -957,20 +902,24 @@ thread to another login when the one it's on runs out of room.
 - **A turn that lost the network.** Not only pool threads: any turn
   that ends `failed` with `errorKind: "network"` (the CLI couldn't reach
   the API at all, after its own retries: DNS, no route, a dropped or
-  refused connection) waits, with a `system.note` ("Lost the connection
-  to the API partway through that turn. This thread carries on by itself
-  once it's back."). The runner probes the provider's API host (a TCP
-  connection to api.anthropic.com or chatgpt.com on 443, or a CONNECT
-  through `HTTPS_PROXY`, over TLS with its certificate checked when that's
-  an `https://` URL; each probe gets 5 seconds in all and reads at most
-  1 KB of the proxy's answer) 5, 10, 20, 40 seconds apart and then every
-  minute, and once it answers sends a runner-origin message: "The
-  connection to the API dropped partway through that turn and is back
-  now. Carry on from where you left off." A carry-on that can't get
-  through either waits again, with no new note; after five carry-ons, or
-  six hours from the first failure, it stops with a note saying to send
-  a message. A message already queued goes instead of a carry-on, and
-  any turn ends the wait. The thread's summary has
+  refused connection, a TLS/captive-portal failure, or an ACP turn whose
+  silence watchdog fired while offline or after laptop sleep) waits, with
+  a `system.note` ("Lost the connection to the API partway through that
+  turn. This thread carries on by itself once it's back."). The runner
+  probes the provider's API host (a verified TLS handshake to the host on
+  443 — for OpenCode, the selected model vendor's API host when known,
+  otherwise `opencode.ai` — or a CONNECT through `HTTPS_PROXY`, over TLS
+  with its certificate checked when that's an `https://` URL; each probe
+  gets 5 seconds in all and reads at most 1 KB of the proxy's answer) 5,
+  10, 20, 40 seconds apart and then every minute (resetting to 5 seconds
+  when the Mac wakes from sleep), and once it answers sends a
+  runner-origin message: "The connection to the API dropped partway
+  through that turn and is back now. Carry on from where you left off."
+  A carry-on that can't get through either waits again, with no new note;
+  after five carry-ons, or 24 hours from the first failure, it stops with
+  a note saying to send a message. A message already queued goes instead
+  of a carry-on, saved unread messages stay for the user's next message,
+  and any turn ends the wait. The thread's summary has
   `waitingForNetwork: { since }` while it waits, kept in `thread.json`
   so it survives a restart. Other failures never
   retry by themselves.

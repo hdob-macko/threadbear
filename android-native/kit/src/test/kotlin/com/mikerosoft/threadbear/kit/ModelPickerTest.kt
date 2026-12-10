@@ -123,6 +123,20 @@ class ModelPickerTest {
         return Fixture(pools, accounts, defaults)
     }
 
+    @Test fun pickerRowsHaveOneRowPerId() {
+        // R19 (2 Dec): rows were one per full model only, and the sheet keys
+        // them by id, so two choices sharing an id crashed it.
+        val choices = listOf(
+            PhoneModelChoice("opus", "Opus", model = "claude-opus-4-6"),
+            PhoneModelChoice("opus", "Opus (older)", model = "claude-opus-4-5"),
+            PhoneModelChoice("sonnet", "Sonnet"),
+        )
+        for (query in listOf("", "o")) {
+            val ids = ModelPicker.pickerRows(choices, defaultId = "opus", selected = null, query = query, provider = "claude").map { it.id }
+            assertEquals(ids.distinct(), ids, "query \"$query\"")
+        }
+    }
+
     @Test fun pickerRowsSplitsClaudeOlderAndFlattensOnSearch() {
         val now = utc(2026, 11, 11, 9)
         val (_, accounts, _) = fixture(now)
@@ -266,5 +280,95 @@ class ModelPickerTest {
         val onHaiku = ctx.applyingOptimistic(haikuChange, base, now)
         assertEquals("haiku", onHaiku.model)
         assertNull(onHaiku.effort)
+    }
+
+    @Test
+    fun starredModelsFilterByPoolAndResolveInitialTab() {
+        val f = fixture(utc(2026, 11, 29, 10))
+        var starred = emptyList<String>()
+        starred = ModelPicker.toggleStarred(starred, "codex", "gpt-6-astra")
+        starred = ModelPicker.toggleStarred(starred, "claude", "opus")
+        assertTrue(ModelPicker.isStarred(starred, "claude", "opus"))
+        assertTrue(ModelPicker.isStarred(starred, "", "opus"))
+
+        val ctx = ModelPickerContext(
+            pools = f.pools,
+            accounts = f.accounts,
+            defaults = f.defaults,
+            accountId = "claude-main",
+            provider = "claude",
+            poolId = "main",
+            model = "opus",
+            effort = "high",
+            isNew = false,
+        )
+        val inMain = ctx.starredRows("main", starred)
+        assertEquals(listOf("codex:gpt-6-astra", "claude:opus"), inMain.map { it.key })
+        assertTrue(inMain[1].row.isSelected)
+        assertEquals(ModelPicker.STARRED_PROVIDER, ctx.resolvePickerProvider("main", null, starred))
+
+        val inWork = ctx.starredRows("work", starred)
+        assertEquals(listOf("claude:opus"), inWork.map { it.key })
+
+        val onSonnet = ctx.copy(model = "sonnet")
+        assertEquals("claude", onSonnet.resolvePickerProvider("main", null, starred))
+        assertEquals(ModelPicker.STARRED_PROVIDER, onSonnet.resolvePickerProvider("main", ModelPicker.STARRED_PROVIDER, emptyList()))
+
+        val initial = ctx.resolvePickerProvider("main", null, starred)
+        assertEquals(ModelPicker.STARRED_PROVIDER, initial)
+        val carriedStar = ctx.providerAfterPoolSwitch("work", initial)
+        assertEquals(ModelPicker.STARRED_PROVIDER, carriedStar)
+        assertEquals(ModelPicker.STARRED_PROVIDER, ctx.resolvePickerProvider("work", carriedStar, starred))
+
+        assertEquals("claude", ctx.providerAfterPoolSwitch("work", "claude"))
+        val missing = ctx.providerAfterPoolSwitch("work", "codex")
+        assertNull(missing)
+        assertEquals("claude", ctx.resolvePickerProvider("work", missing, starred))
+    }
+
+    @Test
+    fun newThreadPickerSkipsFolderKeptPoolsOnFallbackButAllowsExplicitPick() {
+        val now = utc(2026, 12, 7, 9)
+        val pools = listOf(
+            PhoneUsagePool("convex", "Convex", listOf("opencode-main"), folderKept = true),
+            PhoneUsagePool("main", "Main", listOf("claude-1")),
+        )
+        val accounts = listOf(
+            PhoneAccount(id = "claude-1", runnerId = "mac", provider = "claude", title = "1", defaultModel = "opus", models = listOf(PhoneModelChoice("opus", "Opus"))),
+            PhoneAccount(id = "opencode-main", runnerId = "mac", provider = "opencode", title = "OpenCode", models = listOf(PhoneModelChoice("google/gemini-4-neon", "Gemini 4 Neon"))),
+        )
+        val runner = PhoneRunner(
+            runnerId = "mac",
+            name = "Mac",
+            lastSeenAt = now,
+            usagePools = pools,
+            defaults = PhoneRunnerDefaults(poolId = "convex", accountId = "claude-1", models = mapOf("claude" to "opus")),
+        )
+        val remembered = LastPickerPrefs(
+            poolId = "convex",
+            poolProviders = mapOf("convex" to "opencode"),
+            models = mapOf("opencode" to "google/gemini-4-neon"),
+        )
+        val fallback = ModelPickerContext.forNewThread(NewThreadSettings(), runner, accounts, remembered, now)
+        assertEquals("main", fallback.poolId)
+        assertEquals("claude", fallback.provider)
+
+        val explicit = ModelPickerContext.forNewThread(NewThreadSettings(poolId = "convex"), runner, accounts, remembered, now)
+        assertEquals("convex", explicit.poolId)
+        assertEquals("opencode", explicit.provider)
+
+        // When every pool is folder-kept, skip remembered and prefer runner default (matching Mac).
+        val allKeptRunner = PhoneRunner(
+            runnerId = "mac",
+            name = "Mac",
+            lastSeenAt = now,
+            usagePools = listOf(
+                PhoneUsagePool("convex", "Convex", listOf("opencode-main"), folderKept = true),
+                PhoneUsagePool("work", "Work", listOf("claude-1"), folderKept = true),
+            ),
+            defaults = PhoneRunnerDefaults(poolId = "work", accountId = "claude-1", models = mapOf("claude" to "opus")),
+        )
+        val allKept = ModelPickerContext.forNewThread(NewThreadSettings(), allKeptRunner, accounts, remembered, now)
+        assertEquals("work", allKept.poolId)
     }
 }

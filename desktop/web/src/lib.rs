@@ -11,6 +11,7 @@ pub mod download;
 #[cfg(target_os = "macos")]
 mod mac;
 pub mod panel_rules;
+pub mod pictures;
 pub mod preview_rules;
 
 pub use download::Progress;
@@ -69,7 +70,11 @@ pub fn helper_main() -> i32 {
     return mac::helper::run();
     #[cfg(not(target_os = "macos"))]
     {
-        eprintln!("threadbear-web-helper: there's no web runtime for this system yet");
+        use std::io::Write as _;
+        let _ = writeln!(
+            std::io::stderr(),
+            "threadbear-web-helper: there's no web runtime for this system yet"
+        );
         1
     }
 }
@@ -92,6 +97,7 @@ mod elsewhere {
         pub helper: PathBuf,
         pub profile: PathBuf,
         pub log_file: PathBuf,
+        pub sandboxed: bool,
     }
 
     pub fn status() -> Status {
@@ -218,6 +224,7 @@ mod elsewhere {
             rx
         }
         pub fn load(&self, _url: &str) {}
+        pub fn visit(&self, _url: &str) {}
         pub fn reload(&self) {}
         pub fn can_go_back(&self) -> bool {
             false

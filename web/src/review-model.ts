@@ -10,9 +10,10 @@
 // node --test web/src/review-model.test.ts
 
 // ------------------------------------------------------------ what the runner sends
+import { boundedReviewResult, REVIEW_LIMITS } from '../../convex/reviewResult.ts';
 
 export type AgentMark = { kind: string; box: number[]; note?: string; ink?: string };
-export type ReviewShot = { src: string; title?: string; kind: string; preview?: boolean; marks?: AgentMark[]; media?: string };
+export type ReviewShot = { src: string; title?: string; note?: string; kind: string; preview?: boolean; marks?: AgentMark[]; media?: string };
 export type ReviewOption = { id: string; title: string; note?: string; reference?: boolean; shots: ReviewShot[] };
 
 // The browser's own mark: a circle, highlight or pin on part of a shot's
@@ -60,7 +61,7 @@ function readMark(v: unknown): AgentMark | undefined {
   if (!v || typeof v !== 'object') return undefined;
   const m = v as Record<string, unknown>;
   const box = Array.isArray(m.box) ? m.box : [];
-  if (typeof m.kind !== 'string' || box.length !== 4 || !box.every(finite)) return undefined;
+  if (typeof m.kind !== 'string' || box.length !== 4 || !box.every((n) => finite(n) && n >= 0 && n <= 1)) return undefined;
   return { kind: m.kind, box: box as number[], ...(str(m.note) ? { note: str(m.note) } : {}), ...(str(m.ink) ? { ink: str(m.ink) } : {}) };
 }
 
@@ -75,6 +76,7 @@ function readShot(v: unknown): ReviewShot | undefined {
     src: s.src,
     kind: s.kind,
     ...(str(s.title) ? { title: str(s.title) } : {}),
+    ...(str(s.note) ? { note: str(s.note) } : {}),
     ...(typeof s.preview === 'boolean' ? { preview: s.preview } : {}),
     ...(marks ? { marks } : {}),
     ...(str(s.media) ? { media: str(s.media) } : {}),
@@ -134,13 +136,14 @@ function readReview(v: unknown): DesignReview | undefined {
 export function parseReviewResult(result: unknown): ReviewListResult | undefined {
   let v = result;
   if (typeof v === 'string') {
+    if (v.length > REVIEW_LIMITS.bytes || new TextEncoder().encode(v).byteLength > REVIEW_LIMITS.bytes) return undefined;
     try {
       v = JSON.parse(v);
     } catch {
       return undefined;
     }
   }
-  if (!v || typeof v !== 'object') return undefined;
+  if (!boundedReviewResult(v)) return undefined;
   const r = v as Record<string, unknown>;
   if (r.review !== undefined) {
     const review = readReview(r.review);

@@ -49,6 +49,8 @@ pub struct Threadbear {
     /// (pane_cache.rs).
     pub(crate) kept: crate::pane_cache::PaneCache,
     pub(crate) search: Entity<InputState>,
+    /// Last placeholder pushed into `search`, so changing shortcuts.json updates it.
+    pub(crate) shown_search_placeholder: SharedString,
     /// The sections folded away under their headings, by key.
     pub(crate) folded: HashSet<&'static str>,
     /// The runner's accounts, pools and defaults, from its `hello`, for the
@@ -64,6 +66,10 @@ pub struct Threadbear {
     /// thread's place (archive_search.rs).
     pub(crate) archive: crate::archive_search::ArchiveSearch,
     pub(crate) coordinators: crate::coordinators::CoordinatorsState,
+    /// Browser sign-in approval modal opened by `threadbear://sign-in` (sign_in_modal.rs).
+    pub(crate) sign_in_modal: Option<crate::sign_in_modal::SignInModalState>,
+    /// Each project's tasks and open questions (project_tasks.rs).
+    pub(crate) tasks: crate::project_tasks::TasksState,
 
     // The window shell (shell.rs, rails.rs, header.rs).
     /// Holds the keyboard when nothing in the window has it (no thread open,
@@ -90,8 +96,14 @@ pub struct Threadbear {
     /// shortcuts.json's keys, and the chords bound to them so far.
     pub(crate) shortcuts: ShortcutBindings,
     pub(crate) bound_keys: HashMap<String, shell::Command>,
+    /// shortcuts.json's watch (`watch_shortcuts`): its folder's, or a poll
+    /// where that can't be watched.
+    pub(crate) shortcuts_files: Option<crate::file_watch::FolderWatch>,
     pub(crate) shortcuts_watch: Option<Task<()>>,
     pub(crate) shortcuts_path: Option<PathBuf>,
+    /// shortcuts.json as last read, so a write to its folder that left it
+    /// as it was changes nothing.
+    pub(crate) shortcuts_text: Option<String>,
     /// What the menu bar says, so it's rebuilt only when that changes.
     pub(crate) menu_signature: String,
     /// Something changed since the menu bar was last worked out. It's
@@ -115,7 +127,7 @@ pub struct Threadbear {
     sections_cache: std::cell::RefCell<Option<SectionsCache>>,
     pub(crate) last_window_title: String,
     pub(crate) archived_note: Option<ArchivedNote>,
-    /// The last few threads archived here, newest last, for ⌘Z
+    /// The last few threads archived or hibernated here, newest last, for ⌘Z
     /// (`shell::ARCHIVE_UNDO_DEPTH`). Kept after the note goes.
     pub(crate) archive_history: Vec<ArchivedNote>,
     /// How far a swipe has carried the archived note so far, while a
@@ -133,6 +145,10 @@ pub struct Threadbear {
     pub(crate) toast_hovered: bool,
     /// The error bar's text (`errorMessage`).
     pub(crate) error_message: Option<String>,
+    /// Pending visitor access requests on private hosted HTML pages (API 129).
+    pub(crate) artifact_access_requests: Vec<ArtifactAccessRequest>,
+    /// Request ids currently being answered (`"makePublic"` or `"ignore"`).
+    pub(crate) resolving_access_requests: HashMap<String, &'static str>,
     /// The error bar's text when it's about not being connected, so it goes
     /// once the app is again (`connectionErrorMessage`).
     pub(crate) connection_error: Option<String>,
@@ -141,9 +157,6 @@ pub struct Threadbear {
     pub(crate) busy_notes: Vec<(String, String)>,
     pub(crate) done_note: Option<String>,
     pub(crate) done_task: Option<Task<()>>,
-    /// CLI updates that failed and were dismissed from the banner, by
-    /// `cli_failure_key` (`dismissedCliFailures`).
-    pub(crate) dismissed_cli_failures: HashSet<String>,
     /// Asks `runner.status` which threads a pending restart waits for, as
     /// they finish, once for a burst of updates (`refreshRunnerStatus`).
     pub(crate) restart_status_task: Option<Task<()>>,
@@ -160,7 +173,7 @@ pub struct Threadbear {
     pub(crate) anything: Option<crate::open_anything::OpenAnything>,
     pub(crate) anything_recent: Vec<String>,
     pub(crate) anything_panels_shown: std::collections::HashSet<String>,
-    pub(crate) share_busy: bool,
+    pub(crate) share_busy: HashSet<String>,
     /// Threads whose login, pool ("moving/<id>") or folder
     /// ("movingFolder/<id>") change hasn't landed: those can't be guessed,
     /// so the composer's chips that show them spin until the runner answers
@@ -170,6 +183,11 @@ pub struct Threadbear {
     /// "Moving to …" is put back on every summary that comes in meanwhile
     /// (threadbear_core::starting_moves).
     pub(crate) starting_moves: threadbear_core::starting_moves::StartingMoves,
+    /// Optimistic thread updates (`threads.update`, `threads.hibernateWhen`)
+    /// tracked as an explicit per-field state machine so stale snapshots
+    /// cannot flicker an archived/snoozed/starred thread back into the inbox
+    /// (threadbear_core::pending_updates).
+    pub(crate) pending_updates: threadbear_core::pending_updates::PendingUpdates,
     /// Threads whose Continue with Codex Sol is on its way: each its own,
     /// as a box in a panel of its own shows the offer too.
     pub(crate) continuing_refusal: HashSet<String>,
@@ -190,8 +208,12 @@ pub struct Threadbear {
     pub(crate) restoring_place: bool,
     /// The Librarian view (librarian.rs).
     pub(crate) librarian: crate::librarian::LibrarianState,
-    /// The Recipes view (recipes.rs), with the `recipes` experiment on.
+    /// The Recipes view (recipes.rs).
     pub(crate) recipes: crate::recipes::RecipesState,
+    /// The Memory Vault browser view (memory_vault.rs, memoryVault experiment).
+    pub(crate) memory_vault: crate::memory_vault::MemoryVaultState,
+    /// Bumped on every `plugins.updated` notification so Settings › Plugins refreshes.
+    pub(crate) agent_plugins_rev: u64,
     /// What the Librarian page's picture says when it's poked.
     pub(crate) librarian_pokes: crate::home_page::Pokes,
     /// The Usage panel's numbers and the honey pot (usage.rs).
@@ -200,6 +222,12 @@ pub struct Threadbear {
     /// `settings.updated`), with optimistic local edits serialized behind one
     /// in-flight update at a time.
     pub(crate) runner_settings_state: threadbear_core::runner_settings::RunnerSettingsState,
+    /// Synced model-picker favourites (`starredModels.get`, `starredModels.set`,
+    /// `starredModels.updated`, backend API 116).
+    pub(crate) starred_sync: threadbear_core::starred_models::StarredSync,
+    /// Synced cross-device user preferences (`userPrefs.get`, `userPrefs.set`,
+    /// `userPrefs.updated`, backend API 118).
+    pub(crate) user_prefs_sync: threadbear_core::user_prefs::UserPrefsSync,
     /// The providers whose logins can run small jobs (titles, the
     /// librarian), from hello's `providers` (`ProviderInfo.smallJobs`).
     pub(crate) small_jobs: Vec<String>,
@@ -218,9 +246,9 @@ pub struct Threadbear {
     /// update, opened once the list has loaded, in the list that was showing
     /// and without bringing the window in front (app_update.rs).
     pub(crate) pending_restore: Option<String>,
-    /// A `threadbear://` link's thread waiting for the lists it could be in,
-    /// and since when (deep_links.rs).
-    pub(crate) waiting_link: Option<(String, std::time::Instant)>,
+    /// A link's thread not in the lists yet (deep_links.rs): its id, when
+    /// it came, and where the window was then, once the sidebar had loaded.
+    pub(crate) waiting_link: Option<(String, std::time::Instant, Option<crate::shell::NavPlace>)>,
     /// What the Dock badge says now (notify.rs), so it's only set when that changes.
     pub(crate) dock_badge: Option<String>,
     /// The sub-agent whose transcript is in the main panel, by its thread and
@@ -339,9 +367,46 @@ impl Threadbear {
             window,
             cx,
         );
-        // The rest of Appearance: accent, spacing and font.
+        // The rest of Appearance: backgrounds, accent, spacing and font.
+        // Restore custom colours before applying the active accent/theme.
+        let custom_accent = settings
+            .saved
+            .accent_custom
+            .as_deref()
+            .and_then(threadbear_core::accent::parse_hex);
+        crate::style::remember_custom_accent(custom_accent);
+        let dark_bg_custom = settings
+            .saved
+            .background_dark_custom
+            .as_deref()
+            .and_then(threadbear_core::accent::parse_hex);
+        let light_bg_custom = settings
+            .saved
+            .background_light_custom
+            .as_deref()
+            .and_then(threadbear_core::accent::parse_hex);
+        crate::style::remember_custom_background(true, dark_bg_custom);
+        crate::style::remember_custom_background(false, light_bg_custom);
+        let dark_bg = settings
+            .saved
+            .background_dark
+            .as_deref()
+            .and_then(threadbear_core::accent::parse_hex);
+        let light_bg = settings
+            .saved
+            .background_light
+            .as_deref()
+            .and_then(threadbear_core::accent::parse_hex);
+        let _ = crate::style::set_background_override(true, dark_bg, cx);
+        let _ = crate::style::set_background_override(false, light_bg, cx);
+        let accent =
+            crate::style::Accent::from_name(settings.saved.accent.as_deref().unwrap_or("system"));
         crate::style::set_accent_choice(
-            crate::style::Accent::from_name(settings.saved.accent.as_deref().unwrap_or("system")),
+            if accent == crate::style::Accent::Custom && custom_accent.is_none() {
+                crate::style::Accent::System
+            } else {
+                accent
+            },
             cx,
         );
         crate::style::set_compact(settings.saved.compact.unwrap_or(false));
@@ -402,7 +467,9 @@ impl Threadbear {
         crate::terminal::install(&cx.entity(), cx);
         // A key with ⌘ held puts the keys shown beside the buttons away.
         crate::key_hints::install(cx.entity().downgrade(), cx);
-        let search = cx.new(|cx| InputState::new(window, cx).placeholder("Search threads (⌘P)"));
+        let initial_search_placeholder: SharedString = "Search threads (⌘P)".into();
+        let search = cx
+            .new(|cx| InputState::new(window, cx).placeholder(initial_search_placeholder.clone()));
         // The filter is worked out at render, so a change only needs a redraw.
         let searching = cx.subscribe(&search, |_, _, ev: &InputEvent, cx| {
             if matches!(ev, InputEvent::Change) {
@@ -492,6 +559,24 @@ impl Threadbear {
                 cx,
             );
         });
+        // The element with the keyboard went from the window while its focus
+        // handle lived on (Back from a thread to the new-thread page leaves
+        // its message box focused in the kept pane, pane_cache.rs): GPUI then
+        // sends every key to the window's root, past the shell's actions, so
+        // ⌘], ⌥⌘↓ and ⌘K did nothing until a click (night of 5 Dec). The
+        // nearest focusable place still drawn has it instead, else the shell.
+        let focus_lost = cx.on_focus_lost(window, |this, window, cx| {
+            let to = window
+                .focus_lost_restore_target(cx)
+                .unwrap_or_else(|| this.root_focus.clone());
+            // Leaves AppKit's keyboard where it is: a drawing's fallback, not a request.
+            window.focus(&to, cx);
+            // GPUI draws no frame for a focus moved from this listener, so
+            // the frame on screen would still have none and a second loss
+            // (⌘L into a box behind a page, Codex's and Gemini's reviews)
+            // would go unnoticed: one more frame records it.
+            window.defer(cx, |window, _| window.refresh());
+        });
         // A pin an agent asked to show may only be in Highlights once they've
         // been fetched: their coming is a moment to try it again.
         let side_changed = cx.observe(&side, |this: &mut Threadbear, _, cx| {
@@ -516,6 +601,14 @@ impl Threadbear {
 
         let mut sidebar = crate::sidebar::SidebarState::new(cx);
         sidebar.order = settings.inbox_order();
+        sidebar.group = settings.inbox_group();
+        sidebar.open_groups = settings
+            .saved
+            .expanded_inbox_groups
+            .iter()
+            .flatten()
+            .cloned()
+            .collect();
         sidebar.section_order = settings.section_order();
         let scheduled = crate::scheduled::ScheduledState::new(
             settings.saved.collapsed_schedule_sections.as_deref(),
@@ -546,8 +639,11 @@ impl Threadbear {
             pane_events: None,
             kept: Default::default(),
             search,
+            shown_search_placeholder: initial_search_placeholder,
             archive: Default::default(),
             coordinators: Default::default(),
+            sign_in_modal: None,
+            tasks: Default::default(),
             folded,
             composers: HashMap::new(),
             drafts: crate::drafts::Drafts::load(
@@ -571,8 +667,10 @@ impl Threadbear {
             history: NavigationHistory::default(),
             shortcuts: ShortcutBindings::default(),
             bound_keys: HashMap::new(),
+            shortcuts_files: None,
             shortcuts_watch: None,
             shortcuts_path: None,
+            shortcuts_text: None,
             menu_signature: String::new(),
             menus_stale: true,
             failed_on_account: HashMap::new(),
@@ -592,11 +690,12 @@ impl Threadbear {
             archived_task: None,
             toast_hovered: false,
             error_message: None,
+            artifact_access_requests: Vec::new(),
+            resolving_access_requests: HashMap::new(),
             connection_error: None,
             busy_notes: Vec::new(),
             done_note: None,
             done_task: None,
-            dismissed_cli_failures: HashSet::new(),
             restart_status_task: None,
             creating_investigation: false,
             renaming: None,
@@ -607,9 +706,10 @@ impl Threadbear {
             anything: None,
             anything_recent,
             anything_panels_shown: Default::default(),
-            share_busy: false,
+            share_busy: HashSet::new(),
             chip_busy: Default::default(),
             starting_moves: Default::default(),
+            pending_updates: Default::default(),
             continuing_refusal: HashSet::new(),
             website_url: None,
             schedules_supported: false,
@@ -619,9 +719,13 @@ impl Threadbear {
             restoring_place: false,
             librarian: crate::librarian::LibrarianState::new(),
             recipes: crate::recipes::RecipesState::new(),
+            memory_vault: crate::memory_vault::MemoryVaultState::new(),
+            agent_plugins_rev: 0,
             librarian_pokes: crate::home_page::Pokes::new(crate::home_page::Art::Librarian),
             usage,
             runner_settings_state: Default::default(),
+            starred_sync: Default::default(),
+            user_prefs_sync: Default::default(),
             small_jobs: vec!["claude".into()],
             settings_window: None,
             main_window: window.window_handle(),
@@ -677,6 +781,7 @@ impl Threadbear {
                 side_changed,
                 main_context,
                 browser_watch,
+                focus_lost,
             ],
         };
         // Records nothing unless it's switched on in Settings (activity.rs).
@@ -1003,22 +1108,10 @@ impl Threadbear {
                         .filter_map(|e| e.as_str().map(str::to_owned))
                         .collect();
                     self.archive_hello();
-                    crate::live_pages::set_on(
-                        self.remote
-                            .experiments
-                            .iter()
-                            .any(|e| e == crate::live_pages::EXPERIMENT),
-                        self.main_window,
-                        cx,
-                    );
+                    crate::live_pages::set_main(self.main_window, cx);
                     self.runner_version = hello["runnerVersion"].as_str().unwrap_or("").to_owned();
-                    self.upstream_on = hello["updates"]["upstream"]["state"]
-                        .as_str()
-                        .is_some_and(|s| s != "off");
-                    self.upstream_checkout = hello["updates"]["upstream"]["checkout"]
-                        .as_str()
-                        .filter(|c| !c.is_empty())
-                        .map(str::to_owned);
+                    (self.upstream_on, self.upstream_checkout) =
+                        threadbear_core::updates::upstream_following(&hello["updates"]);
                     // A runner from before `providers` has Claude's built in.
                     if let Some(providers) = hello["providers"].as_array() {
                         self.small_jobs = providers
@@ -1042,9 +1135,30 @@ impl Threadbear {
                         .runner_settings_state
                         .on_disconnected("The runner disconnected before your change was saved.")
                 {
+                    self.sync_default_folder(cx);
                     self.load_coordinators(cx);
                 }
+                if !connected {
+                    if let Some(rollback) = self.starred_sync.on_disconnected() {
+                        self.new_thread.prefs.starred_models = rollback;
+                        self.new_thread.save();
+                        self.show_error(
+                            "The runner disconnected before your starred models were saved.".into(),
+                            cx,
+                        );
+                    }
+                    let rollback = self.user_prefs_sync.on_disconnected();
+                    if !rollback.is_empty() {
+                        self.apply_user_prefs_patch(rollback, cx);
+                        self.show_error(
+                            "The runner disconnected before your preferences were saved.".into(),
+                            cx,
+                        );
+                    }
+                }
                 if connected {
+                    self.starred_sync.on_connected();
+                    self.user_prefs_sync.on_connected();
                     self.load_list(cx);
                     self.refresh_restart(cx);
                     self.load_projects(cx);
@@ -1053,13 +1167,19 @@ impl Threadbear {
                     self.coordinators.generation += 1;
                     self.coordinators.loading = false;
                     self.load_coordinators(cx);
+                    self.load_project_tasks(cx);
                     self.load_runner_settings(cx);
+                    self.load_starred_models(cx);
+                    self.load_user_prefs(cx);
                     self.load_schedules(cx);
                     self.load_remote(cx);
                     self.load_clis(cx);
                     self.load_connectors(cx);
                     self.load_recipes(cx);
+                    self.load_memory_vault(cx);
+                    self.load_artifact_access_requests(cx);
                     self.load_setup_devices(cx);
+                    self.on_usage_connected(cx);
                     self.side.update(cx, |side, cx| side.connected(cx));
                     for pane in self.pane.iter().chain(self.thread_panels.panes()) {
                         pane.update(cx, |p, cx| p.load(cx));
@@ -1107,9 +1227,12 @@ impl Threadbear {
                             self.load_list(cx);
                         }
                         // The other runners' list keeps the runner's own
-                        // word; everything shown gets a move just picked.
+                        // word; everything shown gets a move just picked and
+                        // any in-flight/settling optimistic updates.
                         let from_runner = t.clone();
-                        self.starting_moves.dress(&mut t, crate::now_ms());
+                        let now = crate::now_ms();
+                        self.starting_moves.dress(&mut t, now);
+                        self.pending_updates.dress(&mut t, now);
                         if let Some(b) = self.remote.box_of(t.runner_id.as_deref()) {
                             threadbear_core::sidebar::dress_box(&mut t, b);
                         }
@@ -1136,6 +1259,14 @@ impl Threadbear {
                         // longer holds it under Running (`Outbox::sending`).
                         crate::thread::summary_arrived(&t.id, cx);
                         let before = self.threads.insert(t.id.clone(), Arc::new(t.clone()));
+                        // A link to it that came first (`wait_for_link`).
+                        if self
+                            .waiting_link
+                            .as_ref()
+                            .is_some_and(|(id, _, _)| *id == t.id)
+                        {
+                            self.try_waiting_link(cx);
+                        }
                         self.note_failed_account(before.as_deref(), &t);
                         self.note_failed_move(before.as_deref(), &t, cx);
                         self.thread_changed_outside(before.as_deref(), &t, cx);
@@ -1160,12 +1291,14 @@ impl Threadbear {
                         self.kept.forget(id, cx);
                         // Its panel of its own goes with it (`forget`).
                         self.close_thread_panel(id, cx);
+                        self.close_review_pane(id, cx);
                         self.threads.remove(id);
                         self.failed_on_account.remove(id);
                         self.remote.recent.forget(id);
+                        self.pending_updates.forget(id);
                         self.refresh_dock_badge();
                     } else {
-                        self.apply_remote_index(cx);
+                        self.apply_remote_index(false, cx);
                     }
                 }
                 "runner.notice" => {
@@ -1189,10 +1322,44 @@ impl Threadbear {
                     ))
                 }
                 "recipes.updated" => self.load_recipes(cx),
+                "artifacts.dataChanged" => {
+                    if let Some(path) = params["path"].as_str() {
+                        let path = path.to_owned();
+                        self.side
+                            .update(cx, |side, cx| side.page_data_changed(&path, cx));
+                    }
+                }
+                "artifacts.accessRequests" => {
+                    self.apply_artifact_access_requests(&params["requests"]);
+                }
+                "artifacts.visibilityChanged" => {
+                    if let (Some(slug), Some(vis)) =
+                        (params["slug"].as_str(), params["visibility"].as_str())
+                    {
+                        let slug = slug.to_owned();
+                        let public = vis == "public";
+                        self.side.update(cx, |side, cx| {
+                            side.page_visibility_changed(&slug, public, cx);
+                        });
+                    }
+                }
+                "memoryVault.updated" => self.load_memory_vault(cx),
+                "plugins.updated" => {
+                    self.agent_plugins_rev = self.agent_plugins_rev.wrapping_add(1);
+                }
                 "settings.updated" => {
                     self.runner_settings_state
                         .on_updated(params["settings"].clone());
+                    self.sync_default_folder(cx);
                     self.load_coordinators(cx);
+                    self.load_memory_vault(cx);
+                    self.load_project_tasks(cx);
+                }
+                "starredModels.updated" => {
+                    self.apply_starred_snapshot(&params, cx);
+                }
+                "userPrefs.updated" => {
+                    self.apply_user_prefs_snapshot(&params, cx);
                 }
                 // A login appearing or going, its models once asked, its
                 // usage; and the pools after a save: both replace `hello`'s.
@@ -1236,9 +1403,10 @@ impl Threadbear {
                 }
                 "coordinators.updated" => {
                     if self.coordinators_on() {
-                        self.receive_coordinators(&params["coordinators"]);
+                        self.receive_coordinators(&params["coordinators"], cx);
                     }
                 }
+                "tasks.updated" => self.receive_project_tasks(&params, cx),
                 "projects.updated" => {
                     self.librarian.projects_made =
                         crate::librarian::projects_made(&params["projects"]);
@@ -1263,9 +1431,9 @@ impl Threadbear {
                 "runner.updates" => self.runner_updates_changed(&params),
                 "connectors.updated" => self.connectors_updated(&params),
                 "thread.event" => {
-                    // An open review window hears its review change whichever
-                    // thread is open here (review_window.rs).
-                    crate::review_window::receive_event(&params, cx);
+                    // A review tab beside its thread hears its review change
+                    // whichever thread is open here (review_window/pane.rs).
+                    crate::review_window::review_pane_event(&params, cx);
                     // Each pane takes its own thread's events only: the open
                     // ones, and those kept loaded, which stay subscribed.
                     let id = params["threadId"].as_str().unwrap_or("");
@@ -1286,6 +1454,8 @@ impl Threadbear {
                 _ => {}
             },
         }
+        // News may have started something ticking in the sidebar.
+        self.sidebar.wake_tick();
         self.consider_milestone(cx);
         cx.notify();
     }
@@ -1413,29 +1583,49 @@ impl Threadbear {
                         }
                         let before = (*this.threads).clone();
                         let cleanup = list.apply(&mut *this.threads);
-                        // A move just picked stays shown over the new list.
+                        // A move just picked and any optimistic updates stay shown over the new list.
                         let now = crate::now_ms();
                         for id in this.starting_moves.threads() {
                             if let Some(t) = this.threads.get_mut(&id).map(Arc::make_mut) {
                                 this.starting_moves.dress(t, now);
                             }
                         }
+                        // Only dress rows that actually came from this local
+                        // list (`confirmed`): when `list.complete` is false,
+                        // remote/unlisted rows stay in `this.threads` with
+                        // Desktop's own optimistic state, and dressing them
+                        // here would feed our own guess back into `Observe`.
+                        for id in this.pending_updates.threads() {
+                            if !confirmed.contains(&id) {
+                                continue;
+                            }
+                            if let Some(t) = this.threads.get_mut(&id).map(Arc::make_mut) {
+                                this.pending_updates.dress(t, now);
+                            }
+                        }
                         let reload: std::collections::HashSet<_> = confirmed
                             .iter()
                             .filter(|id| {
-                                this.remote.made.contains(*id)
+                                this.remote.made.contains(id)
                                     || before.get(*id).is_some_and(|t| t.is_remote())
                             })
                             .cloned()
                             .collect();
-                        this.remote.made.retain(|id| !confirmed.contains(id));
+                        this.remote.made.retain_unconfirmed(&confirmed);
+                        let expired_made = this.remote.made.expire(now);
+                        for id in &expired_made {
+                            this.threads.remove(id);
+                            this.failed_on_account.remove(id);
+                            this.pending_updates.forget(id);
+                        }
                         // A destination's first index row can lag behind a
                         // reconnect. Keep known remote rows until the remote
-                        // index reconciles them, including moves in flight.
-                        for old in before
-                            .values()
-                            .filter(|t| t.is_remote() || this.remote.made.contains(&t.id))
-                        {
+                        // index reconciles them, including moves in flight,
+                        // except placeholders whose TTL just expired.
+                        for old in before.values().filter(|t| {
+                            !expired_made.contains(&t.id)
+                                && (t.is_remote() || this.remote.made.contains(&t.id))
+                        }) {
                             this.threads
                                 .entry(old.id.clone())
                                 .or_insert_with(|| old.clone());
@@ -1462,7 +1652,7 @@ impl Threadbear {
                         }
                         // Other runners' rows stay listed beside these (and
                         // kept threads no longer listed go, remote.rs).
-                        this.apply_remote_index(cx);
+                        this.apply_remote_index(false, cx);
                         this.list_error = None;
                         this.sidebar.loaded = true;
                         this.consider_milestone(cx);
@@ -1541,7 +1731,9 @@ impl Threadbear {
                     Err(_) => false,
                 };
                 if applied {
+                    this.sync_default_folder(cx);
                     this.load_coordinators(cx);
+                    this.load_project_tasks(cx);
                     cx.notify();
                 }
             })
@@ -1550,11 +1742,275 @@ impl Threadbear {
         .detach();
     }
 
+    /// Reads the synced model-picker favourites from the runner (`starredModels.get`).
+    pub(crate) fn load_starred_models(&mut self, cx: &mut Context<Self>) {
+        let client = self.client.clone();
+        cx.spawn(async move |this, cx| {
+            let res = call(client, "starredModels.get", json!({})).await;
+            this.update(cx, |this, cx| {
+                if let Ok(v) = res {
+                    this.apply_starred_snapshot(&v, cx);
+                }
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    pub(crate) fn apply_starred_snapshot(&mut self, value: &Value, cx: &mut Context<Self>) {
+        use threadbear_core::starred_models::{SnapshotEffect, StarredSnapshot};
+        let snapshot = StarredSnapshot::decode(value);
+        let effect = self
+            .starred_sync
+            .on_server_snapshot(snapshot, &self.new_thread.prefs.starred_models);
+        match effect {
+            SnapshotEffect::None => {}
+            SnapshotEffect::Apply(models) => {
+                if self.new_thread.prefs.starred_models != models {
+                    self.new_thread.prefs.starred_models = models;
+                    self.new_thread.save();
+                    cx.notify();
+                }
+            }
+            SnapshotEffect::Send(save) => self.send_starred_save(save, cx),
+        }
+    }
+
+    pub(crate) fn save_starred_models(&mut self, before: Vec<String>, cx: &mut Context<Self>) {
+        let models = self.new_thread.prefs.starred_models.clone();
+        if let Some(save) = self.starred_sync.queue_save(models, false, before) {
+            self.send_starred_save(save, cx);
+        }
+    }
+
+    fn send_starred_save(
+        &mut self,
+        save: threadbear_core::starred_models::StarredSave,
+        cx: &mut Context<Self>,
+    ) {
+        use threadbear_core::starred_models::SaveOutcome;
+        let client = self.client.clone();
+        let seq = save.seq;
+        let mut params = json!({ "models": save.models });
+        if save.only_if_unset {
+            params["onlyIfUnset"] = json!(true);
+        }
+        cx.spawn(async move |this, cx| {
+            let res = call(client, "starredModels.set", params).await;
+            this.update(cx, |this, cx| {
+                let outcome = match res {
+                    Ok(v) => {
+                        let synced = v["synced"].as_bool().unwrap_or(false);
+                        let rev = v["rev"].as_u64().unwrap_or(1);
+                        let saved = v["models"]
+                            .as_array()
+                            .map(|arr| {
+                                arr.iter()
+                                    .filter_map(|x| x.as_str().map(str::to_owned))
+                                    .collect()
+                            })
+                            .unwrap_or_else(|| save.models.clone());
+                        this.starred_sync.on_save_ok(seq, synced, saved, rev)
+                    }
+                    Err(e) => {
+                        let unsupported = e.code == -32601;
+                        let outcome = this.starred_sync.on_save_err(seq, unsupported);
+                        if matches!(outcome, SaveOutcome::Rollback(_)) {
+                            this.show_error(
+                                format!("Couldn't save starred models: {}", e.message),
+                                cx,
+                            );
+                        }
+                        outcome
+                    }
+                };
+                match outcome {
+                    SaveOutcome::Done => {}
+                    SaveOutcome::Apply(models) | SaveOutcome::Rollback(models) => {
+                        if this.new_thread.prefs.starred_models != models {
+                            this.new_thread.prefs.starred_models = models;
+                            this.new_thread.save();
+                            cx.notify();
+                        }
+                    }
+                    SaveOutcome::SendNext(next) => this.send_starred_save(next, cx),
+                }
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// Reads synced cross-device preferences from the runner (`userPrefs.get`).
+    pub(crate) fn load_user_prefs(&mut self, cx: &mut Context<Self>) {
+        let client = self.client.clone();
+        cx.spawn(async move |this, cx| {
+            let res = call(client, "userPrefs.get", json!({})).await;
+            this.update(cx, |this, cx| {
+                if let Ok(v) = res {
+                    this.apply_user_prefs_snapshot(&v, cx);
+                }
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    fn local_user_prefs_patch(&self) -> threadbear_core::user_prefs::UserPrefsPatch {
+        use threadbear_core::user_prefs::{LastPickerPrefs, UserPrefsPatch};
+        let last_picker =
+            LastPickerPrefs::from_remembered_for_pools(&self.new_thread.prefs.remembered, |id| {
+                self.logins.pool(id).is_some_and(|p| !p.folders.is_empty())
+            });
+        let synced_accent = match self.settings.saved.accent.as_deref() {
+            Some("custom") => None,
+            Some(other) => Some(other.to_owned()),
+            None => Some("system".to_owned()),
+        };
+        UserPrefsPatch {
+            recent_slash: Some(self.new_thread.prefs.recent_slash.clone()),
+            last_picker: (!last_picker.is_empty()).then_some(last_picker),
+            accent: synced_accent,
+            dictation_words: None,
+        }
+    }
+
+    pub(crate) fn apply_user_prefs_snapshot(&mut self, value: &Value, cx: &mut Context<Self>) {
+        use threadbear_core::user_prefs::UserPrefsSnapshot;
+        let (synced, snapshot) = UserPrefsSnapshot::decode_envelope(value);
+        let local = self.local_user_prefs_patch();
+        let effect = self
+            .user_prefs_sync
+            .on_server_snapshot(synced, snapshot, &local);
+        if !effect.apply.is_empty() {
+            self.apply_user_prefs_patch(effect.apply, cx);
+        }
+        if let Some(save) = effect.send {
+            self.send_user_prefs_save(save, cx);
+        }
+    }
+
+    fn apply_user_prefs_patch(
+        &mut self,
+        patch: threadbear_core::user_prefs::UserPrefsPatch,
+        cx: &mut Context<Self>,
+    ) {
+        let mut prefs_changed = false;
+        if let Some(recent) = patch.recent_slash {
+            if self.new_thread.prefs.recent_slash != recent {
+                self.new_thread.prefs.recent_slash = recent;
+                prefs_changed = true;
+            }
+        }
+        if let Some(lp) = patch.last_picker {
+            if lp.apply_to_remembered(&mut self.new_thread.prefs.remembered) {
+                prefs_changed = true;
+            }
+        }
+        if prefs_changed {
+            self.new_thread.save();
+            cx.notify();
+        }
+        if let Some(accent_name) = patch
+            .accent
+            .filter(|_| crate::style::accent_choice() != crate::style::Accent::Custom)
+        {
+            let accent = crate::style::Accent::from_name(&accent_name);
+            let saved_val =
+                (accent != crate::style::Accent::System).then(|| accent.name().to_owned());
+            if self.settings.saved.accent != saved_val || crate::style::accent_choice() != accent {
+                crate::style::set_accent_choice(accent, cx);
+                self.settings.saved.accent = saved_val;
+                self.settings.save();
+                cx.refresh_windows();
+                cx.notify();
+            }
+        }
+    }
+
+    pub(crate) fn save_user_prefs(
+        &mut self,
+        patch: threadbear_core::user_prefs::UserPrefsPatch,
+        baseline: threadbear_core::user_prefs::UserPrefsPatch,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(save) = self.user_prefs_sync.queue_save(patch, false, baseline) {
+            self.send_user_prefs_save(save, cx);
+        }
+    }
+
+    fn send_user_prefs_save(
+        &mut self,
+        save: threadbear_core::user_prefs::PrefsSave,
+        cx: &mut Context<Self>,
+    ) {
+        use threadbear_core::user_prefs::UserPrefsSnapshot;
+        let client = self.client.clone();
+        let seq = save.seq;
+        let mut params = json!({ "patch": save.patch.to_json() });
+        if save.only_if_unset {
+            params["onlyIfUnset"] = json!(true);
+        }
+        cx.spawn(async move |this, cx| {
+            let res = call(client, "userPrefs.set", params).await;
+            this.update(cx, |this, cx| {
+                let effect = match res {
+                    Ok(v) => {
+                        let (synced, snapshot) = UserPrefsSnapshot::decode_envelope(&v);
+                        this.user_prefs_sync.on_save_ok(seq, synced, snapshot)
+                    }
+                    Err(e) => {
+                        let unsupported = e.code == -32601;
+                        let effect = this.user_prefs_sync.on_save_err(seq, unsupported);
+                        if effect.failed_user_save {
+                            this.show_error(
+                                format!("Couldn't save preferences: {}", e.message),
+                                cx,
+                            );
+                        }
+                        effect
+                    }
+                };
+                if !effect.apply.is_empty() {
+                    this.apply_user_prefs_patch(effect.apply, cx);
+                }
+                if let Some(next) = effect.send {
+                    this.send_user_prefs_save(next, cx);
+                }
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// Keeps `self.logins.defaults.cwd` aligned with `runner_settings_state` so
+    /// changing the default folder (from Settings or `tb rpc settings.update`)
+    /// takes effect for new threads right away without restarting the app (#78).
+    fn sync_default_folder(&mut self, cx: &mut Context<Self>) {
+        let Some(settings) = self.runner_settings_state.displayed() else {
+            return;
+        };
+        if !self.logins.apply_settings(settings) {
+            return;
+        }
+        if self.new_thread.picks.cwd.is_none()
+            && self.new_thread.picks.runner.is_none()
+            && self.new_thread.picks.service.is_none()
+        {
+            let had_warm = self.new_thread.warm_asked.take().is_some();
+            self.new_thread.warm = None;
+            if had_warm {
+                self.warm_new_thread(cx);
+            }
+        }
+    }
+
     /// `updateSettings`: shown at once; queued behind any in-flight update so
     /// the runner applies edits in order and an earlier reply cannot overwrite
     /// a newer local change. `change` is what `settings.update` takes.
     pub(crate) fn update_runner_settings(&mut self, change: Value, cx: &mut Context<Self>) {
         let next = self.runner_settings_state.queue_update(change);
+        self.sync_default_folder(cx);
         if !self.coordinators_on() {
             self.load_coordinators(cx);
         }
@@ -1603,6 +2059,7 @@ impl Threadbear {
                     if should_reload {
                         this.load_runner_settings(cx);
                     }
+                    this.sync_default_folder(cx);
                     this.load_coordinators(cx);
                     cx.notify();
                 }
@@ -1664,10 +2121,73 @@ impl Threadbear {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        use threadbear_core::user_prefs::UserPrefsPatch;
+        let before = match self.settings.saved.accent.as_deref() {
+            Some("custom") | None => "system".to_owned(),
+            Some(other) => other.to_owned(),
+        };
         crate::style::set_accent_choice(accent, cx);
         self.settings.saved.accent =
             (accent != crate::style::Accent::System).then(|| accent.name().to_owned());
         self.look_changed(window, cx);
+        if accent != crate::style::Accent::Custom {
+            self.save_user_prefs(
+                UserPrefsPatch {
+                    accent: Some(accent.name().to_owned()),
+                    ..Default::default()
+                },
+                UserPrefsPatch {
+                    accent: Some(before),
+                    ..Default::default()
+                },
+                cx,
+            );
+        }
+    }
+
+    /// Appearance's Custom accent hex (`0xrrggbb`), per-device.
+    pub(crate) fn set_custom_accent(
+        &mut self,
+        colour: u32,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        crate::style::set_custom_accent(colour, cx);
+        self.settings.saved.accent = Some(crate::style::Accent::Custom.name().to_owned());
+        self.settings.saved.accent_custom = Some(threadbear_core::accent::format_hex(colour));
+        self.look_changed(window, cx);
+    }
+
+    /// Appearance's Background colour for the Dark (`dark = true`) or Light
+    /// (`dark = false`) look. `None` restores the system window background.
+    /// Returns `false` if `Some(colour)` fails the 4.5:1 text-readability guard.
+    pub(crate) fn set_background(
+        &mut self,
+        dark: bool,
+        colour: Option<u32>,
+        remember_as_custom: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if !crate::style::set_background_override(dark, colour, cx) {
+            return false;
+        }
+        let hex = colour.map(threadbear_core::accent::format_hex);
+        if dark {
+            self.settings.saved.background_dark = hex.clone();
+            if remember_as_custom {
+                crate::style::remember_custom_background(true, colour);
+                self.settings.saved.background_dark_custom = hex;
+            }
+        } else {
+            self.settings.saved.background_light = hex.clone();
+            if remember_as_custom {
+                crate::style::remember_custom_background(false, colour);
+                self.settings.saved.background_light_custom = hex;
+            }
+        }
+        self.look_changed(window, cx);
+        true
     }
 
     /// Appearance's Spacing: Compact or Roomy.
@@ -1884,7 +2404,37 @@ impl Threadbear {
     pub(crate) fn store_reply_summary(&mut self, mut t: ThreadSummary) {
         let old = self.threads.get(&t.id).cloned();
         threadbear_core::inbox::keep_local_marks(&mut t, old.as_deref());
+        let now = crate::now_ms();
+        self.starting_moves.dress(&mut t, now);
+        self.pending_updates.dress(&mut t, now);
+        if let Some(b) = self.remote.box_of(t.runner_id.as_deref()) {
+            threadbear_core::sidebar::dress_box(&mut t, b);
+        }
         self.threads.insert(t.id.clone(), Arc::new(t));
+    }
+
+    /// Pushes the current `self.threads[id]` summary to every open or kept pane
+    /// showing `id`.
+    pub(crate) fn notify_panes_summary(&self, id: &str, cx: &mut Context<Self>) {
+        let Some(t) = self.threads.get(id).cloned() else {
+            return;
+        };
+        if let Some(pane) = &self.pane {
+            if pane.read(cx).summary.id == id {
+                pane.update(cx, |p, cx| p.summary_changed(&t, cx));
+            }
+        }
+        if let Some(pane) = &self.subagent_pane {
+            if pane.read(cx).summary.id == id {
+                pane.update(cx, |p, cx| p.summary_changed(&t, cx));
+            }
+        }
+        if let Some(pane) = self.thread_panel_pane(id) {
+            pane.update(cx, |p, cx| p.summary_changed(&t, cx));
+        }
+        if let Some(pane) = self.kept.get(id, cx) {
+            pane.update(cx, |p, cx| p.summary_changed(&t, cx));
+        }
     }
 
     /// A thread's message box, kept while others are open so what's typed
@@ -1997,12 +2547,6 @@ impl Threadbear {
         Ok(())
     }
 
-    pub(crate) fn stop_open(&mut self, cx: &mut Context<Self>) {
-        if let Some(pane) = &self.pane {
-            pane.update(cx, |p, cx| p.stop(cx));
-        }
-    }
-
     /// A script's command's box: with `thread` (its id, or its start), that
     /// thread's own (in a panel of its own, say); otherwise the main panel's.
     #[cfg(feature = "automation")]
@@ -2103,12 +2647,20 @@ impl Threadbear {
         if self.mode == SidebarMode::Projects {
             sidebar["sections"] = self.projects_sidebar_dump();
         }
-        if self.recipes_on() {
-            sidebar["recipes"] = self.recipes_dump();
-        }
+        sidebar["recipes"] = self.recipes_dump();
         if self.archive_on() {
             sidebar["archive"] = self.archive_search_dump(cx);
         }
+        // The projects under the Coordinated heading, by title.
+        let coordinated_projects: Vec<String> = {
+            let ids = self.coordinated_projects();
+            self.projects
+                .list
+                .iter()
+                .filter(|p| ids.contains(p.id.as_str()))
+                .map(|p| p.title.clone())
+                .collect()
+        };
         let mut dump = json!({
             "connection": connection,
             "selection": self.selection_dump(),
@@ -2120,8 +2672,6 @@ impl Threadbear {
             "scheduleEditor": self.schedule_editor.as_ref().map_or(Value::Null, |e| e.read(cx).dump(cx)),
             // The Settings window while it's open, and what it shows.
             "settingsWindow": self.settings_window.as_ref().map_or(Value::Null, |(_, view)| view.read(cx).dump(cx)),
-            // The review windows open, and where each has got to.
-            "reviewWindows": crate::review_window::dump(cx),
             // The page in the main panel in place of a thread (`showsHomePage`).
             "homePage": match self.home_page() {
                 Some(SidebarMode::Scheduled) => self.scheduled_home_dump(),
@@ -2140,6 +2690,7 @@ impl Threadbear {
             "project": self.project_page_dump(),
             "coordinator": self.coordinator_dump(cx),
             "projectCards": self.project_cards_dump(),
+            "watchTower": self.watch_tower_dump(),
             "banner": self.banner_dump(),
             "limit": self.limit_dump(cx),
             "error": self.error_message.clone(),
@@ -2172,6 +2723,9 @@ impl Threadbear {
             "actions": self.side.read(cx).thread(cx).map(|t| crate::patches::actions_dump(self.side.read(cx), &t)).unwrap_or_else(|| json!([])),
             "terminal": crate::terminal::dump(self, cx),
         });
+        dump["coordinatedProjects"] = json!(coordinated_projects);
+        // Whether the archived note is a hibernate's, outside the macro too.
+        dump["archivedNoteHibernated"] = json!(self.archived_note.as_ref().map(|n| n.hibernated));
         // An archived session in the thread's place (archive_search.rs),
         // outside the macro, which is at its recursion limit.
         dump["archivePage"] = self.archive_page_dump(cx);
@@ -2190,6 +2744,20 @@ impl Threadbear {
         dump["prPanels"] = self.pr_panels_dump(cx);
         // File and folder panels open in the dock (files.rs, folders.rs).
         dump["filePanels"] = self.file_panels_dump(cx);
+        dump["artifactAccessRequests"] = json!(self
+            .artifact_access_requests
+            .iter()
+            .map(|r| json!({
+                "id": r.id,
+                "slug": r.slug,
+                "title": r.title,
+                "requesterName": r.requester_name,
+                "requestedAt": r.requested_at,
+                "resolving": self.resolving_access_requests.get(&r.id),
+            }))
+            .collect::<Vec<_>>());
+        // The open thread's review beside it (review_window/pane.rs).
+        dump["reviewPane"] = self.review_pane_dump(cx);
         // The # thread picker over the box, while it's open (thread_palette.rs).
         dump["threadPicker"] = self
             .composer(cx)
@@ -2282,6 +2850,7 @@ impl Threadbear {
                 } else {
                     t.permission_mode.as_str()
                 });
+                out["outside"] = json!(t.outside.as_ref().map(|o| o.source.as_str()));
             }
             if let Some(away) = &data.away {
                 out["runner"] = json!(away.name);
@@ -2329,7 +2898,11 @@ impl Threadbear {
             if let Some(card) = composer.card_lines(cx) {
                 out["card"] = json!(card);
             }
-            // The picks shown as chips under a folded card (composer_answers.rs).
+            if let Some(sticky) = composer.sticky_bar_line(cx) {
+                out["stickyCard"] = json!(sticky);
+            }
+            // The picks shown as chips while the open card is scrolled out of
+            // view (composer_answers.rs).
             if let Some(answers) = composer.answer_chip_lines(cx) {
                 out["answers"] = json!(answers);
             }
@@ -2337,6 +2910,19 @@ impl Threadbear {
             let drafts = composer.draft_chip_lines(cx);
             if !drafts.is_empty() {
                 out["drafts"] = json!(drafts);
+            }
+            // The Storybook story going with it (story_chip.rs).
+            if let Some(story) = composer.story_chip(cx) {
+                out["story"] = json!(story.name);
+            }
+            // The review beside the thread: its ticks, and which option's on
+            // show (review_window/pane.rs).
+            let (picks, at) = composer.review_pane_lines(cx);
+            if !picks.is_empty() {
+                out["reviewPicks"] = json!(picks);
+            }
+            if let Some(at) = at {
+                out["reviewAt"] = json!(at);
             }
         }
         out
@@ -2372,6 +2958,7 @@ impl Threadbear {
                 && c.outbox == outbox
                 && c.query == query
                 && c.order == self.sidebar.order
+                && c.group == self.sidebar.group
                 && c.section_order == self.sidebar.section_order
                 && c.wakes == wakes
                 && c.nested == nested
@@ -2406,16 +2993,41 @@ impl Threadbear {
             Some(n) => inbox::sections_nested(shown, now, self.sidebar.order, &wakes, n),
             None => inbox::sections_ordered(shown, now, self.sidebar.order, &wakes),
         };
-        let coordinators = if coordinators_on {
-            self.coordinators.list.as_slice()
-        } else {
-            &[]
-        };
-        let sections = threadbear_core::coordinators::sections(sections, coordinators);
-        let sections = Rc::new(threadbear_core::section_drag::reorder_sections(
-            sections,
-            &self.sidebar.section_order,
-        ));
+        let _ = coordinators_on;
+        let mut sections =
+            threadbear_core::section_drag::reorder_sections(sections, &self.sidebar.section_order);
+        // The Inbox's rows gathered into groups (not while searching: a search
+        // lists what it found), so the arrow keys walk them as drawn.
+        let mut groups = Vec::new();
+        if query.is_empty() && self.sidebar.group != inbox::InboxGroup::None {
+            if let Some(section) = sections.iter_mut().find(|s| s.key == "inbox") {
+                let urgent =
+                    |t: &Arc<ThreadSummary>| match nesting.as_ref().and_then(|n| n.group(&t.id)) {
+                        Some(g) => g.needs_you > 0 || g.card,
+                        None => t.wants_you(),
+                    };
+                let (rows, spans) = match self.sidebar.group {
+                    inbox::InboxGroup::Project => inbox::group_rows(
+                        std::mem::take(&mut section.rows),
+                        inbox::project_group,
+                        urgent,
+                    ),
+                    inbox::InboxGroup::Folder => inbox::group_rows(
+                        std::mem::take(&mut section.rows),
+                        inbox::folder_group,
+                        urgent,
+                    ),
+                    _ => inbox::group_rows(
+                        std::mem::take(&mut section.rows),
+                        |t| self.machine_group(t),
+                        urgent,
+                    ),
+                };
+                section.rows = rows;
+                groups = spans;
+            }
+        }
+        let sections = Rc::new(sections);
         // Until the next snooze runs out, when a thread moves out of
         // Hibernating; nothing else in the sorting goes by the clock.
         let until = self
@@ -2431,6 +3043,8 @@ impl Threadbear {
             outbox,
             query,
             order: self.sidebar.order,
+            group: self.sidebar.group,
+            groups: Rc::new(groups),
             section_order: self.sidebar.section_order.clone(),
             wakes,
             nested,
@@ -2441,6 +3055,28 @@ impl Threadbear {
             nesting,
         });
         sections
+    }
+
+    /// The Inbox's groups, as the sections were last worked out: none while
+    /// it isn't grouped or a search is showing.
+    pub(crate) fn shown_inbox_groups(&self, cx: &App, now: i64) -> Rc<Vec<inbox::GroupSpan>> {
+        self.shown_sections(cx, now);
+        self.sections_cache
+            .borrow()
+            .as_ref()
+            .map(|c| c.groups.clone())
+            .unwrap_or_default()
+    }
+
+    /// A thread's machine group: the runner it's on, this Mac's by name.
+    fn machine_group(&self, t: &ThreadSummary) -> (String, String) {
+        let title = self
+            .runner_label(t)
+            .unwrap_or_else(|| "This Mac".to_owned());
+        (
+            t.runner_id.clone().unwrap_or_else(|| "self".to_owned()),
+            title,
+        )
     }
 
     /// Which threads nest under which, as the sections were last worked out:
@@ -2608,6 +3244,13 @@ impl Render for Threadbear {
         if std::mem::take(&mut self.menus_stale) {
             self.sync_menus(cx);
         }
+        let search_placeholder: SharedString = self.search_placeholder().into();
+        if self.shown_search_placeholder != search_placeholder {
+            self.shown_search_placeholder = search_placeholder.clone();
+            self.search.update(cx, |s, cx| {
+                s.set_placeholder(search_placeholder, window, cx)
+            });
+        }
         let open_menu = self.render_open_menu();
         #[cfg(feature = "frame-stats")]
         let open_menu = open_menu
@@ -2652,6 +3295,164 @@ impl Render for Threadbear {
     }
 }
 
+/// One pending visitor access request group on a private hosted HTML page (API 129).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ArtifactAccessRequest {
+    pub(crate) id: String,
+    pub(crate) slug: String,
+    pub(crate) title: String,
+    pub(crate) count: u64,
+    pub(crate) requester_name: Option<String>,
+    pub(crate) requested_at: u64,
+    pub(crate) artifact_updated_at: Option<u64>,
+}
+
+impl ArtifactAccessRequest {
+    fn decode_list(value: &Value) -> Vec<Self> {
+        let Some(items) = value.as_array() else {
+            return Vec::new();
+        };
+        items
+            .iter()
+            .filter_map(|item| {
+                let id = item["id"].as_str()?.to_owned();
+                let slug = item["slug"].as_str()?.to_owned();
+                let title = item["title"].as_str()?.to_owned();
+                let count = item["count"].as_u64().unwrap_or(1).max(1);
+                let requested_at = item["requestedAt"].as_u64().unwrap_or(0);
+                let artifact_updated_at = item["artifactUpdatedAt"].as_u64();
+                let requester_name = item["requesterName"]
+                    .as_str()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned);
+                Some(Self {
+                    id,
+                    slug,
+                    title,
+                    count,
+                    requester_name,
+                    requested_at,
+                    artifact_updated_at,
+                })
+            })
+            .collect()
+    }
+
+    pub(crate) fn headline(&self) -> String {
+        let more = self.count.saturating_sub(1);
+        match (self.requester_name.as_deref(), more) {
+            (Some(who), 0) => format!(
+                "\u{201c}{who}\u{201d} asked to view \u{201c}{}\u{201d}",
+                self.title
+            ),
+            (Some(who), 1) => format!(
+                "\u{201c}{who}\u{201d} and 1 other asked to view \u{201c}{}\u{201d}",
+                self.title
+            ),
+            (Some(who), n) => format!(
+                "\u{201c}{who}\u{201d} and {n} others asked to view \u{201c}{}\u{201d}",
+                self.title
+            ),
+            (None, 0) => format!("Someone asked to view \u{201c}{}\u{201d}", self.title),
+            (None, _) => format!(
+                "{} people asked to view \u{201c}{}\u{201d}",
+                self.count, self.title
+            ),
+        }
+    }
+}
+
+impl Threadbear {
+    pub(crate) fn load_artifact_access_requests(&mut self, cx: &mut Context<Self>) {
+        let client = self.client.clone();
+        cx.spawn(async move |this, cx| {
+            if let Ok(v) = crate::call(client, "artifacts.accessRequests", json!({})).await {
+                this.update(cx, |this, cx| {
+                    this.apply_artifact_access_requests(&v["requests"]);
+                    cx.notify();
+                })
+                .ok();
+            }
+        })
+        .detach();
+    }
+
+    pub(crate) fn apply_artifact_access_requests(&mut self, value: &Value) {
+        self.artifact_access_requests = ArtifactAccessRequest::decode_list(value);
+        let live: HashSet<&str> = self
+            .artifact_access_requests
+            .iter()
+            .map(|r| r.id.as_str())
+            .collect();
+        self.resolving_access_requests
+            .retain(|id, _| live.contains(id.as_str()));
+    }
+
+    pub(crate) fn resolve_artifact_access_request(
+        &mut self,
+        id: String,
+        action: &'static str,
+        cx: &mut Context<Self>,
+    ) {
+        if self.resolving_access_requests.contains_key(&id) {
+            return;
+        }
+        let expected_updated_at = self
+            .artifact_access_requests
+            .iter()
+            .find(|r| r.id == id)
+            .and_then(|r| r.artifact_updated_at);
+        self.resolving_access_requests.insert(id.clone(), action);
+        cx.notify();
+        let client = self.client.clone();
+        let req_id = id.clone();
+        cx.spawn(async move |this, cx| {
+            let mut params = json!({ "id": req_id, "action": action });
+            if action == "makePublic" {
+                if let Some(ts) = expected_updated_at {
+                    params["expectedUpdatedAt"] = json!(ts);
+                }
+            }
+            let res = crate::call_action(client, "artifacts.resolveAccessRequest", params).await;
+            this.update(cx, |this, cx| {
+                this.resolving_access_requests.remove(&id);
+                match res {
+                    Ok(v) if v["ok"] == true => {
+                        let slug = v["slug"].as_str().map(str::to_owned);
+                        let now_public = v["visibility"].as_str() == Some("public");
+                        if now_public {
+                            if let Some(slug) = slug {
+                                this.artifact_access_requests.retain(|r| r.slug != slug);
+                                this.side.update(cx, |side, cx| {
+                                    side.page_visibility_changed(&slug, true, cx);
+                                });
+                            } else {
+                                this.artifact_access_requests.retain(|r| r.id != id);
+                            }
+                        } else {
+                            this.artifact_access_requests.retain(|r| r.id != id);
+                        }
+                    }
+                    Ok(v) => {
+                        let msg = v["error"]
+                            .as_str()
+                            .unwrap_or("Could not update page access.")
+                            .to_owned();
+                        this.show_error(msg, cx);
+                    }
+                    Err(e) => {
+                        this.show_error(e.message, cx);
+                    }
+                }
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+}
+
 /// What `shown_sections` last worked out, and from what.
 struct SectionsCache {
     changes: u64,
@@ -2659,6 +3460,9 @@ struct SectionsCache {
     outbox: u64,
     query: String,
     order: inbox::InboxOrder,
+    group: inbox::InboxGroup,
+    /// The Inbox's groups over its rows, in `sections`.
+    groups: Rc<Vec<inbox::GroupSpan>>,
     section_order: Vec<&'static str>,
     wakes: HashMap<String, inbox::Wake>,
     /// The clock it was worked out at, and when it next needs to be again.

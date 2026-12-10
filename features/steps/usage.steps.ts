@@ -1,6 +1,5 @@
 // The Usage panel and the activity bar's honey pot (features/usage.feature).
-// Both apps' dumps say what each part of the panel draws, under `usage`
-// (app/README.md, the `usage` command).
+// The app's dump says what each part of the panel draws, under `usage`.
 import { Then, When } from '@cucumber/cucumber';
 import assert from 'node:assert/strict';
 import type { Dump } from '../support/driver.ts';
@@ -15,6 +14,7 @@ type Usage = {
   chart?: { title: string; range: string; key: string[]; empty?: string | null } | null;
   cards: { title: string; today?: string | null; logins: Login[] }[];
   settings?: { switch: string; on: boolean } | null;
+  menu?: { title: string; on: boolean }[];
 };
 
 const usage = (d: Dump) => (d as unknown as { usage?: Usage }).usage;
@@ -28,6 +28,17 @@ When('I scroll to settings in Usage', async function (this: ThreadbearWorld) {
   await this.until('Usage has loaded its spend chart', (d) => Boolean(usage(d)?.chart?.title));
   await this.app.do({ cmd: 'usage', scrollToSettings: true });
   await this.app.dump();
+});
+
+// The menu on the panel's header: the dump's `usage.menu` says what each
+// line is set to, and a line is chosen by a real click on it while it's open.
+Then("Usage's settings menu has {string} {word}", async function (this: ThreadbearWorld, title: string, state: string) {
+  assert.ok(state === 'ticked' || state === 'unticked', `ticked or unticked, not ${state}`);
+  await this.until(`"${title}" ${state} in Usage's settings menu`, (d) => usage(d)?.menu?.find((l) => l.title === title)?.on === (state === 'ticked'));
+});
+
+When("I choose {string} in Usage's settings menu", async function (this: ThreadbearWorld, title: string) {
+  await this.app.do({ cmd: 'click', title });
 });
 
 When('I click the honey pot in the activity bar', async function (this: ThreadbearWorld) {
@@ -61,8 +72,11 @@ Then("the Usage chart's key names {string}", async function (this: ThreadbearWor
 });
 
 Then('the Usage panel has a card for each pool: {string}', async function (this: ThreadbearWorld, titles: string) {
-  const cards = await this.until('the Usage panel\'s cards', (d) => (usage(d)?.cards.length ? usage(d)?.cards : undefined));
-  assert.deepEqual(cards.map((c) => c.title), list(titles));
+  const expected = list(titles);
+  await this.until(`the Usage panel's cards in order: ${titles}`, (d) => {
+    const cards = usage(d)?.cards;
+    return cards?.length === expected.length && cards.every((card, index) => card.title === expected[index]);
+  });
 });
 
 Then('in the {string} card, {string} has {string}', async function (this: ThreadbearWorld, card: string, name: string, meters: string) {
@@ -97,6 +111,12 @@ Then('in the {string} card, {string} says why: {string}', async function (this: 
 When('a Grok login with no reading is added', async function (this: ThreadbearWorld) {
   const { accounts } = answer(await this.app.do({ cmd: 'mock', method: 'accounts', params: {} })) as { accounts: object[] };
   await this.app.do({ cmd: 'mock', method: 'accounts', params: { accounts: [...accounts, { id: 'grok-main', provider: 'grok', title: 'Grok', configDir: '~/.grok', models: [] }] } });
+});
+
+/** A Cursor login with no usage: what the runner lists when there's no Cursor API key. */
+When('a Cursor login with no reading is added', async function (this: ThreadbearWorld) {
+  const { accounts } = answer(await this.app.do({ cmd: 'mock', method: 'accounts', params: {} })) as { accounts: object[] };
+  await this.app.do({ cmd: 'mock', method: 'accounts', params: { accounts: [...accounts, { id: 'cursor-main', provider: 'cursor', title: 'Cursor', configDir: '~/.cursor', models: [] }] } });
 });
 
 Then("the {string} card names each login's provider: {string}", async function (this: ThreadbearWorld, card: string, logins: string) {

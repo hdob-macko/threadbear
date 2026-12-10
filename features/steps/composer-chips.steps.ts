@@ -126,6 +126,53 @@ Given('the runner also has logins outside any pool', async function (this: Threa
   assert.fail(`No pool tab didn't appear:\n${lines.join('\n')}`);
 });
 
+Given('the Claude pool has 10 logins', async function (this: ThreadbearWorld) {
+  const out = await this.app.do({ cmd: 'mock', method: 'accounts', params: {} });
+  type MockAccount = { id: string; provider: string; defaultModel?: string; models?: unknown[] };
+  type MockPool = { id: string; title: string; accountIds: string[] };
+  const { accounts, pools } = JSON.parse(out.slice(out.indexOf('{'))) as { accounts: MockAccount[]; pools: MockPool[] };
+  const claude = accounts.find((a) => a.provider === 'claude');
+  assert.ok(claude, 'expected a demo Claude account');
+  const readAt = new Date().toISOString();
+  const specs: Array<[string, string, number, boolean?]> = [
+    ['claude-10-1', 'gmail', 100],
+    ['claude-10-2', 'work-eu', 88],
+    ['claude-10-3', 'studio', 76],
+    ['claude-10-4', 'convex', 64],
+    ['claude-10-5', 'team-us', 52],
+    ['claude-10-6', 'gangbusters', 21],
+    ['claude-10-7', 'client-a', 14],
+    ['claude-10-8', 'client-b', 9],
+    ['claude-10-9', 'sandbox', 0, true],
+    ['claude-10-10', 'cannstudios', 0, true],
+  ];
+  const ten = specs.map(([id, name, room, blocked]) => ({
+    id,
+    provider: 'claude',
+    title: `${name}@example.com`,
+    email: `${name}@example.com`,
+    configDir: `~/.claude-${name}`,
+    defaultModel: claude.defaultModel,
+    models: claude.models,
+    usage: {
+      readAt,
+      source: 'live',
+      blocked: Boolean(blocked),
+      windows: [{ kind: 'weekly', title: 'Weekly', remainingPercent: room }],
+    },
+  }));
+  const nextAccounts = [...accounts.filter((a) => a.provider !== 'claude'), ...ten];
+  const nextPools = pools.map((p) => (p.id === 'claude' ? { ...p, accountIds: ten.map((a) => a.id) } : p));
+  await this.app.do({ cmd: 'mock', method: 'accounts', params: { accounts: nextAccounts, pools: nextPools } });
+  let lines: string[] = [];
+  for (let tries = 0; tries < 40; tries += 1) {
+    lines = await menuLines(this, 'model');
+    if (lines.some((l) => l.includes('client-b'))) return;
+    await sleep(150);
+  }
+  assert.fail(`10 Claude logins didn't arrive:\n${lines.join('\n')}`);
+});
+
 Given('the runner also has a Gemini login and an OpenCode login', async function (this: ThreadbearWorld) {
   const out = await this.app.do({ cmd: 'mock', method: 'accounts', params: {} });
   type MockAccount = { id: string; provider: string };
@@ -165,6 +212,19 @@ Given('the runner also has a Gemini login and an OpenCode login', async function
 
 Then('the composer\'s permission mode is {string}', async function (this: ThreadbearWorld, mode: string) {
   await this.until(`permission mode ${mode}`, (d) => (d.composer as { mode?: string }).mode === mode);
+});
+
+When('an email holds {string} on Auto', async function (this: ThreadbearWorld, title: string) {
+  const t = await this.until(`a thread called "${title}"`, (d) => this.thread(d, title));
+  await this.app.do({ cmd: 'mock', method: 'outside', params: { threadId: t.id, source: 'email' } });
+});
+
+Then('the composer shows an {string} outside hold', async function (this: ThreadbearWorld, source: string) {
+  await this.until(`outside hold ${source}`, (d) => (d.composer as { outside?: string | null }).outside === source);
+});
+
+Then('the composer shows no outside hold', async function (this: ThreadbearWorld) {
+  await this.until('no outside hold', (d) => !(d.composer as { outside?: string | null }).outside);
 });
 
 Then('the model chip says {string}', async function (this: ThreadbearWorld, chip: string) {
@@ -326,6 +386,20 @@ Then('the schedule is set to send once, a minute after {string}\'s 5-hour window
 
 When('I open the Send later menu beside Send', async function (this: ThreadbearWorld) {
   await this.app.do({ cmd: 'click', title: 'Send later' });
+});
+
+Then("there's no Send later arrow beside Send", async function (this: ThreadbearWorld) {
+  const deadline = Date.now() + 5_000;
+  for (;;) {
+    try {
+      await this.app.do({ cmd: 'click', title: 'Send later' });
+    } catch (e) {
+      if (e instanceof Error && /no button called/.test(e.message)) return;
+      throw e;
+    }
+    if (Date.now() > deadline) assert.fail('the Send later arrow is still beside Send');
+    await new Promise((r) => setTimeout(r, 250));
+  }
 });
 
 Then('the Send later menu offers {string} and a time for when tokens reset', async function (this: ThreadbearWorld, item: string) {

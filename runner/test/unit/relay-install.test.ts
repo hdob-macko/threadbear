@@ -19,7 +19,7 @@ const RELAY = 'https://relay.example';
 const DAY = 24 * 60 * 60_000;
 
 type Answer = { status: number; body: unknown };
-const json = ({ status, body }: Answer) => new Response(JSON.stringify(body), { status, headers: { 'Content-Type': 'application/json' } });
+const json = (url: string | URL, { status, body }: Answer) => { const res = new Response(JSON.stringify(body), { status, headers: { 'Content-Type': 'application/json' } }); Object.defineProperty(res, 'url', { value: String(url) }); return res; };
 
 // The relay: one install for this deployment, a new key at each registration,
 // /send taking only the newest. `hold`: registrations wait for it, so a test
@@ -31,15 +31,15 @@ function fakeRelay() {
     if (url === `${RELAY}/register`) {
       relay.registers++;
       if (relay.hold) await relay.hold;
-      if (relay.failRegister) return json({ status: 429, body: { error: 'too many new installs today' } });
+      if (relay.failRegister) return json(input, { status: 429, body: { error: 'too many new installs today' } });
       relay.key = `k_${++relay.keys}`;
-      return json({ status: 200, body: { installId: 'i_one', installKey: relay.key } });
+      return json(input, { status: 200, body: { installId: 'i_one', installKey: relay.key } });
     }
     if (url === `${RELAY}/send`) {
       const key = String((init?.headers as Record<string, string>).Authorization).replace('Bearer i_one.', '');
       const ok = key === relay.key;
       relay.sends.push({ key, ok });
-      return ok ? json({ status: 200, body: { ok: true } }) : json({ status: 401, body: { error: 'unknown install' } });
+      return ok ? json(input, { status: 200, body: { ok: true } }) : json(input, { status: 401, body: { error: 'unknown install' } });
     }
     throw new Error(`unexpected fetch ${url}`);
   }) as typeof fetch;
@@ -247,9 +247,9 @@ test('a relay that refuses every key registers once per send, not in a loop', as
     const url = String(input);
     if (url.endsWith('/register')) {
       relay.registers++;
-      return json({ status: 200, body: { installId: 'i_one', installKey: `k_${++relay.keys}` } });
+      return json(input, { status: 200, body: { installId: 'i_one', installKey: `k_${++relay.keys}` } });
     }
-    return json({ status: 401, body: { error: 'unknown install' } });
+    return json(input, { status: 401, body: { error: 'unknown install' } });
   }) as typeof fetch;
   const before = relay.registers;
   // An old key refused: registered once more, and the new key refused too.
@@ -280,9 +280,9 @@ test('a send that registered a key the relay then refuses registers no second ti
   globalThis.fetch = (async (input: string | URL) => {
     if (String(input).endsWith('/register')) {
       relay.registers++;
-      return json({ status: 200, body: { installId: 'i_one', installKey: `k_${++relay.keys}` } });
+      return json(input, { status: 200, body: { installId: 'i_one', installKey: `k_${++relay.keys}` } });
     }
-    return json({ status: 401, body: { error: 'unknown install' } });
+    return json(input, { status: 401, body: { error: 'unknown install' } });
   }) as typeof fetch;
   assert.deepEqual(await w.send(), { sent: 0, failed: 2 });
   assert.equal(relay.registers, 1);
@@ -318,7 +318,7 @@ test('a phone the relay says is gone after a clear is dropped, so the next clear
     if (String(input) !== `${RELAY}/clear`) return send(input, init);
     const { deviceToken } = JSON.parse(String(init?.body)) as { deviceToken: string };
     cleared.push(deviceToken);
-    return deviceToken === dead ? json({ status: 200, body: { ok: false, status: 410, reason: 'Unregistered', gone: true } }) : json({ status: 200, body: { ok: true, status: 200 } });
+    return deviceToken === dead ? json(input, { status: 200, body: { ok: false, status: 410, reason: 'Unregistered', gone: true } }) : json(input, { status: 200, body: { ok: true, status: 200 } });
   }) as typeof fetch;
   assert.deepEqual(await call(w.actionCtx, push.clear, { threadId: 'T' }), { sent: 1, failed: 1 });
   assert.deepEqual(await call(w.actionCtx, push.clear, { threadId: 'T' }), { sent: 1, failed: 0 });
@@ -347,4 +347,33 @@ test('push:notify marks a thread to clear only when an alert reached a phone', a
   const away = await call(w.actionCtx, push.notify, { threadId: 'T', held: true });
   assert.equal(away.sent, 2);
   assert.ok(t().alertedAt, 'delivered: one clear may take it down');
+});
+
+test('a relay status 0 or invalid response on one phone does not stop pushes or clears to later phones', async () => {
+  fakeRelay();
+  const w = await world(2);
+  const first = `${'a'.repeat(63)}0`;
+  const second = `${'a'.repeat(63)}1`;
+  const baseFetch = globalThis.fetch;
+  for (const mode of ['status0', 'invalid'] as const) {
+    const seenSend: string[] = [];
+    const seenClear: string[] = [];
+    globalThis.fetch = (async (input: string | URL, init?: RequestInit) => {
+      const url = String(input);
+      if (url !== `${RELAY}/send` && url !== `${RELAY}/clear`) return baseFetch(input, init);
+      const { deviceToken } = JSON.parse(String(init?.body)) as { deviceToken: string };
+      (url.endsWith('/send') ? seenSend : seenClear).push(deviceToken);
+      if (deviceToken === first) {
+        return mode === 'status0'
+          ? json(input, { status: 200, body: { ok: false, status: 0, reason: 'timeout', gone: true } })
+          : json(input, { status: 200, body: { ok: true, gone: 'bad' } });
+      }
+      return json(input, { status: 200, body: { ok: true, status: 200 } });
+    }) as typeof fetch;
+    assert.deepEqual(await w.send(), { sent: 1, failed: 1 }, `${mode}: second phone still pushed`);
+    assert.deepEqual(seenSend, [first, second]);
+    assert.deepEqual(await call(w.actionCtx, push.clear, { threadId: 'T' }), { sent: 1, failed: 1 }, `${mode}: second phone still cleared`);
+    assert.deepEqual(seenClear, [first, second]);
+    assert.equal(w.rows('devices').some((d) => d.apnsToken === first), true, `${mode}: status 0 with gone must not drop device`);
+  }
 });

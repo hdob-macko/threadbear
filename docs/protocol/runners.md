@@ -15,9 +15,9 @@ other, and the app never connects to another Mac.
   provider, model?, status, needsYou, unread, preview, createdAt,
   lastActivityAt, snoozedUntil?, archivedAt?, startedBy?, asked?, keywords?,
   permissionMode?, coordinatorProjectId?`
-  (`coordinatorProjectId` from API 102, an optional nonempty project id for
-  the Coordinators section above Starred; ignored when malformed and archived
-  still wins. It remains on the relay summary when that thread opens.)
+  (`coordinatorProjectId` from API 102, an optional nonempty project id linking
+  the thread to its project home; ignored when malformed. It remains on the
+  relay summary when that thread opens.)
   (`startedBy` from API 23, without its `threadId`; `asked` from API 32; `keywords` from API 74;
   `permissionMode` from API 88, which the backend cuts to 16 bytes for a
   runner key). Another Mac's composer shows a thread's `permissionMode` as
@@ -37,15 +37,16 @@ other, and the app never connects to another Mac.
 - **Thread ids.** A thread id is 1 to 64 letters, digits, `-` and `_` (a
   runner makes UUIDs). The backend lets a runner key make a thread or a
   sidebar row only under an id of that shape (`isThreadId`), and the
-  runner's `remoteThreads.list` and `remoteThreads.updated`, both Mac apps'
-  sidebars and a move leave out any other, as the apps put ids into a
+  runner's `remoteThreads.list` and `remoteThreads.updated`, the desktop
+  app's sidebar and a move leave out any other, as the apps put ids into a
   shell line (Copy debug info) and a reply's thread chips. The main key's
   own ids aren't checked by the backend.
 - **Watching the others.** The runner subscribes to
   `sync:otherRunnersThreads` (every runner but itself, with its threads)
   and gives the result to clients as `remoteThreads.list` and
   `remoteThreads.updated`. It watches only while a Mac app is connected
-  (`hello`'s client `threadbear-mac`), and for two minutes after the last
+  (`hello`'s client `threadbear-desktop`, or an old Swift app's
+  `threadbear-mac`), and for two minutes after the last
   one goes, since every re-run reads all the other runners' rows; a
   `remoteThreads.list` starts the watch at once, and the answer follows as
   `remoteThreads.updated`. Until then the list is what was last heard.
@@ -92,8 +93,10 @@ type RemoteRunner = {
                        // leaves them out. From API 94: `service`, its
                        // virtual runner's id (`services` below), and
                        // `needsToken` and `waitingForRoom` (with `waiting`)
-                       // among the states. `token` says its
-                       // login (`login`, an email) has no cloud token
+                       // among the states. `login` (an email) names the
+                       // Claude login its cloud token is for (even when
+                       // healthy, so the Mac resolves that login's models).
+                       // `token` says that login has no cloud token
                        // ("none") or a refused one ("dead"): the thread
                        // shows the token card until one is set.
                        // A box's runner is never a machine to pick:
@@ -111,7 +114,9 @@ type VirtualRunner = { id: string, name: string, provider: string }
 type RemoteThread = { runnerId: string, threadId: string, title, cwd,
   accountId, poolId?: string, provider, model?, status: ThreadStatus, needsYou: boolean,
   unread: boolean, preview, createdAt, lastActivityAt, snoozedUntil?,
-  archivedAt?, coordinatorProjectId?: string }
+  archivedAt?, coordinatorProjectId?: string,
+  starredAt?, startedBy?, asked?, keywords?, permissionMode?, waitState?, moving?,
+  modelInUse?, effort?, effortInUse? }
 ```
 
 - **The direct link** (13 Nov 2026, gone). Until then the app could
@@ -157,7 +162,8 @@ only way the app opens another runner's thread.
   open approval, question or secret on the row is placed at `8p+1`, `p`
   being its event's seq (`pendingApproval.seq`, API 44; from an older
   runner, with none, at `8m+3` after the newest row `m` held when it was
-  first seen), and its `approval.resolved` one after it once the row no
+  first seen, as is one whose seq isn't a whole number from 0 to 2^49 or
+  is a held row's own), and its `approval.resolved` one after it once the row no
   longer has it (with the decision if it was answered from this Mac). A
   `threads.subscribe` takes optional `relaySeen: [first, last][]`, sorted,
   disjoint inclusive ranges of the persisted relay seqs this subscriber
@@ -260,7 +266,14 @@ only way the app opens another runner's thread.
   the archive reads as Mike's, as before.
 - `threads.send` (text, `answers` and pictures, below;
   the answer has `queued: true` when that runner hasn't taken it in the 20
-  seconds),
+  seconds; one marked `notOwner`, as the RPC gate marks a thread's own
+  send, goes as a `send` command with `by: "agent"`, its `ceiling` and its
+  `outside` source and no `answers`, from backend API 134, and that runner
+  sends it on as not Mike's: never his latest message, at most that
+  ceiling, held back as its sender is. An older backend would drop the
+  mark, so the send is refused with "works once your Convex backend is
+  updated"; a runner from before 9 Dec 2026 ignores it and takes the words
+  as his, as before),
   `threads.interrupt`, `approvals.respond`, `secrets.answer` (sealed to the
   other runner's key from its row, as the phone seals it, so the value
   never reaches the backend in the clear), `threads.markSeen` (only when
@@ -330,7 +343,8 @@ Since backend API 101, sidebar rows carry `poolId` when the owning runner
 uses a pool for the thread. The desktop Usage pot follows that pool on the
 owning runner; absent on older rows, it follows `accountId`. Runners leave
 this field out when writing to a backend older than 101.
-The API 101 heartbeat also carries `usagePools?: { id, title, accountIds }[]`,
+The API 101 heartbeat also carries `usagePools?: { id, title, accountIds, backup?, folderKept? }[]`
+(`backup` since API 111; `folderKept` since API 130 for pools kept for specific folders),
 from the owning runner's effective pools, including its local defaults.
 `relay:remotePools` reads only that runner's snapshot for the owner key;
 absent before its first API 101 heartbeat. It does not infer membership from
@@ -385,10 +399,34 @@ another runner's accounts or shared pools.
   methods on the allow-list (`convex/relay.ts` `CALLS`, checked again by
   the runner) can be called, and none that answers with file contents or
   tool output.
+- **A runner's screen** (experiment runnerScreens, backend API 132). Two
+  `call`s, both the owner key's alone (`relay:queueCommand` adds
+  `from: "mac"`, which that runner checks again, and it refuses one queued
+  over 5 minutes ago):
+  - `screen.set` `{ on: boolean }` (nothing else is kept) answers
+    `{ screen: RunnerScreen }`, that runner's state once the switch is
+    saved (`starting` while it sets up). One queued before the newest it
+    has applied (by `createdAt`, kept in its `screen/state.json`) changes
+    nothing and answers how it is.
+  - `screen.token` `{ key }`, `key` this runner's public sealing key (a
+    raw X25519 key in base64, 44 characters, checked by shape and length;
+    nothing else is kept), answers `{ box, host, port }`: the screen's
+    password sealed to that key (`sealBytes`, info `threadbear screen v1
+    <that runner's id>`) in base64, and where the screen is. The password
+    is never in the clear in an answer, a log line or an error. Refused
+    unless that runner's screen is `on`. The main Mac uses the answer only
+    when its host and port are the ones that runner's heartbeat gave, and
+    that host is a peer on its own tailnet.
+  Each runner's heartbeat carries its screen's state (`sync:heartbeat`'s
+  `screen`, from API 132): the main Mac's `runners.list` reads it from the
+  backend's runners row.
+- `threads.delete` (backend API 119), for a virtual runner's thread only (its box is gone once
+  it's archived, so the backend deletes its save, any kept box and its
+  rows).
 - **Everything else** about another runner's thread (editing a message,
-  highlights, patches and panels, reviews, explain, hibernate-when, a
-  sub-agent, ticking an ask, changing its login or model) is `-32000`
-  saying to do it on that Mac.
+  highlights, patches and panels, reviews, explain, a sub-agent, ticking an
+  ask, changing its folder, pool or mode) is `-32000` saying to do it on
+  that Mac.
 
 ## Asking another runner
 

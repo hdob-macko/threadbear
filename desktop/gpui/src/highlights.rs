@@ -337,6 +337,11 @@ pub(crate) enum MenuAction {
     OpenFile {
         path: String,
     },
+    /// A link row's `file:` URL, decoded: opened as a link's file is
+    /// (`open_link_file`, Daybreak 235).
+    OpenLinkFile {
+        path: String,
+    },
     OpenUrl {
         url: String,
     },
@@ -377,6 +382,12 @@ pub(crate) enum MenuAction {
     /// A folder from the path bar's "…" menu, picking the one below it.
     FolderCrumb {
         key: String,
+        path: String,
+        selecting: Option<String>,
+    },
+    /// A file panel's path bar folder, from its "…" menu.
+    FileCrumb {
+        panel: String,
         path: String,
         selecting: Option<String>,
     },
@@ -434,6 +445,8 @@ pub(crate) struct SidePane {
     /// The chosen section per thread (`panelChoice`).
     pub(crate) chosen: HashMap<String, String>,
     pub(crate) previews: HashMap<String, PanePreview>,
+    /// Each place's Forward steps and grey trail (folders.rs, `Nav`).
+    pub(crate) navs: HashMap<String, crate::folders::Nav>,
     /// Each open gets a new number, even after closing the previous file.
     pub(crate) preview_opened: u64,
     /// Each thread's section and open file/folder panels as last left, saved
@@ -465,7 +478,7 @@ pub(crate) struct SidePane {
     /// list's columns: set from `widths` as each section draws.
     pub(crate) width: f32,
     /// How wide each section was last drawn: two side by side differ.
-    widths: HashMap<String, f32>,
+    pub(crate) widths: HashMap<String, f32>,
     /// What each section drew last, for the dump (`panels.drawn`).
     pub(crate) drawn: HashMap<String, String>,
     /// Words selected in a thread, explained (explain_pane.rs).
@@ -498,6 +511,7 @@ impl SidePane {
             collapsed: crate::highlights_store::load_collapsed(),
             chosen: HashMap::new(),
             previews: HashMap::new(),
+            navs: HashMap::new(),
             preview_opened: 0,
             places: crate::pane_store::load(),
             restored: HashSet::new(),
@@ -570,6 +584,7 @@ impl SidePane {
                 if let Some(thread) = this.thread(cx) {
                     this.refresh_highlights(thread.id, Duration::ZERO, cx);
                 }
+                this.page_data_reconnected(cx);
                 // Files opened while the runner was away: read now, or when
                 // their thread is next shown (reread_file puts that off).
                 let waiting: Vec<String> = this
@@ -956,49 +971,57 @@ impl SidePane {
         }
     }
 
-    /// A link from a row: a file in the pane, a page in the browser (for
-    /// now). Anything else (a `slack:` link and the like) isn't opened from
-    /// here: an agent's links only start other apps once Mike has been
-    /// asked, which the app can't do yet (`LinkPolicy.ask`).
+    /// A link from a row: a file in the pane, a Threadbear settings link in
+    /// Settings, a PR in its own panel, or a web page in the browser/pane.
+    /// Anything else (a `slack:` link and the like) isn't opened from here:
+    /// an agent's links only start other apps after asking (`LinkPolicy.ask`).
     pub(crate) fn follow_link(&mut self, url: &str, cx: &mut Context<Self>) {
-        if let Some(path) = url.strip_prefix("file://") {
-            if let Some(thread) = self.thread(cx) {
-                let decoded = crate::files::percent_decode(path);
-                self.preview_path(&decoded, None, &thread, cx);
-            }
-            return;
-        }
-        // A PR opens as its own panel beside Highlights, unless Settings says otherwise.
-        if crate::reply_links::prs_in_pane() && crate::pr_view::pr_url(url).is_some() {
-            let cwd = self.thread(cx).map(|t| t.cwd);
-            let url = url.to_owned();
-            if let Some(app) = self.app.upgrade() {
-                cx.defer(move |cx| {
-                    app.update(cx, |app, cx| app.open_pr_panel(&url, cwd, cx));
-                });
-            }
-            return;
-        }
-        if core::is_web_page(url) {
-            // Where Default says, as a web link in a reply goes: the browser
-            // unless Mike picked the pane (`openLink`).
-            if crate::reply_links::web_click() == threadbear_core::reply_links::WebLinkAction::Panel
-            {
+        match classify_follow_link(url, crate::reply_links::prs_in_pane()) {
+            FollowTarget::File(path) => {
                 if let Some(thread) = self.thread(cx) {
-                    let from = self.section_for(&thread);
-                    self.show_preview(
-                        PanePreview::new(
-                            Target::Page(url.to_owned()),
-                            core::text::address(url),
-                            from,
-                        ),
-                        &thread.id,
-                        cx,
-                    );
-                    return;
+                    let decoded = crate::files::percent_decode(path);
+                    self.preview_path(&decoded, None, &thread, cx);
                 }
             }
-            crate::files::open_web(url, cx);
+            FollowTarget::Settings(tab) => {
+                if let Some(app) = self.app.upgrade() {
+                    cx.defer(move |cx| {
+                        app.update(cx, |app, cx| app.open_settings(Some(tab), cx));
+                    });
+                }
+            }
+            FollowTarget::Pr => {
+                let cwd = self.thread(cx).map(|t| t.cwd);
+                let url = url.to_owned();
+                if let Some(app) = self.app.upgrade() {
+                    cx.defer(move |cx| {
+                        app.update(cx, |app, cx| app.open_pr_panel(&url, cwd, cx));
+                    });
+                }
+            }
+            FollowTarget::Web => {
+                // Where Default says, as a web link in a reply goes: the browser
+                // unless the pane is set (`openLink`).
+                if crate::reply_links::web_click()
+                    == threadbear_core::reply_links::WebLinkAction::Panel
+                {
+                    if let Some(thread) = self.thread(cx) {
+                        let from = self.section_for(&thread);
+                        self.show_preview(
+                            PanePreview::new(
+                                Target::Page(url.to_owned()),
+                                core::text::address(url),
+                                from,
+                            ),
+                            &thread.id,
+                            cx,
+                        );
+                        return;
+                    }
+                }
+                crate::files::open_web(url, cx);
+            }
+            FollowTarget::Ignore => {}
         }
     }
 
@@ -1079,6 +1102,18 @@ impl SidePane {
         let Some(current) = self.previews.get(thread_id).cloned() else {
             return;
         };
+        // A folder's step goes to Forward, and its trail follows: Back
+        // with no steps left is the section's own folder.
+        if matches!(current.target, Target::Folder(_)) {
+            let to = match current.back.last() {
+                Some(step) => crate::folders::path_of(step).map(str::to_owned),
+                None => self.thread(cx).map(|t| t.cwd),
+            };
+            if let Some(to) = to {
+                let key = crate::folders::nav_key(&current.from, thread_id);
+                self.note_move(&key, &current, &to, crate::folders::Move::Back);
+            }
+        }
         match current.back.split_last() {
             None => {
                 self.previews.remove(thread_id);
@@ -1156,6 +1191,9 @@ impl SidePane {
             }
             MenuAction::PreviewPage { url } => crate::files::open_web(&url, cx),
             MenuAction::OpenFile { path } => self.open_externally(&path, cx),
+            MenuAction::OpenLinkFile { path } => {
+                crate::open_gate::open_link_file(&path, self.origin(cx), cx)
+            }
             MenuAction::OpenUrl { url } => {
                 if core::is_web_page(&url) {
                     crate::files::open_web(&url, cx);
@@ -1213,6 +1251,16 @@ impl SidePane {
                 path,
                 selecting,
             } => self.run_folder_crumb_action(&key, path, selecting, thread, cx),
+            MenuAction::FileCrumb {
+                panel,
+                path,
+                selecting,
+            } => self.pick_crumb(
+                &crate::folders::CrumbPick::File { panel },
+                path,
+                selecting,
+                cx,
+            ),
             // A row of Threads it started: the thread, in the main panel or a
             // panel of its own (thread_panels.rs).
             MenuAction::OpenThread { id } => {
@@ -1281,6 +1329,10 @@ impl SidePane {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        // Any menu opened by hand owns the press that opened it: without this,
+        // a right-click bubbles on to the dock panel's own `.context_menu`
+        // (Hide Title, Open in New Window, Close), stacking two menus.
+        cx.stop_propagation();
         let entity = cx.entity().downgrade();
         let has_submenu = items.iter().any(|item| !item.children.is_empty());
         if crate::popup_host::supported() && !has_submenu {
@@ -1386,7 +1438,7 @@ impl SidePane {
             items.push(MenuItem::action(
                 "Open",
                 "arrow.up.forward.app",
-                MenuAction::OpenFile { path },
+                MenuAction::OpenLinkFile { path },
             ));
         } else {
             let profiles = crate::reply_links::offered_profiles();
@@ -1617,6 +1669,17 @@ pub(crate) fn with_scroll_bar(
 
 /// A control's tooltip and the label scripts find it by, as Swift's `.tip`:
 /// a button to VoiceOver. Anything else uses `tipped_as` with its own role.
+/// A row's hover text cut to a few lines' worth, so a long note or a
+/// sub-agent's output doesn't fill the screen.
+fn clip_tip(text: &str) -> String {
+    const MAX: usize = 280;
+    if text.chars().count() <= MAX {
+        return text.to_owned();
+    }
+    let cut: String = text.chars().take(MAX).collect();
+    format!("{}…", cut.trim_end())
+}
+
 pub(crate) fn tipped(
     el: Stateful<Div>,
     tip: impl Into<SharedString>,
@@ -2187,9 +2250,21 @@ impl SidePane {
         .tinted(pr_tint)
         .lead(is_commit.then(|| item.sha.clone()).flatten())
         .trailing(how)
-        .note(item.note.clone())
-        .detail(detail)
         .thumb(thumb);
+        // Pins and files are one line: a pin's note and where it is are on hover.
+        if matches!(index, "pinned" | "files") {
+            let tip: Vec<String> = [item.note.clone(), detail]
+                .into_iter()
+                .flatten()
+                .filter(|t| !t.is_empty())
+                .map(|t| clip_tip(&t))
+                .collect();
+            if !tip.is_empty() {
+                pr = pr.tip(tip.join("\n"));
+            }
+        } else {
+            pr = pr.note(item.note.clone()).detail(detail);
+        }
         if !is_commit {
             let (open, thread2) = (item.clone(), thread.clone());
             pr = pr.on_click(move |this, _window, cx| {
@@ -2480,7 +2555,7 @@ impl SidePane {
         // behind an ⓘ, showing an inline project brief (state, open questions
         // and tasks, open threads and compact links).
         for (index, row) in projects.iter().enumerate() {
-            list = list.child(self.project_block(row, index == 0, thread, p, cx));
+            list = list.child(self.project_block(row, index == 0, thread, p, window, cx));
         }
         if !scheduled.is_empty() {
             let folded = self.is_folded(fold::SCHEDULED);
@@ -2553,10 +2628,11 @@ impl SidePane {
                     .icon(symbol)
                     .tinted(color)
                     .trailing(Some(side::subagent_duration(s, now)))
-                    .detail(Some(side::subagent_detail(s)))
+                    // What it's doing or said is on hover, not under the title.
                     .tip(format!(
-                        "{}. Click to read its transcript.",
-                        side::subagent_status_text(s)
+                        "{}. Click to read its transcript.\n{}",
+                        side::subagent_status_text(s),
+                        clip_tip(&side::subagent_detail(s))
                     ))
                     .on_click({
                         let sub_id = s.id.clone();
@@ -2913,13 +2989,12 @@ impl SidePane {
                 list = list.child(
                     PaneRow::new(SharedString::from(format!("hl-edited-{path}")), title)
                         .icon(core::file_symbol(path))
-                        .detail(Some(core::text::folder(
-                            path,
-                            Some(&thread.cwd),
-                            &crate::files::home_dir(),
-                        )))
                         .indent()
-                        .tip("Open in its app")
+                        // Its folder is on hover, not under the name.
+                        .tip(format!(
+                            "{}\nOpen in its app",
+                            core::text::folder(path, Some(&thread.cwd), &crate::files::home_dir())
+                        ))
                         .drag((!thread.is_remote()).then(|| path.clone()))
                         .on_click(move |this, _window, cx| {
                             // Code to read in an editor, not to review. Another Mac's
@@ -2949,7 +3024,7 @@ impl SidePane {
 
     // MARK: the section's top bar
 
-    fn section_title(&self, thread: &ThreadSummary, section: &str) -> String {
+    pub(crate) fn section_title(&self, thread: &ThreadSummary, section: &str) -> String {
         match section {
             HIGHLIGHTS => "Highlights".to_owned(),
             PATCHES => "Patches".to_owned(),
@@ -2988,19 +3063,22 @@ impl SidePane {
             .border_b_1()
             .border_color(p.hairline);
         if let Some(preview) = &preview {
-            let thread_id = thread.id.clone();
-            let back_to = preview.back.last().map_or_else(
-                || self.section_title(thread, &preview.from),
-                |b| b.title.clone(),
-            );
-            row = row.child(self.header_button(
-                "hl-back",
-                "chevron.left",
-                format!("Back to {back_to}"),
-                p,
-                cx,
-                move |this, cx| this.preview_back(&thread_id.clone(), cx),
-            ));
+            // A folder's Back is on its path bar.
+            if !matches!(preview.target, Target::Folder(_)) {
+                let thread_id = thread.id.clone();
+                let back_to = preview.back.last().map_or_else(
+                    || self.section_title(thread, &preview.from),
+                    |b| b.title.clone(),
+                );
+                row = row.child(self.header_button(
+                    "hl-back",
+                    "chevron.left",
+                    format!("Back to {back_to}"),
+                    p,
+                    cx,
+                    move |this, cx| this.preview_back(&thread_id.clone(), cx),
+                ));
+            }
             row = row.child(
                 div()
                     .flex_1()
@@ -3129,13 +3207,17 @@ impl SidePane {
             // Its menu was the thread's, gone with it (⌘N): kept, it would
             // come back over the thread later as if just opened.
             self.menu = None;
+            let note = match section {
+                HIGHLIGHTS => "Pick a thread to see its Highlights.",
+                FILES => "Pick a thread to see its Files.",
+                PATCHES => "Pick a thread to see its Patches.",
+                BROWSER => "Pick a thread to see its Browser.",
+                _ => "Pick a thread to see this panel.",
+            };
             return v_flex()
                 .size_full()
                 .bg(bg)
-                .child(crate::files::pane_note(
-                    "Pick a thread to see its Highlights.",
-                    p,
-                ))
+                .child(crate::files::pane_note(note, p))
                 .into_any_element();
         };
         // A section the thread no longer has (a panel its patch took away).
@@ -3868,4 +3950,63 @@ fn highlight_command(
         return Ok(json!(format!("ok {copied}")));
     }
     Err("highlight needs tick, edited, showAll, open, menu or choose".into())
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum FollowTarget<'a> {
+    File(&'a str),
+    Settings(crate::settings_window::Tab),
+    Pr,
+    Web,
+    Ignore,
+}
+
+fn classify_follow_link(url: &str, prs_in_pane: bool) -> FollowTarget<'_> {
+    if let Some(path) = url.strip_prefix("file://") {
+        return FollowTarget::File(path);
+    }
+    if let Some(tab) = crate::deep_links::settings_tab(url) {
+        return FollowTarget::Settings(tab);
+    }
+    if prs_in_pane && crate::pr_view::pr_url(url).is_some() {
+        return FollowTarget::Pr;
+    }
+    if core::is_web_page(url) {
+        return FollowTarget::Web;
+    }
+    FollowTarget::Ignore
+}
+
+#[cfg(test)]
+mod follow_link_tests {
+    use super::{classify_follow_link, FollowTarget};
+    use crate::settings_window::Tab;
+
+    #[test]
+    fn pinned_settings_link_resolves_to_its_tab() {
+        assert_eq!(
+            classify_follow_link("threadbear://settings/models", true),
+            FollowTarget::Settings(Tab::Models)
+        );
+        assert_eq!(
+            classify_follow_link("threadbear://settings", true),
+            FollowTarget::Settings(Tab::General)
+        );
+        assert_eq!(
+            classify_follow_link("threadbear://settings/not-a-tab", true),
+            FollowTarget::Ignore
+        );
+        assert_eq!(
+            classify_follow_link("threadbear://pair?url=x", true),
+            FollowTarget::Ignore
+        );
+        assert_eq!(
+            classify_follow_link("file:///tmp/readme.md", true),
+            FollowTarget::File("/tmp/readme.md")
+        );
+        assert_eq!(
+            classify_follow_link("https://example.com", true),
+            FollowTarget::Web
+        );
+    }
 }

@@ -24,14 +24,14 @@ and "iPhone" read every thread through Convex, with the same functions (convex/p
 | Pressing a reply button | `buttons.press` | Yes | Yes | Yes | Yes |
 | A message's reply buttons | `buttons.list` | Yes | Yes | Yes | Yes |
 | The slash command list | `threads.commands` | Yes | Yes | Yes | Yes |
+| Design reviews | `reviews.list` | Yes | Yes | Yes | Yes |
+| Reading a design review | `reviews.get` | Yes | Yes | Yes | Yes |
+| Answering a design review | `reviews.respond` | Yes | Yes | Yes | Yes |
 | Hibernate until something happens | `threads.hibernateWhen` | Yes | No: The phone hibernates until a time only. | No: The phone hibernates until a time only. | No: The phone hibernates until a time only. |
-| Design reviews | `reviews.list` | No: Reviews open in the Mac app from that Mac. | Yes | Yes | Yes |
-| Reading a design review | `reviews.get` | No: Reviews open in the Mac app from that Mac. | Yes | Yes | Yes |
-| Answering a design review | `reviews.respond` | No: Reviews open in the Mac app from that Mac. | Yes | Yes | Yes |
 | What fills its context | `threads.contextUsage` | No: Asked of the CLI on that Mac; the ring's popover there shows the totals only. | No: Not on the phone. | No: Not on the phone. | No: Not on the phone. |
 | Ticking an ask on the card | `threads.tickAsk` | No: Ticks stay on that Mac. | No: The phone sends picks with its answer instead. | No: The phone sends picks with its answer instead. | No: The phone sends picks with its answer instead. |
 | Editing a message | `threads.edit` | No: It undoes file changes on that Mac, so it waits for a way to show what it undid. | No: Not on the phone. | No: Not on the phone. | No: Not on the phone. |
-| Deleting it | `threads.delete` | No: Done on that Mac. | No: Not on the phone. | No: Not on the phone. | No: Not on the phone. |
+| Deleting it | `threads.delete` | No: Done on that Mac. A virtual runner's archived thread is deleted by the backend (boxes:deleteThread). | No: Not on the phone. | No: Not on the phone. | No: Not on the phone. |
 | Its highlights | `threads.highlights` | No: Highlights are files on that Mac. | No: Not on the phone. | No: Not on the phone. | No: Not on the phone. |
 | Removing a highlight | `threads.removeHighlight` | No: Highlights are files on that Mac. | No: Not on the phone. | No: Not on the phone. | No: Not on the phone. |
 | A PR's auto-fix wand | `prWatch.set` | No: The watch runs on the Mac that has the thread. | No: Not on the phone. | No: Not on the phone. | No: Not on the phone. |
@@ -45,11 +45,13 @@ and "iPhone" read every thread through Convex, with the same functions (convex/p
 | The Convex panel's deployments | `panels.convexDeployments` | No: Patches run on that Mac. | No: No panels on the phone. | No: No panels on the phone. | No: No panels on the phone. |
 | The Convex panel's login | `panels.convexLogin` | No: Patches run on that Mac. | No: No panels on the phone. | No: No panels on the phone. | No: No panels on the phone. |
 | An action chip | `actions.run` | No: Patches run on that Mac. | No: No action chips on the phone. | No: No action chips on the phone. | No: No action chips on the phone. |
-| Trusting a folder's patches | `patches.trust` | No: Trust is given on that Mac. | No: Not on the phone. | No: Not on the phone. | No: Not on the phone. |
+| Landing a worktree outside a sandbox after approval | `threads.land` | No: Landing runs on the Mac that has the worktree. | No: Landing asks on the Mac that has the worktree. | No: Landing asks on the Mac that has the worktree. | No: Landing asks on the Mac that has the worktree. |
+| Trusting a repo's patches | `patches.trust` | No: Trust is given on that Mac. | No: Not on the phone. | No: Not on the phone. | No: Not on the phone. |
+| No longer trusting a repo's patches | `patches.untrust` | No: Trust is kept on that Mac. | No: Not on the phone. | No: Not on the phone. | No: Not on the phone. |
 | Approving a plan | `plans.approve` | No: Not sent through Convex from the Mac yet. | No: Not on the phone yet. | No: Not on the phone yet. | No: Not on the phone yet. |
-| Starting a design review | `reviews.create` | No: Reviews open in the Mac app from that Mac. | No: Not on the phone. | No: Not on the phone. | No: Not on the phone. |
-| Saving a design review | `reviews.save` | No: Reviews open in the Mac app from that Mac. | No: Not on the phone. | No: Not on the phone. | No: Not on the phone. |
-| Cancelling a design review | `reviews.cancel` | No: Reviews open in the Mac app from that Mac. | No: Not on the phone. | No: Not on the phone. | No: Not on the phone. |
+| Starting a design review | `reviews.create` | No: Agents start reviews on their own runner. | No: Not on the phone. | No: Not on the phone. | No: Not on the phone. |
+| Saving a design review | `reviews.save` | No: Drafts on another runner stay on this machine until you send. | No: Not on the phone. | No: Not on the phone. | No: Not on the phone. |
+| Cancelling a design review | `reviews.cancel` | No: Reviews cancel on the runner that made them. | No: Not on the phone. | No: Not on the phone. | No: Not on the phone. |
 
 # What each app draws
 
@@ -69,6 +71,7 @@ pasted (`Desktop only for now.` for all three) is left out of this table.
 | The agent's question card | `row.question` | Yes | Yes | Yes |
 | Design review card | `row.review` | Yes | Yes | Yes |
 | System note | `row.note` | Yes | Yes | Yes |
+| A failed turn's error | `row.error` | Yes | Yes | Yes |
 | Secret request card | `row.secret` | Yes | Yes | Yes |
 | Card of asks under a finished turn | `row.asks` | Yes | Yes | Yes |
 | A turn's work folded into one line | `row.group` | Yes | Yes | Yes |
@@ -76,7 +79,6 @@ pasted (`Desktop only for now.` for all three) is left out of this table.
 | "6 min later" divider before a woken turn | `row.gap` | Yes | Yes | Yes |
 | Plan first card, waiting for approval | `row.planCard` | Yes | Yes | Yes |
 | Another lab's review of the turn | `row.labReview` | Yes | Yes | Yes |
-| A failed turn's error | `row.error` | Yes | No: Not drawn yet. | Yes |
 | Background jobs still going | `row.background` | Yes | Yes | No: Not drawn yet. |
 | Thinking | `row.reasoning` | No: Not drawn yet. | No: Not drawn yet. | Yes |
 | An edit's diff | `row.diff` | No: Not drawn yet. | No: Not drawn yet. | Yes |
@@ -129,6 +131,7 @@ pasted (`Desktop only for now.` for all three) is left out of this table.
 | What | Kind | iPhone | Android | Website |
 |---|---|---|---|---|
 | How long it worked | `turn.durationMs` | Yes | Yes | Yes |
+| What it cost | `turn.costUsd` | Yes | Yes | Yes |
 | Needs you or done | `turn.needs` | Yes | Yes | Yes |
 | Needs-you card | `turn.asks` | Yes | Yes | Yes |
 | Done card's follow-ups | `turn.next` | Yes | Yes | Yes |
@@ -136,7 +139,6 @@ pasted (`Desktop only for now.` for all three) is left out of this table.
 | Done card's recommended follow-up | `turn.nextSuggested` | Yes | Yes | Yes |
 | Another lab's review ledger | `turn.review` | Yes | Yes | Yes |
 | Done card's loose ends | `turn.looseEnds` | Yes | Yes | Yes |
-| What it cost | `turn.costUsd` | Yes | No: Not drawn yet. | Yes |
 | Completed, stopped or failed | `turn.outcome` | No: Not drawn yet. | Yes | No: Not drawn yet. |
 | Fix for a known failure (usage limit, context, sign-in, network) | `turn.errorKind` | No: Not drawn yet. | Yes | No: Not drawn yet. |
 | A failed turn's error | `turn.error` | No: Not drawn yet. | No: Not drawn yet. | No: Not drawn yet. |
@@ -147,7 +149,6 @@ pasted (`Desktop only for now.` for all three) is left out of this table.
 
 | What | Kind | iPhone | Android | Website |
 |---|---|---|---|---|
-| Coordinators section | `section.coordinators` | Yes | Yes | Yes |
 | Starred section | `section.starred` | Yes | Yes | Yes |
 | Inbox section | `section.inbox` | Yes | Yes | Yes |
 | Running section | `section.running` | Yes | Yes | Yes |

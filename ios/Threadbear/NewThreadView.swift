@@ -102,14 +102,45 @@ struct NewThreadView: View {
                     context: pickerContext,
                     now: model.now,
                     initiallyExpandedLogin: model.expandsLoginAtLaunch,
+                    starredModels: model.starredModels,
+                    onToggleStar: { provider, id in
+                        model.toggleStarredModel(provider: provider, id: id)
+                    },
                     onPickModel: { row, column, provider in
-                        settings = pickerContext.draftForPickingModel(settings, row: row, column: column, provider: provider)
+                        let next = pickerContext.draftForPickingModel(settings, row: row, column: column, provider: provider)
+                        settings = next
+                        let poolId = column == ModelPicker.unpooledColumn ? nil : column
+                        model.rememberNewThreadPicker(
+                            poolId: poolId,
+                            folderKept: poolId.flatMap { pickerContext.pool($0)?.isFolderKept } ?? false,
+                            provider: provider,
+                            modelId: row.id,
+                            effort: next.effort
+                        )
                     },
                     onPickEffort: { level in
-                        settings = pickerContext.draftForEffort(settings, level: level)
+                        let next = pickerContext.draftForEffort(settings, level: level)
+                        settings = next
+                        model.rememberNewThreadPicker(
+                            poolId: pickerContext.poolId,
+                            folderKept: pickerContext.pool?.isFolderKept ?? false,
+                            provider: pickerContext.provider,
+                            modelId: nil,
+                            effort: level
+                        )
                     },
                     onPickLogin: { accountId, column in
-                        settings = pickerContext.draftForLogin(settings, accountId: accountId, column: column)
+                        let next = pickerContext.draftForLogin(settings, accountId: accountId, column: column)
+                        settings = next
+                        if accountId == nil, column != ModelPicker.unpooledColumn {
+                            model.rememberNewThreadPicker(
+                                poolId: column,
+                                folderKept: pickerContext.pool(column)?.isFolderKept ?? false,
+                                provider: next.provider,
+                                modelId: nil,
+                                effort: nil
+                            )
+                        }
                     }
                 )
             }
@@ -164,7 +195,7 @@ struct NewThreadView: View {
             HStack {
                 if model.canSendPhotos {
                     PhotoMenu(words: words) {
-                        Label("Add a photo", systemImage: "photo")
+                        Label(model.canSendVideos ? "Photo or video" : "Add a photo", systemImage: "photo")
                             .font(.subheadline)
                     }
                 }
@@ -280,7 +311,8 @@ struct NewThreadView: View {
     }
 
     private func start() {
-        guard let backend = model.backend else { return }
+        let pairingEpoch = model.currentPairingEpoch
+        guard model.liveBackend(forPairing: pairingEpoch) != nil else { return }
         dictation.stop()
         let message = words.message
         let typed = text
@@ -288,16 +320,17 @@ struct NewThreadView: View {
         starting = Task {
             defer { starting = nil }
             do {
-                let images = try await model.upload(photos)
-                // Cancelled while the photos were going up: no thread after all.
+                let (images, videos) = try await model.upload(photos, forPairing: pairingEpoch)
+                // Cancelled while the media was going up: no thread after all.
                 try Task.checkCancellation()
                 // Picked now if the sheet never got to (the runners or the
                 // API version came in as Start was tapped).
                 if model.canChooseRunner, runnerId == nil { pickRunner() }
                 // Taken once: the chips can still change while the request goes.
+                let resolved = pickerContext.resolvedNewThreadSettings(draft: settings)
                 let wireSettings = model.canChangeThreadSettings
-                    ? settings
-                    : NewThreadSettings(model: settings.model, effort: settings.effort)
+                    ? resolved
+                    : NewThreadSettings(model: resolved.model, effort: resolved.effort)
                 let draft = NewThreadDraft(
                     text: typed,
                     photos: photos,
@@ -308,14 +341,18 @@ struct NewThreadView: View {
                     modelId: wireSettings.model,
                     effort: wireSettings.effort
                 )
+                guard let backend = model.liveBackend(forPairing: pairingEpoch) else { throw TransportError.server("Not connected.") }
                 let commandId = try await backend.create(text: message, runnerId: draft.runnerId, cwd: nil, images: images,
-                                                         settings: wireSettings)
+                                                         videos: videos, settings: wireSettings)
+                try Task.checkCancellation()
+                guard model.currentPairingEpoch == pairingEpoch else { return }
                 model.sent(photos)
                 model.started(commandId: commandId, message: message, draft: draft)
                 onStarted(commandId)
                 dismiss()
             } catch is CancellationError {
             } catch {
+                guard !Task.isCancelled, model.currentPairingEpoch == pairingEpoch else { return }
                 model.report(error)
             }
         }

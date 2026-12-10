@@ -8,6 +8,7 @@ import { fitReview, keepPictureMarkers, reviewImages, reviewInput, reviewDraft, 
 import type { ImageRef } from '../protocol.ts';
 import type { DesignReview, ReviewDraft, ReviewUserMark } from '../protocol.ts';
 import { ErrorCode, RpcError } from '../protocol.ts';
+import { movingPacked, PACKED_REFUSAL } from '../moves.ts';
 import type { QueuedSend } from '../store.ts';
 import { parkRecord } from '../place.ts';
 import { copyImageInto, extForMediaType, imageRefFor, readImageInfo } from '../media.ts';
@@ -29,13 +30,13 @@ export const reviewsPart = {
     const now = this.isoNow();
     try {
       const options = input.options.map(({shots: sources, ...option}) => {
-        const shots = sources.map(s => ({...(s.title ? {title: s.title} : {}),
+        const shots = sources.map(s => ({...(s.title ? {title: s.title} : {}), ...(s.note ? {note: s.note} : {}),
           ...(s.kind && s.kind !== 'image' ? copyReviewMedia(dir, s.path, s.kind) : {image: copyImageInto(dir, s.path)}),
           ...(s.marks?.length ? {marks: s.marks} : {})}));
         // image stays the first shot for clients that show one per option
         // (a video's, sound's or page's still); shots only when there's more to say
         // than that one picture, marks included, so marks always live on a shot.
-        return {...option, image: shots[0].image, ...(shots.length > 1 || shots[0].title || 'media' in shots[0] || 'marks' in shots[0] ? {shots} : {})};
+        return {...option, image: shots[0].image, ...(shots.length > 1 || shots[0].title || shots[0].note || 'media' in shots[0] || 'marks' in shots[0] ? {shots} : {})};
       });
       const review: DesignReview = { id, title: input.title, ...(input.note ? {note: input.note} : {}), ...(input.recommended ? {recommended: input.recommended} : {}), options,
         status: 'pending', revision: 0, createdAt: now, updatedAt: now, draft: {notes: {}} };
@@ -79,7 +80,13 @@ export const reviewsPart = {
     return {review: structuredClone(next)};
   },
 
-  respondReview(this: Runner, threadId: string, reviewId: string, revision: number, raw: ReviewDraft): { review: DesignReview; turnId?: string } {
+  // `queued`: it waits behind the running turn (or anything else holding the
+  // queue), so its user.message comes when its own turn starts. The Mac app
+  // shows it meanwhile as a typed message that queued is shown, a bubble at
+  // the end marked queued that lands when that row comes (outbox.rs). Until
+  // 1 Dec 2026 nothing showed it: the card said Picked and the thread said
+  // nothing for 40 s, a second pick made during the turn the first started.
+  respondReview(this: Runner, threadId: string, reviewId: string, revision: number, raw: ReviewDraft): { review: DesignReview; turnId?: string; queued?: { text: string; images: ImageRef[]; afterSeq: number } } {
     const st = this.mustGet(threadId);
     const review = this.mustReview(st, reviewId);
     // Its pictures kept by their contents, so a retry that names the same
@@ -88,20 +95,40 @@ export const reviewsPart = {
     // A dropped WebSocket response must not send Mike's answer twice.
     if (review.status === 'answered' && sameDraft(review.response, draft)) {
       this.kickQueue(st);
-      return {review: structuredClone(review), turnId: review.replyTurnId};
+      return this.reviewAnswered(st, review, review.replyTurnId);
     }
     this.checkAccepting();
+    // Its reply goes in the queue the move's pack has already read.
+    if (movingPacked(st.rt.moving)) throw new RpcError(ErrorCode.busy, PACKED_REFUSAL);
     this.checkReviewRevision(review, revision);
     const turnId = crypto.randomUUID();
     const next: DesignReview = {...review, draft, response: draft, status: 'answered', revision: review.revision + 1, updatedAt: this.isoNow(), replyTurnId: turnId};
-    const message: QueuedSend = {turnId, text: reviewReply(review, draft), images: reviewImages(draft), reviewId, reviewResponse: draft};
+    // His pick is his writing here: it lifts outside content's hold, and a
+    // Codex thread's agent gets it (runner/outside.ts; Gemini's review).
+    const message: QueuedSend = {turnId, text: reviewReply(review, draft), images: reviewImages(draft), reviewId, reviewResponse: draft, byOwner: true};
     // The answer and outbox live in one atomic thread.json write. Publish
     // the card only after it succeeds, then start the queued reply.
     this.persistReview(st, next, [...st.rec.queue, message], true);
     this.cli(st, { kind: 'stay' });
     this.markDirty(st);
     this.kickQueue(st);
-    return {review: structuredClone(next), turnId};
+    return this.reviewAnswered(st, next, turnId);
+  },
+
+  reviewAnswered(this: Runner, st: ThreadState, review: DesignReview, turnId: string | undefined): { review: DesignReview; turnId?: string; queued?: { text: string; images: ImageRef[]; afterSeq: number } } {
+    // Only behind a turn: one held a moment on an idle thread (its folder's
+    // settings looked at first) isn't waiting for a turn to finish.
+    let waiting = turnId && st.rt.turn ? st.rec.queue.find(q => q.turnId === turnId && q.reviewId === review.id) : undefined;
+    // Its row already written (a start whose turn.started failed, which
+    // goes again reusing it): the thread shows it, so no bubble.
+    if (waiting) {
+      const log = this.store.log(st.rec.id);
+      if (log.read(1, log.lastSeq).some(e => e.type === 'user.message' && e.reviewId === review.id && e.turnId === turnId)) waiting = undefined;
+    }
+    return {
+      review: structuredClone(review), turnId,
+      ...(waiting ? {queued: {text: waiting.text, images: structuredClone(waiting.images), afterSeq: st.rec.lastSeq}} : {}),
+    };
   },
 
   // A coordinator decision accepted a message already on its way to the

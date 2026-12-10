@@ -7,13 +7,13 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { FakeClock } from '../../src/clock.ts';
 import { nullLogger } from '../../src/log.ts';
-import { ACCESS_OFF_HOLD_MS, ACCESS_OFF_TEXT, CHECK_MS, ENDING_SOON_MS, REFUSALS_FILE, REFUSAL_HOLD_MS, SignInState, heldRefusals, parseAuthStatus, realExec, signInWords, viewOf } from '../../src/sign-in-state.ts';
+import { ACCESS_OFF_HOLD_MS, ACCESS_OFF_TEXT, CHECK_MS, CODEX_TOKEN_SPENT_TEXT, ENDING_SOON_MS, REFUSALS_FILE, REFUSAL_HOLD_MS, SignInState, heldRefusals, parseAuthStatus, realExec, refusalHoldMs, signInWords, viewOf } from '../../src/sign-in-state.ts';
 import { AUTH_TEXT } from '../../src/adapters/claude/normalize.ts';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { backAt, loginOk, pickInPool, roomWord, standInFor } from '../../src/pools.ts';
-import { readLoginProfile } from '../../src/accounts.ts';
+import { readLoginProfile, readSettingsModel } from '../../src/accounts.ts';
 import { pickAccount } from '../../src/usage.ts';
 import type { Account } from '../../src/protocol.ts';
 
@@ -174,6 +174,42 @@ test('a login is plan-ended when its cached profile says the free plan, or a per
   fs.rmSync(dir, { recursive: true, force: true });
 });
 
+test('a login profile is parsed again only once its file changes', (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'plan-memo-'));
+  const file = path.join(dir, '.claude.json');
+  const write = (email: string) => fs.writeFileSync(file, JSON.stringify({ oauthAccount: { emailAddress: email } }));
+  write('a@example.com');
+  const reads = t.mock.method(fs, 'readFileSync');
+  try {
+    // Just written: read every time, never kept.
+    assert.deepEqual(readLoginProfile(file), { email: 'a@example.com' });
+    assert.deepEqual(readLoginProfile(file), { email: 'a@example.com' });
+    assert.equal(reads.mock.callCount(), 2);
+    // An hour on, the file has settled: read once more, then kept.
+    t.mock.timers.enable({ apis: ['Date'], now: Date.now() + 3_600_000 });
+    assert.deepEqual(readLoginProfile(file), { email: 'a@example.com' });
+    assert.deepEqual(readLoginProfile(file), { email: 'a@example.com' });
+    assert.equal(reads.mock.callCount(), 3);
+    // What it hands back is a copy: changing it changes nothing kept.
+    readLoginProfile(file)!.email = 'changed@example.com';
+    assert.deepEqual(readLoginProfile(file), { email: 'a@example.com' });
+    // The same path read as settings is kept apart from the profile.
+    assert.equal(readSettingsModel(file), undefined);
+    // Written again: its size and times moved, so it's read again.
+    write('bb@example.com');
+    assert.deepEqual(readLoginProfile(file), { email: 'bb@example.com' });
+    // A read that fails isn't kept: the next one tries again.
+    write('ccc@example.com');
+    reads.mock.mockImplementationOnce(() => {
+      throw Object.assign(new Error('too many open files'), { code: 'EMFILE' });
+    }, reads.mock.callCount());
+    assert.equal(readLoginProfile(file), undefined);
+    assert.deepEqual(readLoginProfile(file), { email: 'ccc@example.com' });
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 test("list_accounts' words: signed out, ending within three days, or nothing", () => {
   const when = (s: string) => s.slice(0, 10);
   assert.match(signInWords({ signedOut: true }, NOW, when), /^signed out/);
@@ -250,6 +286,101 @@ test('an access-off refusal holds a day, not an hour, and is kept in the data di
   again.noteWorked('claude-1');
   assert.deepEqual([...heldRefusals(file, clock.now())], []);
   assert.deepEqual([...heldRefusals(path.join(path.dirname(file), 'none.json'), NOW)], []);
+});
+
+test('Codex refusals are tracked as signedOut, clear when auth.json mtime updates or noteWorked fires, and stay signed out if auth.json is deleted', async () => {
+  const clock = new FakeClock(NOW);
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'tb-codex-signin-'));
+  const codexDir = path.join(root, 'codex-main');
+  const keychainDir = path.join(root, 'codex-keychain');
+  fs.mkdirSync(codexDir, { recursive: true });
+  fs.mkdirSync(keychainDir, { recursive: true });
+  const authFile = path.join(codexDir, 'auth.json');
+  fs.writeFileSync(authFile, '{}');
+  fs.utimesSync(authFile, new Date(NOW - 60_000), new Date(NOW - 60_000));
+  const file = path.join(root, REFUSALS_FILE);
+
+  const codexMain: Account = { id: 'codex-main', provider: 'codex', title: 'Codex · main', configDir: codexDir };
+  const codexKeychain: Account = { id: 'codex-keychain', provider: 'codex', title: 'Codex · kc', configDir: keychainDir };
+  const accounts = [codexMain, codexKeychain];
+  let claudeRuns = 0;
+  const make = () =>
+    new SignInState({
+      claudePath: '/bin/claude',
+      accounts: () => accounts,
+      env: () => ({}),
+      clock,
+      log: nullLogger,
+      exec: async () => {
+        claudeRuns++;
+        return JSON.stringify({ loggedIn: true });
+      },
+      file,
+    });
+
+  const spentMsg = 'Your access token could not be refreshed because your refresh token was already used. Please log out and sign in again.';
+  assert.ok(CODEX_TOKEN_SPENT_TEXT.test(spentMsg));
+  assert.equal(refusalHoldMs(spentMsg), ACCESS_OFF_HOLD_MS);
+
+  const state = make();
+  let changes = 0;
+  state.onChange(() => changes++);
+
+  state.noteRefused('codex-main', refusalHoldMs(spentMsg));
+  assert.equal(claudeRuns, 0, 'never runs claude auth status for Codex');
+  assert.equal(state.view(codexMain).signedOut, true);
+  assert.equal(changes, 1);
+
+  // Persists across runner restarts while auth.json is unchanged (holds 24h for spent refresh token).
+  clock.advance(REFUSAL_HOLD_MS + 1);
+  const restarted = make();
+  assert.equal(restarted.view(codexMain).signedOut, true);
+
+  // Deleting auth.json (codex logout) must NOT clear signedOut.
+  fs.unlinkSync(authFile);
+  assert.equal(restarted.view(codexMain).signedOut, true);
+
+  // Rewriting auth.json (codex login) clears signedOut immediately without waiting for the 24h hold.
+  fs.writeFileSync(authFile, '{}');
+  fs.utimesSync(authFile, new Date(NOW + 120_000), new Date(NOW + 120_000));
+  assert.equal(restarted.view(codexMain).signedOut, undefined);
+  let restartedChanges = 0;
+  restarted.onChange(() => restartedChanges++);
+  await restarted.checkNow('codex-main');
+  assert.equal(restartedChanges, 1);
+  assert.deepEqual([...heldRefusals(file, clock.now())], []);
+
+  // Keychain-backed Codex login (no auth.json) caps the hold at REFUSAL_HOLD_MS and clears on noteWorked.
+  restarted.noteRefused('codex-keychain', ACCESS_OFF_HOLD_MS);
+  assert.equal(restarted.view(codexKeychain).signedOut, true);
+  clock.advance(REFUSAL_HOLD_MS + 1);
+  assert.equal(restarted.view(codexKeychain).signedOut, undefined);
+  restarted.noteRefused('codex-keychain');
+  assert.equal(restarted.view(codexKeychain).signedOut, true);
+  restarted.noteWorked('codex-keychain');
+  assert.equal(restarted.view(codexKeychain).signedOut, undefined);
+
+  state.stop();
+  restarted.stop();
+  fs.rmSync(root, { recursive: true, force: true });
+});
+
+// THREADBEAR-3T: a limits read's 401 counts a Codex login signed out, but not
+// when `codex login` wrote auth.json while that read was out.
+test('a Codex refusal from a request that started before the latest sign-in is ignored', () => {
+  const clock = new FakeClock(NOW);
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'tb-codex-since-'));
+  const authFile = path.join(root, 'auth.json');
+  fs.writeFileSync(authFile, '{}');
+  fs.utimesSync(authFile, new Date(NOW - 10_000), new Date(NOW - 10_000));
+  const codexMain: Account = { id: 'codex-main', provider: 'codex', title: 'Codex · main', configDir: root };
+  const state = new SignInState({ claudePath: '/bin/claude', accounts: () => [codexMain], env: () => ({}), clock, log: nullLogger, exec: async () => '{}' });
+  assert.equal(state.noteRefused('codex-main', undefined, NOW - 20_000), false);
+  assert.equal(state.view(codexMain).signedOut, undefined, 'signed in after the read started');
+  assert.equal(state.noteRefused('codex-main', undefined, NOW - 5_000), true);
+  assert.equal(state.view(codexMain).signedOut, true, 'the sign-in is older than the read');
+  state.stop();
+  fs.rmSync(root, { recursive: true, force: true });
 });
 
 test('stop cancels recurring check timer and blocks later queued checks', async () => {
@@ -350,4 +481,27 @@ test('realExec never resolves a bare binary name from cwd even when PATH include
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }
+});
+
+test('antigravity refusals mark the login signedOut until noteWorked, checkNow, or hold expiry', async () => {
+  const clock = new FakeClock(NOW);
+  const agy: Account = { id: 'antigravity-main', provider: 'antigravity', title: 'Gemini', configDir: '/tmp/agy' };
+  const state = new SignInState({ claudePath: 'c', accounts: () => [agy], env: () => ({}), clock, log: nullLogger });
+  assert.equal(state.view(agy).signedOut, undefined);
+
+  state.noteRefused(agy.id);
+  assert.equal(state.view(agy).signedOut, true, 'auth refusal marks antigravity signedOut');
+
+  await state.checkNow(agy.id);
+  assert.equal(state.view(agy).signedOut, undefined, 'explicit recheck clears antigravity refusal');
+
+  state.noteRefused(agy.id);
+  assert.equal(state.view(agy).signedOut, true);
+  state.noteWorked(agy.id);
+  assert.equal(state.view(agy).signedOut, undefined, 'successful turn or limit probe clears refusal');
+
+  state.noteRefused(agy.id);
+  clock.advance(REFUSAL_HOLD_MS + 1);
+  assert.equal(state.view(agy).signedOut, undefined, 'hold expires after REFUSAL_HOLD_MS');
+  state.stop();
 });

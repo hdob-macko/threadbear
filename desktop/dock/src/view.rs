@@ -12,6 +12,7 @@ use crate::platform;
 use crate::theme::{DockTheme, GAP};
 use crate::windows::FloatingWindows;
 use gpui_kit::assets::IconName as Lucide;
+use gpui_kit::base::TestSupportExt as _;
 use gpui_kit::component::menu::{ContextMenuExt as _, PopupMenu, PopupMenuItem};
 use gpui_kit::component::{h_flex, tooltip::Tooltip, v_flex};
 use gpui_kit::prelude::*;
@@ -51,6 +52,10 @@ pub(crate) const BODY_PRESS: PressKind = PressKind {
     from_press: false,
     needs_hold: true,
 };
+
+/// The widest a tab gets beside others, as a browser's: past it the title is
+/// cut short, so the × stays on the tab.
+const MAX_TAB_WIDTH: f32 = 200.;
 
 /// Waiting for the hold or the first 5 points of movement; then which of the
 /// three it became. Swift's HoldDrag.Mode.
@@ -239,6 +244,18 @@ impl DockView {
         keep: f32,
         cx: &mut Context<Self>,
     ) -> Option<dl::Widened> {
+        self.widen_panel_with(panel, width, &|_| keep, cx)
+    }
+
+    /// As [`Self::widen_panel`], with each sibling panel's own minimum width
+    /// from `keep`.
+    pub fn widen_panel_with(
+        &mut self,
+        panel: &str,
+        width: f32,
+        keep: &dyn Fn(&str) -> f32,
+        cx: &mut Context<Self>,
+    ) -> Option<dl::Widened> {
         let content = self.content.clone();
         let available: HashSet<PanelId> = self
             .model
@@ -249,7 +266,7 @@ impl DockView {
             .filter(|p| content.available(p, cx))
             .collect();
         self.model.update(cx, |m, cx| {
-            m.widen_panel(panel, width, keep, &|p: &str| available.contains(p), cx)
+            m.widen_panel_with(panel, width, keep, &|p: &str| available.contains(p), cx)
         })
     }
 
@@ -1174,8 +1191,11 @@ impl DockView {
                 .gap(px(2.))
                 .overflow_x_scroll()
                 .track_scroll(&handle);
+            // Each tab is capped so a long title is cut short inside it: left
+            // at its full length, a file's tab ran past the bar's end and its
+            // × with it, closable only from the right-click menu (5 Dec 2026).
             for panel in &group.panels {
-                strip = strip.child(div().flex_none().child(self.tab(
+                strip = strip.child(div().flex_none().max_w(px(MAX_TAB_WIDTH)).child(self.tab(
                     panel,
                     *panel == group.selected,
                     false,
@@ -1226,6 +1246,11 @@ impl DockView {
                     .id(ElementId::Name(
                         format!("dock-header-close-{}", group.id).into(),
                     ))
+                    // Named for screen readers and the app's scripts, as the
+                    // tooltip's words (a spec presses "Close <title>").
+                    .test_support()
+                    .role(Role::Button)
+                    .aria_label(format!("Close {title}"))
                     .flex_none()
                     .size(px(24.))
                     .flex()
@@ -1345,6 +1370,9 @@ impl DockView {
                     .rounded(px(4.))
                     .invisible_unless_hover(close_group, selected && !single)
                     .hover(|s| s.bg(theme.tab_selected))
+                    .test_support()
+                    .role(Role::Button)
+                    .aria_label(format!("Close {title_for_tip}"))
                     .child(
                         svg()
                             .path(Lucide::Close.path())

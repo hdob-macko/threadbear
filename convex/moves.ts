@@ -228,7 +228,52 @@ export const moves = query({
       .order('desc')
       .take(LISTED);
     for (const m of [...fromHere, ...toHere]) if (ownThreadOnly(caller, m.threadId)) out.set(m.moveId, m);
+    // `claimed` is the only active state with no <24h expiry timer, so include
+    // any claimed moves for this runner even past MOVE_LISTED_MS (Moves F4)
+    // without invalidating subscriptions on every asking/ready/packing step.
+    const claimed = await ctx.db
+      .query('threadMoves')
+      .withIndex('by_state', (q) => q.eq('state', 'claimed'))
+      .take(LISTED);
+    for (const m of claimed) {
+      if ((m.from === runnerId || m.to === runnerId) && ownThreadOnly(caller, m.threadId)) out.set(m.moveId, m);
+    }
     return [...out.values()].sort((a, b) => a.createdAt - b.createdAt).map(listed);
+  },
+});
+
+/**
+ * Looks up a single move by id, even after it aged out of `moves`'s 24-hour
+ * window (Moves F4/F5). When the move row itself was pruned (> 7 days),
+ * reports the thread's owner only when the caller still owns it (or is owner),
+ * without leaking whether an unrelated thread exists.
+ */
+export const move = query({
+  args: { key: v.string(), moveId: v.string(), threadId: v.optional(v.string()) },
+  returns: v.object({ move: v.union(listedMove, v.null()), owner: v.optional(v.string()) }),
+  handler: async (ctx, { key, moveId, threadId }) => {
+    const caller = await runnerAuth(ctx, key, 'move');
+    const m = await ctx.db
+      .query('threadMoves')
+      .withIndex('by_moveId', (q) => q.eq('moveId', moveId))
+      .unique();
+    if (m) {
+      await mustBe(ctx, caller, m, 'either');
+      const row = await ctx.db
+        .query('threads')
+        .withIndex('by_threadId', (q) => q.eq('threadId', m.threadId))
+        .unique();
+      const owner = row && (caller.owner || row.runnerId === caller.runnerId) ? row.runnerId : undefined;
+      return { move: listed(m), ...(owner ? { owner } : {}) };
+    }
+    if (threadId && ownThreadOnly(caller, threadId)) {
+      const row = await ctx.db
+        .query('threads')
+        .withIndex('by_threadId', (q) => q.eq('threadId', threadId))
+        .unique();
+      if (row && (caller.owner || row.runnerId === caller.runnerId)) return { move: null, owner: row.runnerId };
+    }
+    return { move: null };
   },
 });
 
@@ -353,14 +398,21 @@ export const movePacked = mutation({
     if (new Set(a.chunks).size !== a.chunks.length) throw bad('a chunk is named twice');
     if (!/^[0-9a-f]{64}$/.test(a.sha256)) throw bad('sha256 must be 64 hex characters');
     if (!Number.isSafeInteger(a.bytes) || a.bytes < 1 || a.bytes > MAX_MOVE_CHUNKS * MAX_RUNNER_UPLOAD_BYTES) throw bad('bytes is out of range');
+    let actualBytes = 0;
     for (const id of a.chunks) {
-      if (!(await ctx.db.system.get(id))) throw bad('a chunk is not stored');
+      const stored = await ctx.db.system.get(id);
+      if (!stored) throw bad('a chunk is not stored');
+      if (!Number.isSafeInteger(stored.size) || stored.size < 1 || stored.size > MAX_RUNNER_UPLOAD_BYTES) throw bad('a chunk is too big or empty');
+      actualBytes += stored.size;
+      if (actualBytes > 100 * 1024 * 1024) throw bad('the sealed move is over 100 MB');
       const owners = await ctx.db.query('storageOwners').withIndex('by_storageId', (q) => q.eq('storageId', id)).collect();
-      if (!caller.owner && !owners.some((o) => o.runnerId === caller.runnerId)) throw forbidden("use a stored file its runner didn't upload");
+      // A runner key's chunk is one it uploaded for this move: a picture or a
+      // box's save named as one was deleted with the move's chunks (R15).
+      if (!caller.owner && !owners.some((o) => o.runnerId === caller.runnerId && o.moveId === m.moveId)) throw forbidden("use a stored file its runner didn't upload for this move");
       // The main key's own chunks have no record: one with a keyed runner's is that runner's upload (Gemini's review of Daybreak 178).
       for (const o of owners) if (caller.owner && (await hasLiveKey(ctx, o.runnerId))) throw forbidden("use a stored file its runner didn't upload");
     }
-    await step(ctx, m, { type: 'PACK', chunks: a.chunks, sha256: a.sha256, bytes: a.bytes }, 'be packed');
+    await step(ctx, m, { type: 'PACK', chunks: a.chunks, sha256: a.sha256, bytes: actualBytes }, 'be packed');
     return null;
   },
 });
@@ -414,11 +466,10 @@ export const moveChunks = query({
 });
 
 /**
- * The switch: from here the thread is T's. Its row, its Pocket cards and
- * its share link go to T, S's sidebar row for it goes, and its mirrored
- * rows follow in runs of their own (rehomeRows), so its history stays on
- * the phone. Commands for it go to T from now on, and S's writes under
- * the id are refused.
+ * The switch: from here the thread is T's. Its row and its share link go to T,
+ * S's sidebar row for it goes, and its mirrored rows follow in runs of their
+ * own (rehomeRows), so its history stays on the phone. Commands for it go to T
+ * from now on, and S's writes under the id are refused.
  */
 export const moveClaim = mutation({
   args: { key: v.string(), moveId: v.string() },
@@ -434,9 +485,9 @@ export const moveClaim = mutation({
   },
 });
 
-// The switch itself, in the claim's mutation: the thread, its Pocket cards
-// and its share link to T, S's sidebar row for it gone, and its mirrored
-// rows to follow in runs of their own (rehomeRows).
+// The switch itself, in the claim's mutation: the thread and its share link to
+// T, S's sidebar row for it gone, and its mirrored rows to follow in runs of
+// their own (rehomeRows).
 async function switchThread(ctx: MutationCtx, m: Move): Promise<void> {
   const t = (await ctx.db
     .query('threads')
@@ -453,9 +504,6 @@ async function switchThread(ctx: MutationCtx, m: Move): Promise<void> {
   await moveView(ctx, m.from, t.view, undefined);
   await moveView(ctx, m.to, undefined, t.view);
   await buryIndexRows(ctx, m.threadId, m.to);
-  for (const c of await ctx.db.query('pocketCards').withIndex('by_runnerId', (q) => q.eq('runnerId', m.from)).collect()) {
-    if (c.threadId === m.threadId) await ctx.db.patch(c._id, { runnerId: m.to, updatedAt: new Date(now).toISOString() });
-  }
   await ctx.scheduler.runAfter(0, internal.moves.rehomeRows, { moveId: m.moveId, threadId: m.threadId, from: m.from, to: m.to, table: 0, cursor: null });
 }
 

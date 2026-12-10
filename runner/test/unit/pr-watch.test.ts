@@ -37,6 +37,7 @@ test('a new problem sends its thread one fix message, once', () => {
   assert.equal(a.thread, 't1');
   assert.match((a as { text: string }).text, /^PR watch: api#12 \(https:\/\/github.com\/acme\/api\/pull\/12\) has CI failing, unresolved review threads\. /);
   assert.match((a as { text: string }).text, /read the rules in ~\/\.threadbear\/pr-auto-fix\.md/);
+  assert.match((a as { text: string }).text, /For a merge conflict, merge the base branch into the PR branch \(do not rebase\)\. Never merge the PR, amend or force-push\./);
   Object.assign(state[KEY]!, a.done);
   assert.equal(plan(state, prs, () => idle, NOW).actions.length, 0, 'already sent');
 });
@@ -138,6 +139,9 @@ test('a wand turned on in the runner sends the PR\'s problem to its thread and s
   await until(() => asked.length > 0 && !h.runner.prWatchBusy, 'a look');
   const saved = JSON.parse(fs.readFileSync(path.join(home, 'pr-watch.json'), 'utf8'));
   assert.deepEqual(saved[KEY].seen, ['conflict']);
+  // Sent as the runner's note, not as words Mike typed (as red-watch's are).
+  const sent = h.events(thread.id).find((e) => e.type === 'user.message' && String(e.text).startsWith('PR watch:'));
+  assert.equal(sent?.type === 'user.message' ? sent.origin : undefined, 'runner');
   assert.ok(h.runner.prWatchTimer, 'the next look booked');
   assert.deepEqual(h.runner.listPrWatch().watches.map((w) => [w.url, w.threadId]), [[URL, thread.id]]);
 

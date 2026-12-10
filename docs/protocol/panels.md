@@ -38,6 +38,16 @@ type ThreadHighlights = {
                         // the thread is up to (see Projects)
   runs?: CiRun[]        // GitHub Actions runs its pushes, dispatches or re-runs set off
 }
+type CiRun = {
+  id: string            // "run:<GitHub's run id>"
+  workflow: string
+  status: "queued" | "running" | "passed" | "failed" | "cancelled" | "skipped"
+  url: string
+  sha: string           // short
+  branch?: string
+  event?: string        // push, pull_request, workflow_dispatch...
+  at: string            // when GitHub made it
+}
 ```
 
 The runner finds them in the thread's events, with no model, the first
@@ -108,10 +118,12 @@ default export says so, beside its actions:
 export default {
   worktree: {
     setup: "./scripts/setup.sh",    // run in the new worktree before the first turn; optional
-                                    // (one script and plain words: see "Trusting a folder's patches")
+                                    // (one script and plain words: see "Trusting a repo's patches")
     check: "./check.sh --quick",    // run by `tb land` before main moves; optional
     teardown: "./scripts/teardown.sh", // run in the worktree's root when the thread is archived
                                     // or deleted, before the cleanup; optional (as setup)
+    keep: [".build"],               // folders inside the repo (relative, no ..) kept between threads, so a
+                                    // build cache survives; optional (see below)
   },
 }
 ```
@@ -120,12 +132,12 @@ The first patch in the thread's own folder chain with a `worktree` wins;
 `~/.threadbear/patches/` and project folders never count. The repo is the
 git toplevel of the folder holding `.threadbear/`, and its main checkout
 is the one with `main` checked out. A malformed `worktree` (not an object,
-or a `setup`, `check` or `teardown` that isn't a command) is the file's `error`.
+a `setup`, `check` or `teardown` that isn't a command, or a `keep` that isn't a non-empty list of relative folders inside the repo) is the file's `error`.
 
 A new thread in such a repo (from `threads.create`, `create_thread` or a
 schedule, unless `worktree: false`) gets, before its first turn starts:
 `git worktree add -b thread/<id8> <parent>/<repo>-threads/<id8> main` from
-the main checkout (`<id8>` is the thread id's first 8 characters), a `cwd`
+the main checkout (`<id8>` is the thread id's first 8 characters; with `keep`, a spare is reused or a new `<repo>-threads/slot-<n>` is made, which outlives the thread, as docs/thread-worktrees.md says), a `cwd`
 in the same subfolder of it, `setup` run in its root (an `action.run` with
 `trigger: "worktree.setup"`, under the first turn; a failure is shown and
 the turn goes on), and a few lines in the agent's appended system prompt
@@ -260,8 +272,7 @@ message, so a later return to the thread still shows the handoff.
 
 ### The Browser panel
 
-The Mac apps' Browser panel (Swift's `AgentBrowserPanel.swift`, GPUI's
-`desktop/gpui/src/agent_browser.rs`) uses BrowserBear's existing private Unix socket
+The desktop app's Browser panel (`desktop/gpui/src/agent_browser.rs`) uses BrowserBear's existing private Unix socket
 (`~/Library/Application Support/BrowserBear/browserbear.sock`). It lists the
 pages a thread is using, each with a still and a Show window button. It doesn't
 stream pages or send input to them (since 8 Nov 2026): the page is used in its
@@ -328,7 +339,12 @@ keeps the files the first answer brought.
 
 `github.prStates` gives the coloured state of each PR link in a transcript,
 one `gh pr list` per repo (its latest 300), kept a minute; `github.prAct`
-forgets that repo's states so the icons catch up. None of these is in a
+forgets that repo's states so the icons catch up. `github.repoPrs` lists a
+project's open (or all) pull requests across the GitHub repos resolved from
+its folders (through `safe-git.ts`'s `untrustedGitRunSync`, never executing
+repo hooks, and `gh pr list -R owner/repo` from the temp folder), cached 45
+seconds per repo and cleared on `github.prAct`; clicking one opens the normal
+PR tab. None of these is in a
 thread key's reads (rpc-gate.ts): a thread can't merge or comment through
 the app's connection. Another runner's thread still opens its PRs through
 this Mac's gh.

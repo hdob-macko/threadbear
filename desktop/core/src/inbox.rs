@@ -49,8 +49,8 @@ pub struct AwaitingApp {
     pub commit: Option<String>,
 }
 
-/// Archived by the quiet inbox for Mike's own threads (`quietlyArchived`,
-/// experiment quietInboxMine): when, and the model's one line on why he
+/// Archived by Quiet inbox for your own threads (`quietlyArchived`,
+/// `Settings.quietInbox`): when, and the model's one line on why you
 /// didn't need to see it.
 #[derive(Clone, Debug, Default, Deserialize, PartialEq)]
 pub struct QuietlyArchived {
@@ -58,6 +58,17 @@ pub struct QuietlyArchived {
     pub at: String,
     #[serde(default)]
     pub why: String,
+}
+
+#[derive(Clone, Debug, Default, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct OutsideMark {
+    #[serde(default, deserialize_with = "crate::wire::field")]
+    pub source: String,
+    #[serde(default, deserialize_with = "crate::wire::field")]
+    pub since: String,
+    #[serde(default, deserialize_with = "crate::wire::field")]
+    pub saved_mode: Option<String>,
 }
 
 #[derive(Clone, Debug, Default, Deserialize, PartialEq)]
@@ -86,6 +97,14 @@ pub struct ThreadSummary {
     pub effort_in_use: Option<String>,
     #[serde(default, deserialize_with = "crate::wire::field")]
     pub permission_mode: String,
+    /// Set while outside content (an email) holds the thread on no more than
+    /// Auto and asks before sending (docs/protocol/outside.md).
+    #[serde(default, deserialize_with = "crate::wire::field")]
+    pub outside: Option<OutsideMark>,
+    /// Timestamp of the latest outside-content mark on this thread, used to
+    /// scope mid-turn lift confirmations to the hold the user saw.
+    #[serde(default, deserialize_with = "crate::wire::field")]
+    pub outside_at: Option<String>,
     #[serde(default, deserialize_with = "crate::wire::field")]
     pub context_tokens: Option<i64>,
     #[serde(default, deserialize_with = "crate::wire::field")]
@@ -739,6 +758,138 @@ impl InboxOrder {
     }
 }
 
+/// What the Inbox's rows are grouped by, from the group menu on its heading.
+/// Grouping keeps the sort: each group sits where its first row would, and
+/// its rows keep their order.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum InboxGroup {
+    #[default]
+    None,
+    Project,
+    Folder,
+    Machine,
+}
+
+impl InboxGroup {
+    pub const ALL: [InboxGroup; 4] = [
+        InboxGroup::None,
+        InboxGroup::Project,
+        InboxGroup::Folder,
+        InboxGroup::Machine,
+    ];
+
+    pub fn title(self) -> &'static str {
+        match self {
+            InboxGroup::None => "None",
+            InboxGroup::Project => "Project",
+            InboxGroup::Folder => "Folder",
+            InboxGroup::Machine => "Machine",
+        }
+    }
+
+    /// The name scripts and the settings file use for it.
+    pub fn name(self) -> &'static str {
+        match self {
+            InboxGroup::None => "none",
+            InboxGroup::Project => "project",
+            InboxGroup::Folder => "folder",
+            InboxGroup::Machine => "machine",
+        }
+    }
+
+    pub fn from_name(name: &str) -> Option<InboxGroup> {
+        InboxGroup::ALL.into_iter().find(|g| g.name() == name)
+    }
+
+    /// Its icon in the group menu.
+    pub fn symbol(self) -> &'static str {
+        match self {
+            InboxGroup::None => "list.bullet",
+            InboxGroup::Project => "square.stack.3d.up",
+            InboxGroup::Folder => "folder",
+            InboxGroup::Machine => "desktopcomputer",
+        }
+    }
+}
+
+/// One group of the Inbox's rows: `rows[start..start + len]` after
+/// `group_rows`. An empty key is the rows with none ("No project").
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct GroupSpan {
+    pub key: String,
+    pub title: String,
+    pub start: usize,
+    pub len: usize,
+}
+
+impl GroupSpan {
+    pub fn contains(&self, index: usize) -> bool {
+        (self.start..self.start + self.len).contains(&index)
+    }
+}
+
+/// A thread's project group: its first project, as its tile shows, or the
+/// empty key for none.
+pub fn project_group(t: &ThreadSummary) -> (String, String) {
+    match t.projects.as_deref().and_then(|p| p.first()) {
+        Some(p) => (
+            p.id.clone(),
+            if p.title.is_empty() {
+                "Untitled project".into()
+            } else {
+                p.title.clone()
+            },
+        ),
+        None => (String::new(), "No project".into()),
+    }
+}
+
+/// A thread's folder group: its whole path, titled by its last part.
+pub fn folder_group(t: &ThreadSummary) -> (String, String) {
+    if t.cwd.trim().is_empty() {
+        (String::new(), "No folder".into())
+    } else {
+        (t.cwd.clone(), folder_name(&t.cwd))
+    }
+}
+
+/// Gathers already-sorted rows into groups by `key_of` (key, title). The
+/// groups go in the order of their first rows, so under Needs you first the
+/// group with the most urgent thread leads. The keyless group goes last,
+/// unless its first row is `urgent`: a card that times out mustn't sink
+/// below threads that can wait.
+pub fn group_rows<T: Borrow<ThreadSummary>>(
+    rows: Vec<T>,
+    key_of: impl Fn(&ThreadSummary) -> (String, String),
+    urgent: impl Fn(&T) -> bool,
+) -> (Vec<T>, Vec<GroupSpan>) {
+    let mut groups: Vec<(String, String, Vec<T>)> = Vec::new();
+    for row in rows {
+        let (key, title) = key_of(summary(&row));
+        match groups.iter_mut().find(|g| g.0 == key) {
+            Some(g) => g.2.push(row),
+            None => groups.push((key, title, vec![row])),
+        }
+    }
+    if let Some(at) = groups.iter().position(|g| g.0.is_empty()) {
+        if !urgent(&groups[at].2[0]) {
+            let keyless = groups.remove(at);
+            groups.push(keyless);
+        }
+    }
+    let (mut out, mut spans) = (Vec::new(), Vec::new());
+    for (key, title, rows) in groups {
+        spans.push(GroupSpan {
+            key,
+            title,
+            start: out.len(),
+            len: rows.len(),
+        });
+        out.extend(rows);
+    }
+    (out, spans)
+}
+
 /// A sidebar section and its threads. The rows are whatever the caller keeps
 /// its threads in: the app shares them (`Arc<ThreadSummary>`), so building the
 /// sections copies pointers, not a summary's every field. The app keeps them
@@ -920,8 +1071,8 @@ fn sections_with<'a, T: Borrow<ThreadSummary> + Clone + 'a>(
     wakes: &HashMap<String, Wake>,
     nesting: Option<&crate::nested::Nesting>,
 ) -> Vec<Section<T>> {
-    let (mut coordinators, mut starred, mut inbox, mut running, mut hibernating, mut archived) =
-        (vec![], vec![], vec![], vec![], vec![], vec![]);
+    let (mut starred, mut inbox, mut running, mut hibernating, mut archived) =
+        (vec![], vec![], vec![], vec![], vec![]);
     for row in threads {
         let t = summary(row);
         if nesting.is_some_and(|n| n.is_nested(&t.id)) {
@@ -932,7 +1083,6 @@ fn sections_with<'a, T: Borrow<ThreadSummary> + Clone + 'a>(
             .map(|g| g.section)
             .unwrap_or_else(|| section_of(t, now_ms, wakes));
         let section = match key {
-            "coordinators" => &mut coordinators,
             "archived" => &mut archived,
             "starred" => &mut starred,
             "hibernating" => &mut hibernating,
@@ -955,7 +1105,6 @@ fn sections_with<'a, T: Borrow<ThreadSummary> + Clone + 'a>(
         },
     };
     sort_sections(
-        coordinators,
         starred,
         inbox,
         running,
@@ -967,14 +1116,12 @@ fn sections_with<'a, T: Borrow<ThreadSummary> + Clone + 'a>(
     )
 }
 
-/// Which section a thread goes under: "coordinators", "starred", "inbox",
-/// "running", "hibernating" or "archived" (`sections_ordered`'s rules, for counting one
+/// Which section a thread goes under: "starred", "inbox", "running",
+/// "hibernating" or "archived" (`sections_ordered`'s rules, for counting one
 /// without building them all).
 pub fn section_of(t: &ThreadSummary, now_ms: i64, wakes: &HashMap<String, Wake>) -> &'static str {
     if t.is_archived() || t.wait_state() == Some("archived") {
         "archived"
-    } else if t.is_coordinator() {
-        "coordinators"
     } else if t.is_starred() {
         "starred"
     } else if let Some(state) = t.wait_state() {
@@ -1082,7 +1229,6 @@ struct SortKeys {
     reason = "baselined when the lint was turned on (20 Nov 2026); take it off when this is next split up"
 )]
 fn sort_sections<T: Borrow<ThreadSummary>>(
-    mut coordinators: Vec<T>,
     mut starred: Vec<T>,
     mut inbox: Vec<T>,
     mut running: Vec<T>,
@@ -1098,12 +1244,6 @@ fn sort_sections<T: Borrow<ThreadSummary>>(
     // Inbox with this on every frame).
     use std::cmp::Reverse;
     let newest_first = |t: &ThreadSummary| (Reverse(keys(t).activity_ms), t.id.clone());
-    coordinators.sort_by(|a, b| {
-        let (a, b) = (summary(a), summary(b));
-        a.coordinator_project_id
-            .cmp(&b.coordinator_project_id)
-            .then_with(|| a.id.cmp(&b.id))
-    });
     starred.sort_by(|a, b| {
         let (a, b) = (summary(a), summary(b));
         a.starred_at
@@ -1143,7 +1283,6 @@ fn sort_sections<T: Borrow<ThreadSummary>>(
     archived.sort_by_cached_key(|t| (Reverse(summary(t).archived_ms()), summary(t).id.clone()));
     [
         ("starred", "Starred", starred),
-        ("coordinators", "Coordinators", coordinators),
         ("inbox", "Inbox", inbox),
         ("running", "Running", running),
         ("hibernating", "Hibernating", hibernating),
@@ -1362,6 +1501,52 @@ mod tests {
     use serde_json::json;
 
     #[test]
+    fn grouping_keeps_the_sort_and_puts_no_project_last_unless_it_needs_you() {
+        let in_project = |n: u32, id: &str, title: &str| {
+            thread(n, json!({ "projects": [{ "id": id, "title": title }] }))
+        };
+        // Already sorted, as the Inbox hands them over.
+        let rows = vec![
+            thread(1, json!({})),
+            in_project(2, "pb", "Picamie"),
+            in_project(3, "tb", "Threadbear"),
+            in_project(4, "pb", "Picamie"),
+            thread(5, json!({})),
+        ];
+        let (grouped, spans) = group_rows(rows.clone(), project_group, |_: &ThreadSummary| false);
+        let order: Vec<&str> = grouped.iter().map(|t| t.id.as_str()).collect();
+        assert_eq!(order, ["t2", "t4", "t3", "t1", "t5"]);
+        let titles: Vec<(&str, usize, usize)> = spans
+            .iter()
+            .map(|g| (g.title.as_str(), g.start, g.len))
+            .collect();
+        assert_eq!(
+            titles,
+            [
+                ("Picamie", 0, 2),
+                ("Threadbear", 2, 1),
+                ("No project", 3, 2)
+            ]
+        );
+        assert!(spans[2].contains(4) && !spans[2].contains(2));
+
+        // A thread with no project that needs Mike keeps its place at the top.
+        let (grouped, spans) = group_rows(rows, project_group, |t: &ThreadSummary| t.id == "t1");
+        assert_eq!(grouped[0].id, "t1");
+        assert_eq!(spans[0].title, "No project");
+    }
+
+    #[test]
+    fn group_names_round_trip() {
+        for g in InboxGroup::ALL {
+            assert_eq!(InboxGroup::from_name(g.name()), Some(g));
+        }
+        assert_eq!(InboxGroup::from_name("tags"), None);
+        let t = thread(1, json!({ "cwd": "/Users/m/dev/me/threadbear/" }));
+        assert_eq!(folder_group(&t).1, "threadbear");
+    }
+
+    #[test]
     fn a_thread_on_its_way_to_another_machine_says_so_in_its_box() {
         let moving = |state: &str| {
             thread(
@@ -1431,37 +1616,57 @@ mod tests {
     }
 
     #[test]
-    fn coordinator_hints_decode_leniently_and_keep_their_section_when_read() {
+    fn coordinator_hints_decode_leniently_and_sort_through_ordinary_sections() {
         for value in [Value::Null, json!(3), json!({}), json!(""), json!("  ")] {
             let row = thread(1, json!({"coordinatorProjectId": value}));
             assert!(!row.is_coordinator());
             assert_eq!(section_of(&row, now(), &HashMap::new()), "inbox");
         }
-        let row = thread(
+        let asking = thread(
             1,
             json!({"coordinatorProjectId":"p_a", "waitState":"card", "needs":"you", "lastSeenSeq":10}),
         );
-        assert!(row.is_coordinator());
-        assert_eq!(section_of(&row, now(), &HashMap::new()), "coordinators");
-        assert_eq!(needs_you_count([&row], now()), 1);
+        assert!(asking.is_coordinator());
+        assert_eq!(section_of(&asking, now(), &HashMap::new()), "inbox");
+        assert_eq!(needs_you_count([&asking], now()), 1);
         let sleeping = thread(
             2,
-            json!({"coordinatorProjectId":"p_b", "waitState":"hibernating", "snoozedUntil":"9999-12-31T00:00:00Z"}),
+            json!({"coordinatorProjectId":"p_b", "waitState":"hibernating"}),
         );
         let gone = thread(
             3,
             json!({"coordinatorProjectId":"p_c", "archivedAt":"2026-11-06T09:00:00Z"}),
         );
-        let starred = thread(4, json!({"starredAt":"2026-11-06T09:30:00Z"}));
-        let rows = [sleeping, gone, row, starred];
+        let starred_coord = thread(
+            4,
+            json!({"coordinatorProjectId":"p_s", "waitState":"hibernating", "starredAt":"2026-11-06T09:30:00Z"}),
+        );
+        let rows = [sleeping, gone, asking, starred_coord];
         let sections = sections(rows.iter(), now());
         assert_eq!(
             sections.iter().map(|s| s.key).collect::<Vec<_>>(),
-            ["starred", "coordinators", "inbox", "archived"]
+            ["starred", "inbox", "hibernating", "archived"]
         );
         assert_eq!(ids(&sections, "starred"), ["t4"]);
-        assert_eq!(ids(&sections, "coordinators"), ["t1", "t2"]);
+        assert_eq!(ids(&sections, "inbox"), ["t1"]);
+        assert_eq!(ids(&sections, "hibernating"), ["t2"]);
         assert_eq!(ids(&sections, "archived"), ["t3"]);
+        let scheduled = thread(
+            5,
+            json!({"coordinatorProjectId":"p_d", "waitState":"scheduled"}),
+        );
+        assert_eq!(
+            section_of(&scheduled, now(), &HashMap::new()),
+            "hibernating"
+        );
+        let legacy_sleeping = thread(
+            6,
+            json!({"coordinatorProjectId":"p_e", "snoozedUntil":"9999-12-31T00:00:00Z"}),
+        );
+        assert_eq!(
+            section_of(&legacy_sleeping, now(), &HashMap::new()),
+            "hibernating"
+        );
     }
 
     fn thread(n: u32, over: Value) -> ThreadSummary {

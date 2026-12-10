@@ -44,7 +44,7 @@ Feature: Section headings in the sidebar
   # the bottom while Mike worked down from the top, and his password card
   # timed out unseen (19 Nov).
   # The Swift app is frozen (AGENTS.md, "The GPUI port"), so only the GPUI app has it.
-  @sidebar.sort @swift-pending
+  @sidebar.sort
   Scenario: A thread waiting on a card stays first when the Inbox is sorted oldest first
     Given the Inbox is sorted by what needs me first
     When I sort the Inbox oldest first
@@ -63,6 +63,29 @@ Feature: Section headings in the sidebar
     Then the Inbox is sorted oldest first
     When I open the Inbox's sort menu
     Then the sort menu ticks "Oldest first" and nothing else
+
+  # Mike, 8 Dec: a group button left of the sort one, its own icon, and a
+  # small heading on each menu saying which it is.
+  @sidebar.sort
+  Scenario: The Inbox can be grouped by folder
+    When I open the Inbox's group menu
+    Then the group menu ticks "None" and nothing else
+    When I group the Inbox by folder
+    Then the Inbox has a "misc" group
+    When I open the Inbox's group menu
+    Then the group menu ticks "Folder" and nothing else
+
+  # Mike, 8 Dec: groups start folded, and a shift-click opens or folds them all.
+  @sidebar.sort
+  Scenario: Inbox groups start folded and shift-click opens them all
+    When I group the Inbox by folder
+    Then every Inbox group is folded
+    When I click the "misc" group
+    Then only the "misc" group is open
+    When I shift-click the "photo-sync" group
+    Then every Inbox group is open
+    When I shift-click the "misc" group
+    Then every Inbox group is folded
 
   @sidebar.sections
   Scenario: A quiet thread with a check-in booked waits under Hibernating
@@ -90,15 +113,15 @@ Feature: Section headings in the sidebar
     And the row "Add dark mode to the dashboard" says "Waiting for the app update" on the right
 
   # The Swift app is frozen (AGENTS.md, "The GPUI port"), so only the GPUI app has these.
-  @sidebar.sections @coordinators @swift-pending
-  Scenario: Starred appears above Coordinators by default
+  @sidebar.sections @coordinators
+  Scenario: Starred appears above Inbox and quiet idle coordinators rest under Hibernating
     When I hover the row "Morning brief"
     And I press the row button "Star: keep at the top"
     Then the "Starred" section lists "Morning brief"
-    And the "Starred" section comes before the "Coordinators" section
-    And the "Coordinators" section comes before the "Inbox" section
+    And the "Starred" section comes before the "Inbox" section
+    And the "Inbox" section comes before the "Hibernating" section
 
-  @sidebar.sections @swift-pending
+  @sidebar.sections
   Scenario: Dragging a section heading folds open sections, reorders them live, and remembers the order
     When I hover the row "Morning brief"
     And I press the row button "Star: keep at the top"
@@ -113,7 +136,7 @@ Feature: Section headings in the sidebar
     When the app is quit and opened again
     Then the "Running" section comes before the "Starred" section
 
-  @sidebar.sections @swift-pending
+  @sidebar.sections
   Scenario: Pressing Escape while dragging a section heading cancels the reorder
     When I hover the row "Morning brief"
     And I press the row button "Star: keep at the top"

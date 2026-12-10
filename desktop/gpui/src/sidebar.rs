@@ -27,7 +27,7 @@ use std::rc::Rc;
 use std::time::Duration;
 
 use crate::tips::Tip as _;
-use threadbear_core::inbox::{iso_time, InboxOrder, ThreadSummary};
+use threadbear_core::inbox::{iso_time, GroupSpan, InboxGroup, InboxOrder, ThreadSummary};
 use threadbear_core::juice;
 use threadbear_core::nested;
 use threadbear_core::sidebar::{self as rows, RowAction, RowLook, RowMode, Tile, TrailingKind};
@@ -62,6 +62,10 @@ impl Render for SidebarView {
         let Some(app) = self.app.upgrade() else {
             return div().into_any_element();
         };
+        // Whatever it's drawn for (a list read, a remote runner's threads, a
+        // reply settling a change) may have started a row ticking.
+        app.read(cx).sidebar.wake_tick();
+        let clear_hitboxes = app.read(cx).sidebar.gestures.clear_hitboxes_marker();
         let focus = app.read(cx).sidebar.focus.clone();
         let content = app.update(cx, |t, cx| t.render_threads_panel(window, cx));
         // A click anywhere in the panel that isn't a field gives it the
@@ -70,6 +74,7 @@ impl Render for SidebarView {
         let (up, down, escape) = (self.app.clone(), self.app.clone(), self.app.clone());
         let (hwt_prev, hwt_next) = (self.app.clone(), self.app.clone()); // hwt:
         div()
+            .relative()
             .size_full()
             .track_focus(&focus)
             .key_context(LIST_CONTEXT)
@@ -84,6 +89,7 @@ impl Render for SidebarView {
             })
             .on_action(move |_: &crate::hwt_tabs_filter::PreviousProjectFilter, _, cx| { hwt_prev.update(cx, |t, cx| t.hwt_step_filter(-1, cx)).ok(); }) // hwt:
             .on_action(move |_: &crate::hwt_tabs_filter::NextProjectFilter, _, cx| { hwt_next.update(cx, |t, cx| t.hwt_step_filter(1, cx)).ok(); }) // hwt:
+            .child(clear_hitboxes)
             .child(content)
             .into_any_element()
     }
@@ -147,7 +153,11 @@ impl Threadbear {
                 total
             };
             let nesting = self.shown_nesting(cx, now);
-            for t in section.rows.iter().take(shown) {
+            let groups = (section.key == "inbox").then(|| self.shown_inbox_groups(cx, now));
+            for (i, t) in section.rows.iter().take(shown).enumerate() {
+                if groups.as_ref().is_some_and(|g| self.in_folded_group(g, i)) {
+                    continue;
+                }
                 self.with_group(&t.id, nesting.as_deref(), &mut out);
             }
         }
@@ -299,6 +309,12 @@ pub(crate) struct MenuRow {
     enabled: bool,
     children: Vec<MenuRow>,
     separator: bool,
+    /// A small button at the line's right end while it's highlighted, doing
+    /// something else than the line: its symbol, tip and action (the
+    /// Hibernate presets' "Or if inbox empties").
+    trailing: Option<(&'static str, &'static str, MenuAction)>,
+    /// Shortcut display string ("⌘E", "⇧⌘C") shown right-aligned on the line.
+    shortcut: Option<String>,
 }
 
 impl MenuRow {
@@ -311,7 +327,30 @@ impl MenuRow {
             enabled: true,
             children: vec![],
             separator: false,
+            trailing: None,
+            shortcut: None,
         }
+    }
+    /// A line of small grey words over the lines under it ("Sort by"),
+    /// which does nothing.
+    pub(crate) fn heading(title: impl Into<String>) -> Self {
+        Self {
+            title: title.into(),
+            symbol: None,
+            action: None,
+            checked: false,
+            enabled: false,
+            children: vec![],
+            separator: false,
+            trailing: None,
+            shortcut: None,
+        }
+    }
+    fn is_heading(&self) -> bool {
+        !self.separator
+            && self.action.is_none()
+            && self.symbol.is_none()
+            && self.children.is_empty()
     }
     pub(crate) fn separator() -> Self {
         Self {
@@ -322,7 +361,22 @@ impl MenuRow {
             enabled: false,
             children: vec![],
             separator: true,
+            trailing: None,
+            shortcut: None,
         }
+    }
+    pub(crate) fn with_shortcut(mut self, shortcut: Option<String>) -> Self {
+        self.shortcut = shortcut;
+        self
+    }
+    pub(crate) fn with_trailing(
+        mut self,
+        symbol: &'static str,
+        tip: &'static str,
+        action: MenuAction,
+    ) -> Self {
+        self.trailing = Some((symbol, tip, action));
+        self
     }
     pub(crate) fn disabled(mut self) -> Self {
         self.enabled = false;
@@ -341,6 +395,8 @@ impl MenuRow {
             enabled: true,
             children,
             separator: false,
+            trailing: None,
+            shortcut: None,
         }
     }
     /// A line of the new-thread box's Runs on menu: `star` marks the default
@@ -366,6 +422,8 @@ impl MenuRow {
             enabled: true,
             children: vec![],
             separator: false,
+            trailing: None,
+            shortcut: None,
         }
     }
     /// A folder on the runner a new thread will start on (Runs on's Folder).
@@ -378,6 +436,8 @@ impl MenuRow {
             enabled: true,
             children: vec![],
             separator: false,
+            trailing: None,
+            shortcut: None,
         }
     }
     /// Other… under it, to type a path on that Mac.
@@ -390,6 +450,8 @@ impl MenuRow {
             enabled: true,
             children: vec![],
             separator: false,
+            trailing: None,
+            shortcut: None,
         }
     }
 }
@@ -398,15 +460,16 @@ impl MenuRow {
 #[derive(Clone, Debug)]
 pub(crate) enum MenuAction {
     Star(bool),
+    ToggleCoordinatorPause,
     Archive,
-    /// Archive with his answer from the done card's menu, whether he needed
-    /// to see the thread (`threads.update`'s `verdict`; inboxGuess).
-    ArchiveAs(&'static str),
     Unarchive,
     /// Back to the inbox, labelled a wrong hide (quiet_inbox.rs).
     ShouldHaveShown,
     Wake,
     Hibernate(&'static str),
+    /// A preset, or the Inbox emptying if that comes first (the preset's
+    /// trailing button; docs/protocol/hibernation.md, "Or if inbox empties").
+    HibernateOrEmptyInbox(&'static str),
     HibernateUntilRestart,
     PickTime,
     WakeWhen,
@@ -414,6 +477,7 @@ pub(crate) enum MenuAction {
     Rename,
     CopyId,
     Sort(InboxOrder),
+    Group(InboxGroup),
     /// A thread in a panel of its own, and back (thread_panels.rs).
     OpenInPanel,
     OpenInNewTab, // hwt:
@@ -431,6 +495,8 @@ pub(crate) enum MenuAction {
     Detach(bool),
     /// A project's menu, or one of a thread's that acts on projects (projects.rs).
     Project(crate::projects::ProjectAction),
+    /// A project task inspector menu action (project_tasks.rs).
+    ProjectTask(crate::project_tasks::TaskMenuAction),
     /// Runs on: where the new thread starts, its default, and a folder on
     /// the chosen runner (new_thread.rs).
     Runner(Option<String>),
@@ -455,6 +521,11 @@ pub(crate) enum MenuAction {
 /// The sidebar's own state; the app holds one of these (`Threadbear::sidebar`).
 pub(crate) struct SidebarState {
     pub(crate) order: InboxOrder,
+    /// What the Inbox's rows are grouped by, and the groups opened up
+    /// (`InboxGroup`, keyed as `group_fold_key` makes them): a group starts
+    /// folded, as Mike asked on 8 Dec.
+    pub(crate) group: InboxGroup,
+    pub(crate) open_groups: HashSet<String>,
     /// Section headings' order in the Threads sidebar, persisted in settings.
     pub(crate) section_order: Vec<&'static str>,
     /// The row under the pointer.
@@ -509,6 +580,12 @@ pub(crate) struct SidebarState {
     /// Where the Inbox's sort button was last drawn, for its menu to hang
     /// from the button, as a macOS pull-down does, wherever the click was.
     sort_button: std::rc::Rc<std::cell::Cell<Bounds<Pixels>>>,
+    /// The same for the group button beside it.
+    group_button: std::rc::Rc<std::cell::Cell<Bounds<Pixels>>>,
+    /// Wakes the once-a-second tick from its sleep (`wake_tick`).
+    tick_wake: futures::channel::mpsc::UnboundedSender<()>,
+    /// The tick is asleep: nothing ticks and nothing waits to settle.
+    tick_quiet: Rc<std::cell::Cell<bool>>,
     _tick: Task<()>,
 }
 
@@ -522,17 +599,48 @@ pub(crate) struct Fold {
 
 /// How long a fold takes, as Swift's `.snappy(duration: 0.2)`.
 const FOLD_TIME: std::time::Duration = std::time::Duration::from_millis(200);
+/// How often the sidebar draws again with nothing ticking, so "5m" moves on.
+const QUIET_REDRAW: Duration = Duration::from_secs(20);
 
 impl SidebarState {
+    /// Something may have started ticking (news from the runner, a change
+    /// made here): the tick looks again now, if it was asleep.
+    pub(crate) fn wake_tick(&self) {
+        if self.tick_quiet.replace(false) {
+            let _ = self.tick_wake.unbounded_send(());
+        }
+    }
+
     pub(crate) fn new(cx: &mut Context<Threadbear>) -> Self {
         // Redraws once a second while something ticks (a working row's timer,
-        // a sub-agent's duration), otherwise every 20 s so "5m" moves on.
+        // a sub-agent's duration) or an optimistic change waits to settle,
+        // otherwise every 20 s so "5m" moves on. In between it sleeps rather
+        // than looking each second, so an idle app isn't woken for nothing;
+        // news from the runner or a change made here wakes it (`wake_tick`).
         bind_keys(cx);
+        let (wake, mut woken) = futures::channel::mpsc::unbounded::<()>();
+        let quiet = Rc::new(std::cell::Cell::new(false));
+        let asleep = quiet.clone();
         let tick = cx.spawn(async move |this, cx| {
-            let mut n = 0u32;
+            let mut redrawn = std::time::Instant::now();
             loop {
-                cx.background_executor().timer(Duration::from_secs(1)).await;
-                n = n.wrapping_add(1);
+                if asleep.get() {
+                    let left = QUIET_REDRAW.saturating_sub(redrawn.elapsed());
+                    let timer = cx.background_executor().timer(left);
+                    let next = futures::StreamExt::next(&mut woken);
+                    if let futures::future::Either::Right((None, _)) =
+                        futures::future::select(timer, next).await
+                    {
+                        break;
+                    }
+                } else {
+                    cx.background_executor().timer(Duration::from_secs(1)).await;
+                }
+                while woken.try_recv().is_ok() {}
+                let twentieth = redrawn.elapsed() >= QUIET_REDRAW;
+                if twentieth {
+                    redrawn = std::time::Instant::now();
+                }
                 let alive = this.update(cx, |t, cx| {
                     let ticking = t.threads.values().map(|t| &**t).any(|t| {
                         t.busy()
@@ -541,22 +649,37 @@ impl SidebarState {
                                 .flatten()
                                 .any(|s| s.get("status").and_then(Value::as_str) == Some("running"))
                     });
-                    let twentieth = n.is_multiple_of(20);
-                    if twentieth || ticking {
+                    let mut expired_restored = false;
+                    if t.pending_updates.has_settling() {
+                        let restored = t.pending_updates.expire(crate::now_ms());
+                        for (id, values) in restored {
+                            if let Some(row) = t.threads.get_mut(&id).map(std::sync::Arc::make_mut)
+                            {
+                                threadbear_core::pending_updates::apply_fields(row, &values);
+                                expired_restored = true;
+                            }
+                            t.notify_panes_summary(&id, cx);
+                        }
+                    }
+                    if twentieth || ticking || expired_restored {
                         cx.notify();
                     }
                     // A hibernating thread waking changes the badge's count.
-                    if twentieth {
+                    if twentieth || expired_restored {
                         t.refresh_dock_badge();
                     }
+                    !ticking && t.pending_updates.is_empty()
                 });
-                if alive.is_err() {
-                    break;
+                match alive {
+                    Ok(quiet) => asleep.set(quiet),
+                    Err(_) => break,
                 }
             }
         });
         SidebarState {
             order: InboxOrder::default(),
+            group: InboxGroup::default(),
+            open_groups: HashSet::new(),
             section_order: threadbear_core::section_drag::DEFAULT_SECTION_ORDER.to_vec(),
             hovered: None,
             hover_override: None,
@@ -581,6 +704,9 @@ impl SidebarState {
             gestures: Default::default(),
             section_drag: Default::default(),
             sort_button: Default::default(),
+            group_button: Default::default(),
+            tick_wake: wake,
+            tick_quiet: quiet,
             _tick: tick,
         }
     }
@@ -768,6 +894,76 @@ impl Threadbear {
         self.update_thread_with(id, change, params, busy, cx);
     }
 
+    fn finish_pending_update(
+        &mut self,
+        id: &str,
+        token: Option<u64>,
+        res: Result<Value, threadbear_client::runner::RpcError>,
+        cx: &mut Context<Self>,
+    ) {
+        match res {
+            Ok(value) => {
+                let reply = value
+                    .get("thread")
+                    .and_then(|v| serde_json::from_value::<ThreadSummary>(v.clone()).ok());
+                match token {
+                    Some(tok) => {
+                        let current = self.threads.get(id).cloned();
+                        let outcome = self.pending_updates.confirm(
+                            id,
+                            tok,
+                            current.as_deref(),
+                            reply.as_ref(),
+                            crate::now_ms(),
+                        );
+                        if outcome.was_current && !outcome.applied.is_empty() {
+                            if let Some(t) = self.threads.get_mut(id).map(std::sync::Arc::make_mut)
+                            {
+                                threadbear_core::pending_updates::apply_fields(t, &outcome.applied);
+                            }
+                            self.notify_panes_summary(id, cx);
+                        }
+                    }
+                    None => {
+                        if let Some(reply) = reply {
+                            if let Some(current) = self.threads.get(id).cloned() {
+                                let applied = self.pending_updates.confirm_untracked_settings(
+                                    &current,
+                                    &reply,
+                                    crate::now_ms(),
+                                );
+                                if !applied.is_empty() {
+                                    if let Some(t) =
+                                        self.threads.get_mut(id).map(std::sync::Arc::make_mut)
+                                    {
+                                        threadbear_core::pending_updates::apply_fields(t, &applied);
+                                    }
+                                    self.notify_panes_summary(id, cx);
+                                }
+                            }
+                        }
+                    }
+                }
+                // A confirmed change settles on the sidebar's tick.
+                self.sidebar.wake_tick();
+                self.refresh_dock_badge();
+            }
+            Err(e) => {
+                self.show_error(e.message, cx);
+                if let Some(tok) = token {
+                    let rollback = self.pending_updates.fail(id, tok, crate::now_ms());
+                    if !rollback.is_empty() {
+                        if let Some(t) = self.threads.get_mut(id).map(std::sync::Arc::make_mut) {
+                            threadbear_core::pending_updates::apply_fields(t, &rollback);
+                        }
+                        self.notify_panes_summary(id, cx);
+                        self.refresh_dock_badge();
+                    }
+                }
+            }
+        }
+    }
+
     fn update_thread_with(
         &mut self,
         id: &str,
@@ -779,16 +975,30 @@ impl Threadbear {
         let before = self.threads.get(id).cloned();
         if let Some(t) = self.threads.get_mut(id).map(std::sync::Arc::make_mut) {
             change(t);
-            // The runner's state is from before the change: the app's own
-            // rule draws the guess until the runner's next summary.
-            t.wait_state = None;
         }
-        let guess = self.threads.get(id).cloned();
+        let token = match (&before, self.threads.get(id)) {
+            (Some(b), Some(a)) => self.pending_updates.begin(b, a, false),
+            _ => None,
+        };
+        // Its settling is timed by the sidebar's tick.
+        self.sidebar.wake_tick();
+        if self.pending_updates.clears_wait_state(id) {
+            if let Some(t) = self.threads.get_mut(id).map(std::sync::Arc::make_mut) {
+                // The runner's state is from before the change: the app's own
+                // rule draws the guess until the runner's next summary.
+                t.wait_state = None;
+            }
+            self.refresh_dock_badge();
+        }
+        if token.is_some() {
+            self.notify_panes_summary(id, cx);
+        }
         if let Some(key) = &busy {
             self.chip_busy.insert(key.clone());
         }
         let mut params = params;
         params["threadId"] = json!(id);
+        let id = id.to_owned();
         let client = self.client.clone();
         let remote = before.as_ref().is_some_and(|t| t.runner_id.is_some());
         let going = crate::call_for_thread(client, remote, "threads.update", params);
@@ -798,10 +1008,7 @@ impl Threadbear {
                 if let Some(key) = &busy {
                     this.chip_busy.remove(key);
                 }
-                if let Err(e) = res {
-                    this.show_error(e.message, cx);
-                    threadbear_core::inbox::roll_back(&mut *this.threads, before, guess.as_deref());
-                }
+                this.finish_pending_update(&id, token, res, cx);
                 cx.notify();
             })
             .ok();
@@ -878,52 +1085,6 @@ impl Threadbear {
         self.runner_settings_state
             .experiment_on(id)
             .unwrap_or_else(|| self.remote.experiments.iter().any(|e| e == id))
-    }
-
-    /// The done card's Archive. With the inboxGuess experiment on it first
-    /// asks whether he needed to see the thread at all, in a menu at the
-    /// button: the runner keeps his answer beside a model's guess, to find
-    /// out whether threads like it could skip his inbox (Mike, 18 Nov 2026;
-    /// docs/protocol/threads.md, "Inbox guess"). Either answer archives. Only for a
-    /// thread on this Mac's runner: another's wouldn't be sent the answer.
-    /// ⌘E, a row's box and a swipe stay one step.
-    ///
-    /// `id` is the card's own thread: in a thread's own panel that isn't the
-    /// main panel's (23 Nov review: it archived the main panel's thread).
-    pub(crate) fn archive_from_card(
-        &mut self,
-        id: String,
-        at: Point<Pixels>,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        // Only where the thread stands finished with nothing for him: an old
-        // done card's Archive, further up a thread that's since asked him
-        // something, isn't an answer about this.
-        let asks = self.experiment_on("inboxGuess")
-            && self.threads.get(&id).is_some_and(|t| {
-                !t.is_archived()
-                    && t.runner_id.is_none()
-                    && t.needs.as_deref() == Some("nothing")
-                    && !t.needs_you
-            });
-        if !asks {
-            return self.toggle_archive_of(id, window, cx);
-        }
-        let rows = vec![
-            MenuRow::item(
-                "Didn't need this",
-                "eye.slash",
-                MenuAction::ArchiveAs("didntNeedToSee"),
-            ),
-            MenuRow::item("Glad I saw this", "eye", MenuAction::ArchiveAs("gladISaw")),
-            MenuRow::item(
-                "Not sure",
-                "questionmark.circle",
-                MenuAction::ArchiveAs("notSure"),
-            ),
-        ];
-        self.open_menu(Some(id), rows, at, false, window, cx);
     }
 
     /// The line above a thread's transcript saying which thread started it,
@@ -1041,18 +1202,9 @@ impl Threadbear {
     }
 
     pub(crate) fn archive_row(&mut self, id: String, window: &mut Window, cx: &mut Context<Self>) {
-        self.archive_row_as(id, None, window, cx);
-    }
-
-    /// `verdict`: what he picked from the done card's Archive menu, if it
-    /// asked (`archive_from_card`), sent with the archive.
-    pub(crate) fn archive_row_as(
-        &mut self,
-        id: String,
-        verdict: Option<&'static str>,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
+        if self.guard_active_coordinator_archive(&id, cx) {
+            return;
+        }
         let next = self.neighbour_of(&id, cx, now_ms());
         let from_inbox = self.in_inbox(&id, cx);
         // The open thread's page drops into the Archived heading, before the
@@ -1064,10 +1216,7 @@ impl Threadbear {
             let was_open = self.selected.as_deref() == Some(id.as_str());
             self.show_archived_note(id.clone(), title, was_open, cx);
         }
-        let mut params = json!({ "archived": true, "archivedBy": "mike" });
-        if let Some(verdict) = verdict {
-            params["verdict"] = json!(verdict);
-        }
+        let params = json!({ "archived": true, "archivedBy": "mike" });
         self.update_thread(&id, move |t| t.archived_at = Some(at), params, cx);
         self.cheer_if_inbox_cleared(from_inbox, cx);
         self.leave_selection(&id, next, window, cx);
@@ -1100,6 +1249,7 @@ impl Threadbear {
         &mut self,
         id: String,
         until_ms: i64,
+        or_empty_inbox: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -1107,6 +1257,8 @@ impl Threadbear {
         let from_inbox = self.in_inbox(&id, cx);
         // The open thread's page sinks into the moon (archive_flight.rs).
         self.launch_flight(&id, crate::archive_flight::Destination::Hibernate, cx);
+        // "Hibernated" and Undo, at the top of the panel, as archiving has.
+        self.show_hibernated_note(&id, cx);
         let until = iso_time(until_ms);
         let local = until.clone();
         self.update_thread(
@@ -1119,7 +1271,11 @@ impl Threadbear {
                 t.awaiting_app_restart = None;
                 t.awaiting_runs = None;
             },
-            json!({ "snoozedUntil": until }),
+            if or_empty_inbox {
+                json!({ "snoozedUntil": until, "wakeOnEmptyInbox": true })
+            } else {
+                json!({ "snoozedUntil": until })
+            },
             cx,
         );
         self.cheer_if_inbox_cleared(from_inbox, cx);
@@ -1177,6 +1333,7 @@ impl Threadbear {
     ) {
         let next = self.neighbour_of(&id, cx, now_ms());
         self.launch_flight(&id, crate::archive_flight::Destination::Hibernate, cx);
+        self.show_hibernated_note(&id, cx);
         self.update_thread(
             &id,
             |t| {
@@ -1205,9 +1362,10 @@ impl Threadbear {
     ) {
         let next = self.neighbour_of(&id, cx, now_ms());
         self.launch_flight(&id, crate::archive_flight::Destination::Hibernate, cx);
+        self.show_hibernated_note(&id, cx);
         let before = self.threads.get(&id).cloned();
         if let Some(t) = self.threads.get_mut(&id).map(std::sync::Arc::make_mut) {
-            t.snoozed_until = Some("9999-12-31T00:00:00.000Z".into());
+            t.snoozed_until = Some(threadbear_core::pending_updates::UNTIL_RESTART.into());
             t.snoozed_until_restart = None;
             t.wake_when = Some(json!({ "said": said, "pending": true }));
             t.waiting_on = None;
@@ -1216,17 +1374,23 @@ impl Threadbear {
             // As `update_thread`: the app's own rule draws the guess.
             t.wait_state = None;
         }
-        let guess = self.threads.get(&id).cloned();
+        let token = match (&before, self.threads.get(&id)) {
+            (Some(b), Some(a)) => self.pending_updates.begin(b, a, true),
+            _ => None,
+        };
+        // Its settling is timed by the sidebar's tick.
+        self.sidebar.wake_tick();
+        if token.is_some() {
+            self.notify_panes_summary(&id, cx);
+            self.refresh_dock_badge();
+        }
         self.leave_selection(&id, next, window, cx);
         let params = json!({ "threadId": id, "said": said });
         let going = crate::call_action(self.client.clone(), "threads.hibernateWhen", params);
         cx.spawn(async move |this, cx| {
             let res = going.await;
             this.update(cx, |this, cx| {
-                if let Err(e) = res {
-                    this.show_error(e.message, cx);
-                    threadbear_core::inbox::roll_back(&mut *this.threads, before, guess.as_deref());
-                }
+                this.finish_pending_update(&id, token, res, cx);
                 cx.notify();
             })
             .ok();
@@ -1238,12 +1402,21 @@ impl Threadbear {
     /// A row button's tip, as drawn and as `dump` lists it. A greyed-out
     /// Delete on another runner's thread names the Mac to delete it on.
     pub(crate) fn row_action_tip(&self, action: RowAction, t: &ThreadSummary) -> String {
+        if self.is_active_coordinator_thread(&t.id) && action == RowAction::Archive {
+            return "Pause this project's coordinator to archive".to_owned();
+        }
+        let on_box = self.on_box(t);
         match t.runner_id.as_deref() {
-            Some(runner) if !action.enabled(t) => {
+            Some(runner) if !action.enabled_on(t, on_box) => {
                 format!("Delete it on {}", self.runner_name_of(runner))
             }
-            _ => action.tip(t).to_owned(),
+            _ => action.tip_on(t, on_box).to_owned(),
         }
+    }
+
+    /// Whether the thread is on a virtual runner (`RemoteRunner.box`).
+    fn on_box(&self, t: &ThreadSummary) -> bool {
+        self.remote.box_of(t.runner_id.as_deref()).is_some()
     }
 
     /// Delete from the sidebar, only for an archived chat, after asking
@@ -1257,7 +1430,8 @@ impl Threadbear {
         let Some(thread) = self.threads.get(&id) else {
             return;
         };
-        if !thread.is_archived() || !RowAction::Delete.enabled(thread) {
+        let on_box = self.on_box(thread);
+        if !thread.is_archived() || !RowAction::Delete.enabled_on(thread, on_box) {
             return;
         }
         let title = format!("Delete \u{201C}{}\u{201D}?", thread.title);
@@ -1266,9 +1440,13 @@ impl Threadbear {
             let (entity, id, busy_key) = (entity.clone(), id.clone(), busy_key.clone());
             alert
                 .title(title.clone())
-                .description("This removes the chat from Threadbear and moves it to the runner's trash. It can't be undone in the app.")
+                .description(RowAction::delete_warning(on_box))
                 .show_cancel(true)
-                .button_props(DialogButtonProps::default().ok_text("Delete").show_cancel(true))
+                .button_props(
+                    DialogButtonProps::default()
+                        .ok_text("Delete")
+                        .show_cancel(true),
+                )
                 .on_ok(move |_, _, cx| {
                     let (id, busy_key) = (id.clone(), busy_key.clone());
                     entity
@@ -1359,6 +1537,12 @@ impl Threadbear {
                 cx.notify();
                 return;
             }
+            MenuAction::Group(group) => {
+                self.sidebar.group = group;
+                self.sidebar_settings_changed(cx);
+                cx.notify();
+                return;
+            }
             MenuAction::Runner(runner) => return self.choose_new_thread_runner(runner, true, cx),
             MenuAction::DefaultRunner(runner) => return self.set_default_runner(runner, cx),
             MenuAction::Service(id) => return self.choose_new_thread_service(id, true, cx),
@@ -1377,6 +1561,9 @@ impl Threadbear {
             }
             MenuAction::DeleteSchedule(id) => return self.delete_schedule(id, window, cx),
             MenuAction::Project(action) => return self.run_project_action(action, window, cx),
+            MenuAction::ProjectTask(action) => {
+                return self.run_project_task_menu(action, window, cx)
+            }
             _ => {}
         }
         let Some(id) = thread else { return };
@@ -1384,6 +1571,7 @@ impl Threadbear {
             && matches!(
                 action,
                 MenuAction::Hibernate(_)
+                    | MenuAction::HibernateOrEmptyInbox(_)
                     | MenuAction::HibernateUntilRestart
                     | MenuAction::PickTime
                     | MenuAction::WakeWhen
@@ -1407,22 +1595,30 @@ impl Threadbear {
     ) {
         match action {
             MenuAction::Star(on) => self.star_row(&id, on, cx),
+            MenuAction::ToggleCoordinatorPause => {
+                if let Some(coordinator) = self.coordinator_for_thread(&id).cloned() {
+                    self.pause_coordinator(&coordinator, cx);
+                }
+            }
             MenuAction::Archive => self.archive_row_sliding(id, window, cx),
-            MenuAction::ArchiveAs(verdict) => self.archive_row_as(id, Some(verdict), window, cx),
             MenuAction::Unarchive => self.unarchive_row(&id, cx),
             MenuAction::ShouldHaveShown => self.should_have_shown(&id, cx),
             MenuAction::Wake => self.wake_row(&id, cx),
             MenuAction::Hibernate(preset) => {
                 let until = rows::snooze_date(preset, &rows::local_now());
-                self.snooze_row(id, until, window, cx);
+                self.snooze_row(id, until, false, window, cx);
+            }
+            MenuAction::HibernateOrEmptyInbox(preset) => {
+                let until = rows::snooze_date(preset, &rows::local_now());
+                self.snooze_row(id, until, true, window, cx);
             }
             MenuAction::HibernateUntilRestart => self.snooze_until_restart(id, window, cx),
             MenuAction::PickTime => self.open_pick_time(id, window, cx),
             MenuAction::WakeWhen => self.open_wake_when(id, window, cx),
             MenuAction::Delete => self.delete_row(id, window, cx),
-            // The bar's own title, opened on the thread and selected, as the
-            // Swift menu's Rename does (`startRenaming`).
-            MenuAction::Rename => self.start_renaming(id, window, cx),
+            // A box over the window, so the thread isn't opened to rename it
+            // (header.rs). Clicking the bar's title still edits it in place.
+            MenuAction::Rename => self.rename_in_box(id, window, cx),
             MenuAction::CopyId => cx.write_to_clipboard(ClipboardItem::new_string(id)),
             // BearDock isn't in this app yet, so a thread opens in the main pane.
             MenuAction::OpenInPanel => self.open_thread_in_panel(id, cx),
@@ -1457,6 +1653,7 @@ impl Threadbear {
             ),
             MenuAction::CancelMove => self.cancel_move(id, cx),
             MenuAction::Sort(_)
+            | MenuAction::Group(_)
             | MenuAction::Runner(_)
             | MenuAction::DefaultRunner(_)
             | MenuAction::Service(_)
@@ -1467,13 +1664,17 @@ impl Threadbear {
             | MenuAction::RunSchedule(_)
             | MenuAction::PauseSchedule(..)
             | MenuAction::DeleteSchedule(_)
-            | MenuAction::Project(_) => {}
+            | MenuAction::Project(_)
+            | MenuAction::ProjectTask(_) => {}
         }
         cx.notify();
     }
 
     /// `ThreadMenu`: the row's right-click menu.
     pub(crate) fn thread_menu_rows(&self, t: &ThreadSummary, cx: &App) -> Vec<MenuRow> {
+        let coordinator = self.coordinator_for_thread(&t.id);
+        let active_coordinator =
+            coordinator.is_some_and(|c| c.state == threadbear_core::coordinators::State::Active);
         let mut rows = vec![
             // So several threads can be open at once (thread_panels.rs).
             if self.has_thread_panel(&t.id, cx) {
@@ -1496,9 +1697,42 @@ impl Threadbear {
             } else {
                 MenuRow::item("Star", "star", MenuAction::Star(true))
             },
-            MenuRow::submenu("Hibernate", "moon.zzz", self.snooze_menu_rows()),
         ];
         if !self.has_thread_panel(&t.id, cx) { rows.insert(1, MenuRow::item("Open in New Tab", "plus.square.on.square", MenuAction::OpenInNewTab)); } // hwt:
+        if let Some(c) = coordinator {
+            let pause_busy = self
+                .coordinators
+                .busy
+                .contains(&format!("pause:{}", c.project_id));
+            if c.state == threadbear_core::coordinators::State::Paused {
+                let item = MenuRow::item(
+                    if pause_busy {
+                        "Resuming Coordinator…"
+                    } else {
+                        "Resume Coordinator"
+                    },
+                    "play",
+                    MenuAction::ToggleCoordinatorPause,
+                );
+                rows.push(if pause_busy { item.disabled() } else { item });
+            } else {
+                let item = MenuRow::item(
+                    if pause_busy {
+                        "Pausing Coordinator…"
+                    } else {
+                        "Pause Coordinator"
+                    },
+                    "pause.circle",
+                    MenuAction::ToggleCoordinatorPause,
+                );
+                rows.push(if pause_busy { item.disabled() } else { item });
+            }
+        }
+        rows.push(MenuRow::submenu(
+            "Hibernate",
+            "moon.zzz",
+            self.snooze_menu_rows(!t.is_remote()),
+        ));
         if t.snoozed_until.is_some() {
             rows.push(MenuRow::item("Wake", "sun.max", MenuAction::Wake));
         }
@@ -1511,14 +1745,16 @@ impl Threadbear {
                     MenuAction::ShouldHaveShown,
                 ));
             }
-            rows.push(MenuRow::item(
-                "Unarchive",
-                "tray.and.arrow.up",
-                MenuAction::Unarchive,
-            ));
+            rows.push(
+                MenuRow::item("Unarchive", "tray.and.arrow.up", MenuAction::Unarchive)
+                    .with_shortcut(
+                        self.shortcut_display(threadbear_core::shortcuts::ShortcutCommand::Archive),
+                    ),
+            );
             // Another runner's thread can't be deleted through Convex
             // (runner/src/parity.ts): greyed out, naming where it can be.
-            match t.runner_id.as_deref() {
+            // A virtual runner's thread has no such Mac: the backend deletes it.
+            match t.runner_id.as_deref().filter(|_| !self.on_box(t)) {
                 Some(runner) => rows.push(
                     MenuRow::item(
                         format!("Delete on {}", self.runner_name_of(runner)),
@@ -1529,8 +1765,17 @@ impl Threadbear {
                 ),
                 None => rows.push(MenuRow::item("Delete…", "trash", MenuAction::Delete)),
             }
+        } else if active_coordinator {
+            rows.push(
+                MenuRow::item("Archive (pause first)", "archivebox", MenuAction::Archive)
+                    .disabled(),
+            );
         } else {
-            rows.push(MenuRow::item("Archive", "archivebox", MenuAction::Archive));
+            rows.push(
+                MenuRow::item("Archive", "archivebox", MenuAction::Archive).with_shortcut(
+                    self.shortcut_display(threadbear_core::shortcuts::ShortcutCommand::Archive),
+                ),
+            );
         }
         // Move Out From Under, or Put Back Under, the thread that started it
         // (nested threads). Dragging it in or out is planned, once Mike has
@@ -1597,11 +1842,24 @@ impl Threadbear {
     }
 
     /// `SnoozeMenuItems`/`SnoozeNSMenu`: the presets, then Pick a time and Wake when.
-    fn snooze_menu_rows(&self) -> Vec<MenuRow> {
+    /// `local`: a thread on this Mac's runner, which can also wake when the
+    /// Inbox empties (another runner's can't yet: hibernation.md, "Or if inbox empties").
+    fn snooze_menu_rows(&self, local: bool) -> Vec<MenuRow> {
         let now = rows::local_now();
         let mut items: Vec<MenuRow> = rows::snooze_presets(&now)
             .into_iter()
-            .map(|p| MenuRow::item(p.title, p.symbol(), MenuAction::Hibernate(p.id)))
+            .map(|p| {
+                let row = MenuRow::item(p.title, p.symbol(), MenuAction::Hibernate(p.id));
+                if local {
+                    row.with_trailing(
+                        "tray",
+                        rows::OR_EMPTY_INBOX_TIP,
+                        MenuAction::HibernateOrEmptyInbox(p.id),
+                    )
+                } else {
+                    row
+                }
+            })
             .collect();
         // Only while a restart is waiting, so a thread holding it up can go
         // away now and come back after (`app.restartPending`).
@@ -1627,13 +1885,31 @@ impl Threadbear {
     }
 
     fn sort_menu_rows(&self) -> Vec<MenuRow> {
-        InboxOrder::ALL
-            .into_iter()
-            .map(|order| {
+        std::iter::once(MenuRow::heading("Sort by"))
+            .chain(InboxOrder::ALL.into_iter().map(|order| {
                 let mut row = MenuRow::item(order.title(), order.symbol(), MenuAction::Sort(order));
                 row.checked = order == self.sidebar.order;
                 row
-            })
+            }))
+            .collect()
+    }
+
+    /// The group button's menu. Machine only once there's more than this
+    /// Mac to tell apart.
+    fn group_menu_rows(&self) -> Vec<MenuRow> {
+        let machines = !self.remote.runners.is_empty();
+        std::iter::once(MenuRow::heading("Group by"))
+            .chain(
+                InboxGroup::ALL
+                    .into_iter()
+                    .filter(|g| *g != InboxGroup::Machine || machines || self.sidebar.group == *g)
+                    .map(|group| {
+                        let mut row =
+                            MenuRow::item(group.title(), group.symbol(), MenuAction::Group(group));
+                        row.checked = group == self.sidebar.group;
+                        row
+                    }),
+            )
             .collect()
     }
 
@@ -1797,6 +2073,10 @@ impl Threadbear {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        // Any menu opened by hand owns the press that opened it: without this,
+        // a right-click bubbles on to the dock panel's own `.context_menu`
+        // (Hide Title, Open in New Window, Close), stacking two menus.
+        cx.stop_propagation();
         let entity = cx.entity().downgrade();
         let (build_rows, build_thread) = (menu_rows.clone(), thread.clone());
         let view = PopupMenu::build(window, cx, move |menu, window, cx| {
@@ -1857,7 +2137,8 @@ impl Threadbear {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let menu_rows = self.snooze_menu_rows();
+        let local = self.threads.get(&id).is_some_and(|t| !t.is_remote());
+        let menu_rows = self.snooze_menu_rows(local);
         self.open_menu(Some(id), menu_rows, position, true, window, cx);
     }
 
@@ -1994,7 +2275,7 @@ impl Threadbear {
                     };
                     let id = id.clone();
                     entity
-                        .update(cx, |this, cx| this.snooze_row(id, ms, window, cx))
+                        .update(cx, |this, cx| this.snooze_row(id, ms, false, window, cx))
                         .ok();
                     true
                 })
@@ -2158,7 +2439,28 @@ impl Threadbear {
                     drawn.push(key);
                     body.child(glided)
                 };
-                for t in section.rows.iter().take(shown.0) {
+                let groups = (section.key == "inbox").then(|| self.shown_inbox_groups(cx, now));
+                for (i, t) in section.rows.iter().take(shown.0).enumerate() {
+                    if let Some(span) = groups
+                        .as_ref()
+                        .and_then(|g| g.iter().find(|s| s.start == i))
+                    {
+                        let key = format!("group:{}", self.group_fold_key(span));
+                        let heading = self.render_inbox_group_heading(span, &section.rows, &p, cx);
+                        body = place(key, heading, body);
+                    }
+                    if groups.as_ref().is_some_and(|g| self.in_folded_group(g, i)) {
+                        continue;
+                    }
+                    // Under its project's heading, a row leaves that project
+                    // out, as the Projects view's rows do.
+                    let stripped = groups
+                        .as_ref()
+                        .filter(|_| self.sidebar.group == InboxGroup::Project)
+                        .and_then(|g| g.iter().find(|s| s.contains(i)))
+                        .filter(|s| !s.key.is_empty())
+                        .map(|s| crate::projects_list::under(t, &s.key));
+                    let t = stripped.as_ref().unwrap_or(&**t);
                     let wake = (section.key == "hibernating")
                         .then(|| wakes.get(&t.id))
                         .flatten();
@@ -2205,7 +2507,7 @@ impl Threadbear {
                     });
                     body = place(t.id.clone(), far.row(&t.id, row, gap.unwrap_or(0.)), body);
                     // Its sub-agents' rows (a few, and rare) are always built.
-                    if !matches!(section.key, "hibernating" | "archived" | "coordinators") {
+                    if !matches!(section.key, "hibernating" | "archived") {
                         for (i, sub) in self
                             .render_subagents(t, section.key, now, &p, cx)
                             .into_iter()
@@ -2302,6 +2604,14 @@ impl Threadbear {
             quiet.extend(drawn.iter().cloned());
         }
         if loaded {
+            if self
+                .sidebar
+                .hovered
+                .as_deref()
+                .is_some_and(|id| !drawn.iter().any(|k| k == id))
+            {
+                self.sidebar.hovered = None;
+            }
             motion.rows_drawn(drawn, &quiet, cx.reduce_motion());
         }
         // Last in the list, so it's laid out after every row (row_motion.rs).
@@ -2406,13 +2716,34 @@ impl Threadbear {
         })
     }
 
+    /// Placeholder for the sidebar search box, following `shortcuts.json`.
+    pub(crate) fn search_placeholder(&self) -> String {
+        use threadbear_core::shortcuts::ShortcutCommand as C;
+        match self
+            .shortcut_display(C::OpenAnythingAlso)
+            .or_else(|| self.shortcut_display(C::OpenAnything))
+        {
+            Some(key) => format!("Search threads ({key})"),
+            None => "Search threads".to_owned(),
+        }
+    }
+
     fn render_search(&mut self, p: &Palette, _cx: &mut Context<Self>) -> impl IntoElement {
+        use threadbear_core::shortcuts::ShortcutCommand as C;
         // A field, not a row: a lighter fill and a hairline (`SearchField`).
         // The glass and the prompt sit on the same columns as a button row's
         // icon and title, so the Input's own padding is dropped.
+        let open_key = self
+            .shortcut_display(C::OpenAnything)
+            .or_else(|| self.shortcut_display(C::OpenAnythingAlso));
+        let tip = match &open_key {
+            Some(key) => format!("Search threads ({key})"),
+            None => "Search threads".to_owned(),
+        };
         h_flex()
             .id("search-field")
-            .tip("Search threads")
+            .relative()
+            .tip(tip)
             .flex_1()
             .min_w_0()
             // 29 tall as the Swift field is (6 over and under a 14 pt line):
@@ -2443,6 +2774,10 @@ impl Threadbear {
                         .pl(px(0.)),
                 ),
             )
+            .children(crate::key_hints::hint(
+                open_key,
+                crate::key_hints::Placement::Below,
+            ))
     }
 
     /// `NewThreadButton`: the compose icon, lit while the new thread's
@@ -2455,6 +2790,10 @@ impl Threadbear {
     ) -> impl IntoElement {
         let (hover, selected, fg, secondary) = (p.hover, p.selected, p.fg, p.secondary);
         let color = if active { fg } else { secondary };
+        let tip = self.shortcut_tip(
+            "Start a new thread",
+            threadbear_core::shortcuts::ShortcutCommand::NewThread,
+        );
         tipped!(
             div()
                 .w(px(32.))
@@ -2466,7 +2805,7 @@ impl Threadbear {
                 .when(active, |s| s.bg(selected))
                 .when(!active, |s| s.hover(move |h| h.bg(hover).text_color(fg))),
             "new-thread",
-            "Start a new thread"
+            tip
         )
         .on_mouse_down(
             MouseButton::Left,
@@ -2522,15 +2861,21 @@ impl Threadbear {
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let symbol = match key {
-            "coordinators" => "sparkles",
             "starred" => "star",
             "inbox" => "tray",
             "running" => "bolt",
             "hibernating" => "moon.zzz",
             _ => "archivebox",
         };
-        let trailing = (key == "inbox" && !drag_active)
-            .then(|| self.render_sort_button(p, cx).into_any_element());
+        let trailing = (key == "inbox" && !drag_active).then(|| {
+            h_flex()
+                .flex_none()
+                .items_start()
+                .gap(px(6.))
+                .child(self.render_group_button(p, cx))
+                .child(self.render_sort_button(p, cx))
+                .into_any_element()
+        });
         let drag = draggable.then_some((key, title, symbol, count));
         self.section_heading_inner(
             key,
@@ -2732,13 +3077,26 @@ impl Threadbear {
             } else {
                 // The padding is inside the fold button, so the whole band
                 // above the rows folds.
-                let tip = if folded {
+                let section_key = match key {
+                    "hibernating" => self.shortcut_display(
+                        threadbear_core::shortcuts::ShortcutCommand::ShowHibernating,
+                    ),
+                    "archived" => self.shortcut_display(
+                        threadbear_core::shortcuts::ShortcutCommand::ShowArchived,
+                    ),
+                    _ => None,
+                };
+                let base_tip = if folded {
                     format!("Show {title}")
                 } else {
                     format!("Hide {title}")
                 };
+                let tip = match &section_key {
+                    Some(k) => format!("{base_tip} ({k})"),
+                    None => base_tip,
+                };
                 tipped!(
-                    div().flex_1().min_w_0(),
+                    div().relative().flex_1().min_w_0(),
                     SharedString::from(format!("fold-{key}")),
                     tip
                 )
@@ -2768,6 +3126,10 @@ impl Threadbear {
                     cx.notify();
                 }))
                 .child(label)
+                .children(crate::key_hints::hint(
+                    section_key,
+                    crate::key_hints::Placement::InsideRight,
+                ))
                 .into_any_element()
             })
             .children(trailing)
@@ -2775,16 +3137,61 @@ impl Threadbear {
     }
 
     /// `InboxOrderMenu`: the sort button at the end of the Inbox heading.
-    fn render_sort_button(&mut self, p: &Palette, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render_sort_button(&mut self, p: &Palette, cx: &mut Context<Self>) -> AnyElement {
         let order = self.sidebar.order;
-        let color = if order == InboxOrder::NeedsYou {
-            p.faint
-        } else {
-            p.secondary
+        self.render_inbox_menu_button(
+            "sort-inbox",
+            "arrow.up.arrow.down",
+            format!("Sort: {}", order.title()),
+            order != InboxOrder::NeedsYou,
+            self.sidebar.sort_button.clone(),
+            |this| this.sort_menu_rows(),
+            p,
+            cx,
+        )
+    }
+
+    /// The group button, left of the sort button: what the Inbox's rows are
+    /// gathered under.
+    fn render_group_button(&mut self, p: &Palette, cx: &mut Context<Self>) -> AnyElement {
+        let group = self.sidebar.group;
+        let tip = match group {
+            InboxGroup::None => "Group".to_owned(),
+            g => format!("Group by {}", g.title().to_lowercase()),
         };
+        self.render_inbox_menu_button(
+            "group-inbox",
+            "rectangle.3.group",
+            tip,
+            group != InboxGroup::None,
+            self.sidebar.group_button.clone(),
+            |this| this.group_menu_rows(),
+            p,
+            cx,
+        )
+    }
+
+    /// A small icon at the end of the Inbox heading that opens a menu hung
+    /// from it, faint at its default and brighter when it's changed.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "the sort and group buttons differ in every one of these"
+    )]
+    fn render_inbox_menu_button(
+        &mut self,
+        id: &'static str,
+        symbol: &'static str,
+        tip: String,
+        changed: bool,
+        placed: std::rc::Rc<std::cell::Cell<Bounds<Pixels>>>,
+        rows: fn(&Self) -> Vec<MenuRow>,
+        p: &Palette,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let color = if changed { p.secondary } else { p.faint };
         let fg = p.fg;
-        let placed = self.sidebar.sort_button.clone();
-        // A hover brightens the arrows and draws no square behind them, as
+        let anchor = placed.clone();
+        // A hover brightens the icon and draws no square behind it, as
         // `InboxOrderMenu`'s `hovering` does.
         tipped!(
             div()
@@ -2796,15 +3203,15 @@ impl Threadbear {
                 .justify_center()
                 .text_color(color)
                 .hover(move |s| s.text_color(fg)),
-            "sort-inbox",
-            format!("Sort: {}", order.title())
+            id,
+            tip
         )
-        .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
-            let menu_rows = this.sort_menu_rows();
-            // As the Swift app's pull-down (a SwiftUI Menu) hangs: its
-            // edge a point left of the button's and 9 below it,
-            // measured off macOS 26's screen (features/tools/menu-shot.ts).
-            let button = this.sidebar.sort_button.get();
+        .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+            let menu_rows = rows(this);
+            // As the Swift app's pull-down (a SwiftUI Menu) hung: its
+            // edge a point left of the button's and 9 below it, measured
+            // off macOS 26's screen (menu-shot.ts, gone with the Swift app).
+            let button = anchor.get();
             let at = point(button.left() - px(1.), button.bottom() + px(9.));
             this.open_menu(None, menu_rows, at, false, window, cx);
         }))
@@ -2816,7 +3223,164 @@ impl Threadbear {
                 .size_full(),
         )
         // In the button's colour, so the hover above brightens it.
-        .child(icons::symbol("arrow.up.arrow.down").with_size(px(10.)))
+        .child(icons::symbol(symbol).with_size(px(10.)))
+        .into_any_element()
+    }
+
+    /// What a group's fold is saved under: the grouping and its key.
+    pub(crate) fn group_fold_key(&self, span: &GroupSpan) -> String {
+        format!("{}:{}", self.sidebar.group.name(), span.key)
+    }
+
+    /// Opens or folds an Inbox group, or with `all` every group the way
+    /// this one goes.
+    fn toggle_inbox_group(&mut self, fold_key: &str, all: bool, cx: &mut Context<Self>) {
+        let open = !self.sidebar.open_groups.contains(fold_key);
+        let keys: Vec<String> = if all {
+            self.shown_inbox_groups(cx, now_ms())
+                .iter()
+                .map(|s| self.group_fold_key(s))
+                .collect()
+        } else {
+            vec![fold_key.to_owned()]
+        };
+        for key in keys {
+            if open {
+                self.sidebar.open_groups.insert(key);
+            } else {
+                self.sidebar.open_groups.remove(&key);
+            }
+        }
+        self.sidebar_settings_changed(cx);
+        cx.notify();
+    }
+
+    /// Whether the Inbox row at `index` is in a group folded away.
+    fn in_folded_group(&self, groups: &[GroupSpan], index: usize) -> bool {
+        groups
+            .iter()
+            .find(|s| s.contains(index))
+            .is_some_and(|s| !self.sidebar.open_groups.contains(&self.group_fold_key(s)))
+    }
+
+    /// A group's heading inside the Inbox: a chevron, its project's icon (or
+    /// a folder or the machine's), its name, and folded, how many threads
+    /// it holds and a blue dot if any of them needs Mike.
+    fn render_inbox_group_heading(
+        &mut self,
+        span: &GroupSpan,
+        rows: &[std::sync::Arc<ThreadSummary>],
+        p: &Palette,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let fold_key = self.group_fold_key(span);
+        let folded = !self.sidebar.open_groups.contains(&fold_key);
+        let size = 16.;
+        let icon_el = match self.sidebar.group {
+            InboxGroup::Project if !span.key.is_empty() => {
+                crate::projects::project_icon(self.project(&span.key), &span.title, size, cx)
+            }
+            InboxGroup::Machine => icon(
+                if span.key == "self" {
+                    self.self_runner_symbol()
+                } else {
+                    self.runner_icon_symbol(Some(&span.key))
+                },
+                12.,
+                p.secondary,
+            )
+            .into_any_element(),
+            _ => icon("folder", 12., p.secondary).into_any_element(),
+        };
+        let needs_you = folded
+            && rows
+                .iter()
+                .skip(span.start)
+                .take(span.len)
+                .any(|t| t.wants_you());
+        let name = match self.sidebar.group {
+            InboxGroup::Folder if !span.key.is_empty() => span.key.clone(),
+            _ => span.title.clone(),
+        };
+        let tip = format!(
+            "{} {name}. Shift-click for every group",
+            if folded { "Show" } else { "Fold" }
+        );
+        let (fg, secondary, faint) = (p.fg, p.secondary, p.faint);
+        let dot = style::needs_you(cx);
+        tipped!(
+            h_flex()
+                .gap(px(7.))
+                .pl(px(LEADING - 14.))
+                .pr(px(TRAILING))
+                .pt(px(8.))
+                .pb(px(4.))
+                .items_center()
+                .text_color(secondary)
+                .hover(move |s| s.text_color(fg)),
+            ElementId::Name(format!("inbox-group-{fold_key}").into()),
+            tip
+        )
+        .on_click(cx.listener(move |this, ev: &ClickEvent, _, cx| {
+            // Shift, ⌘ or ⌥ opens or folds every group the same way.
+            let mods = ev.modifiers();
+            let all = mods.shift || mods.alt || mods.secondary(cx);
+            this.toggle_inbox_group(&fold_key, all, cx);
+        }))
+        .child(
+            div()
+                .w(px(14.))
+                .flex_none()
+                .flex()
+                .justify_center()
+                .child(icon(
+                    if folded {
+                        "chevron.right"
+                    } else {
+                        "chevron.down"
+                    },
+                    12.,
+                    faint,
+                )),
+        )
+        .child(
+            div()
+                .relative()
+                .flex_none()
+                .size(px(size))
+                .flex()
+                .items_center()
+                .justify_center()
+                .child(icon_el)
+                .when(needs_you, |s| {
+                    s.child(
+                        div()
+                            .absolute()
+                            .top(px(-2.))
+                            .right(px(-2.))
+                            .size(px(6.))
+                            .rounded_full()
+                            .bg(dot),
+                    )
+                }),
+        )
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .truncate()
+                .text_size(px(style::size::SIDEBAR_META + 1.))
+                .font_semibold()
+                .child(span.title.clone()),
+        )
+        .child(
+            div()
+                .flex_none()
+                .text_size(px(style::size::SIDEBAR_META))
+                .text_color(faint)
+                .child(span.len.to_string()),
+        )
+        .into_any_element()
     }
 
     fn render_show_more(
@@ -2963,14 +3527,21 @@ impl Threadbear {
             .as_deref()
             .filter(|_| t.projects.as_ref().is_none_or(|ps| ps.is_empty()))
             .map(|id| (self.runner_icon_symbol(Some(id)), self.runner_place_of(id)));
+        // A project's coordinator wears the Projects list's ring, so it
+        // reads apart from the project's other threads when it reaches Inbox.
+        let coordinator = self
+            .coordinator_for_thread(&t.id)
+            .map(|c| c.state == threadbear_core::coordinators::State::Paused);
         let tile = render_tile(
             t,
             &look,
             behind,
             project_icon,
             runner_tile,
+            coordinator,
             if nested_row { NEST_TILE } else { TILE },
             p,
+            cx,
         );
         let offline = t
             .runner_id
@@ -3228,9 +3799,6 @@ impl Threadbear {
                 } else if this.sidebar.hovered.as_deref() == Some(hover_id.as_str()) {
                     this.sidebar.hovered = None;
                 }
-                this.sidebar
-                    .gestures
-                    .row_hovered(&hover_id, *hovered, swipe_action);
                 this.notify_threads_panel(cx);
             }))
             // Selects on mouse down, as Mail does (`ThreadRowView`); a click
@@ -3397,8 +3965,9 @@ impl Threadbear {
         let p = palette(cx);
         let id = t.id.clone();
         let mut row = h_flex().gap(px(2.));
+        let on_box = self.on_box(t);
         for action in actions {
-            let tip = action.tip(t);
+            let tip = action.tip_on(t, on_box);
             let symbol = action.symbol(t);
             let key = ElementId::Name(format!("{tip}:{id}").into());
             let button: AnyElement = match action {
@@ -3442,15 +4011,51 @@ impl Threadbear {
                         .into_any_element()
                 }
                 RowAction::Archive => {
-                    let id = id.clone();
-                    let listener = cx.listener(move |this, _: &ClickEvent, window, cx| {
-                        let confirmed_id = id.clone();
-                        this.confirm_if_busy(&id, true, window, cx, move |this, window, cx| {
-                            this.archive_row_sliding(confirmed_id.clone(), window, cx)
-                        });
-                    });
-                    icon_button(key, icon(symbol, 13., p.secondary), tip, &p, listener)
+                    if self.is_active_coordinator_thread(&t.id) {
+                        tipped!(
+                            div()
+                                .flex_none()
+                                .size(px(22.))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .opacity(0.35),
+                            key,
+                            self.row_action_tip(*action, t)
+                        )
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .child(icon(symbol, 13., p.secondary))
                         .into_any_element()
+                    } else {
+                        let id = id.clone();
+                        let archive_key = self
+                            .shortcut_display(threadbear_core::shortcuts::ShortcutCommand::Archive);
+                        let archive_tip = match &archive_key {
+                            Some(k) => format!("{tip} ({k})"),
+                            None => tip.to_owned(),
+                        };
+                        let listener = cx.listener(move |this, _: &ClickEvent, window, cx| {
+                            let confirmed_id = id.clone();
+                            this.confirm_if_busy(&id, true, window, cx, move |this, window, cx| {
+                                this.archive_row_sliding(confirmed_id.clone(), window, cx)
+                            });
+                        });
+                        div()
+                            .relative()
+                            .flex_none()
+                            .child(icon_button(
+                                key,
+                                icon(symbol, 13., p.secondary),
+                                archive_tip,
+                                &p,
+                                listener,
+                            ))
+                            .children(crate::key_hints::hint(
+                                archive_key,
+                                crate::key_hints::Placement::Above,
+                            ))
+                            .into_any_element()
+                    }
                 }
                 RowAction::Unsnooze => {
                     let id = id.clone();
@@ -3465,18 +4070,33 @@ impl Threadbear {
                 }
                 RowAction::Unarchive => {
                     let id = id.clone();
-                    icon_button(
-                        key,
-                        icon(symbol, 13., p.secondary),
-                        tip,
-                        &p,
-                        cx.listener(move |this, _: &ClickEvent, _, cx| this.unarchive_row(&id, cx)),
-                    )
-                    .into_any_element()
+                    let archive_key =
+                        self.shortcut_display(threadbear_core::shortcuts::ShortcutCommand::Archive);
+                    let unarchive_tip = match &archive_key {
+                        Some(k) => format!("{tip} ({k})"),
+                        None => tip.to_owned(),
+                    };
+                    div()
+                        .relative()
+                        .flex_none()
+                        .child(icon_button(
+                            key,
+                            icon(symbol, 13., p.secondary),
+                            unarchive_tip,
+                            &p,
+                            cx.listener(move |this, _: &ClickEvent, _, cx| {
+                                this.unarchive_row(&id, cx)
+                            }),
+                        ))
+                        .children(crate::key_hints::hint(
+                            archive_key,
+                            crate::key_hints::Placement::Above,
+                        ))
+                        .into_any_element()
                 }
                 RowAction::Delete => {
                     let busy_key = format!("delete:{id}");
-                    if !action.enabled(t) {
+                    if !action.enabled_on(t, on_box) {
                         // Greyed out, no click: the tip says where it can be deleted.
                         tipped!(
                             div()
@@ -3635,10 +4255,7 @@ impl Threadbear {
                 None
             };
             let finished_shown = key != "inbox" && key != "starred";
-            let subagents: Vec<Value> = if matches!(
-                key,
-                "hibernating" | "archived" | "coordinators"
-            ) {
+            let subagents: Vec<Value> = if matches!(key, "hibernating" | "archived") {
                 vec![]
             } else {
                 let is_selected = selected_thread.as_deref() == Some(t.id.as_str());
@@ -3662,6 +4279,8 @@ impl Threadbear {
                 "mark": mark,
                 "trailing": tail.text,
                 "tile": tile,
+                // The ring round a coordinator's own tile, and whether it's grey.
+                "ring": self.coordinator_for_thread(&t.id).map(|c| if c.state == threadbear_core::coordinators::State::Paused { "paused" } else { "active" }),
                 "hoverButtons": hovered.then(|| mode.actions().iter().map(|a| self.row_action_tip(*a, t)).collect::<Vec<_>>()),
                 "runner": t.runner_id.as_deref().map(|id| self.runner_place_of(id)),
                 // Laid out within the part of the list that's showing (null
@@ -3747,7 +4366,12 @@ impl Threadbear {
             .iter()
             .find(|s| s.key == "archived")
             .map_or(0, |s| s.rows.len());
-        json!({ "mode": "inbox", "sections": sections, "snoozed": snoozed, "archived": archived, "sort": self.sidebar.order.name(), "loading": !self.sidebar.loaded, "nested": nesting.is_some(), "dragging": self.sidebar.section_drag.dragged_key() })
+        let groups: Vec<Value> = self
+            .shown_inbox_groups(cx, now)
+            .iter()
+            .map(|g| json!({ "title": g.title, "count": g.len, "folded": !self.sidebar.open_groups.contains(&self.group_fold_key(g)) }))
+            .collect();
+        json!({ "mode": "inbox", "sections": sections, "snoozed": snoozed, "archived": archived, "sort": self.sidebar.order.name(), "group": self.sidebar.group.name(), "groups": groups, "loading": !self.sidebar.loaded, "nested": nesting.is_some(), "dragging": self.sidebar.section_drag.dragged_key() })
     }
 
     /// `row` as `dump` shows the open thread (`selection`).
@@ -3889,14 +4513,22 @@ impl Threadbear {
 /// reads as Swift's cut-out does. `runner_tile`: another runner's thread with
 /// no project draws its machine's icon (a little larger, as a Mac mini is a
 /// flat box) in place of the folder, and names it in the tooltip.
+/// `coordinator`: a project coordinator's own thread, `Some(paused)`, gets
+/// the ring round its tile that the Projects list gives its project.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "one call site, each argument a separate part of the row's look"
+)]
 fn render_tile(
     t: &ThreadSummary,
     look: &RowLook,
     behind: Hsla,
     project_icon: Option<&ProjectIcon>,
     runner_tile: Option<(&'static str, String)>,
+    coordinator: Option<bool>,
     tile_size: f32,
     p: &Palette,
+    cx: &App,
 ) -> impl IntoElement {
     // A nested thread's tile is smaller than its starter's (mockup sub-A).
     let scaled = move |n: f32| n * tile_size / TILE;
@@ -3904,6 +4536,11 @@ fn render_tile(
     let help = match &runner_tile {
         Some((_, place)) => format!("{place}, in {}", abbreviate_home(&t.cwd)),
         None => rows::tile_help(t),
+    };
+    let help = match coordinator {
+        Some(true) => format!("{help}'s coordinator, paused"),
+        Some(false) => format!("{help}'s coordinator"),
+        None => help,
     };
     let size = px(tile_size);
     let tinted = |content: AnyElement| {
@@ -4058,7 +4695,18 @@ fn render_tile(
                     .bg(behind),
             )
         })
-        .child(div().absolute().left_0().bottom_0().child(face))
+        .child(
+            div()
+                .absolute()
+                .left_0()
+                .bottom_0()
+                .child(match coordinator {
+                    Some(paused) => {
+                        crate::projects::coordinator_ringed(face, tile_size, 2., paused, cx)
+                    }
+                    None => face,
+                }),
+        )
         .when_some(mark, |s, m| s.child(m))
 }
 
@@ -4434,6 +5082,10 @@ fn fill_menu(
             menu = menu.separator();
             continue;
         }
+        if row.is_heading() {
+            menu = menu.label(row.title.clone());
+            continue;
+        }
         let symbol = row.symbol.map(icons::symbol);
         if !row.children.is_empty() {
             let (children, entity2, thread2) =
@@ -4466,6 +5118,20 @@ fn fill_menu(
             });
         if let Some(symbol) = symbol {
             item = item.icon(symbol);
+        }
+        if let Some(shortcut) = &row.shortcut {
+            item = item.shortcut(shortcut.clone());
+        }
+        if let Some((symbol, tip, action)) = row.trailing.clone() {
+            let (entity2, thread2) = (entity.clone(), thread.clone());
+            item = item.trailing(icons::symbol(symbol), tip, move |_, window, cx| {
+                let (thread, action) = (thread2.clone(), action.clone());
+                entity2
+                    .update(cx, |this, cx| {
+                        this.run_menu_action(thread, action, window, cx)
+                    })
+                    .ok();
+            });
         }
         menu = menu.item(item);
     }
@@ -4524,6 +5190,37 @@ pub(crate) fn automation(
             });
             Ok(json!("ok"))
         }
+        // `toggle`: a group's title, clicked open or shut; `all` as a
+        // shift-click, for every group.
+        "inbox-group" if cmd["toggle"].is_string() => {
+            let title = cmd["toggle"].as_str().unwrap_or_default();
+            let all = cmd["all"].as_bool() == Some(true);
+            app.update(cx, |t, cx| {
+                let key = t
+                    .shown_inbox_groups(cx, now_ms())
+                    .iter()
+                    .find(|s| s.title == title)
+                    .map(|s| t.group_fold_key(s))
+                    .ok_or_else(|| format!("no Inbox group called {title:?}"))?;
+                t.toggle_inbox_group(&key, all, cx);
+                Ok::<_, String>(())
+            })?;
+            Ok(json!("ok"))
+        }
+        "inbox-group" => {
+            let Some(group) = cmd["group"].as_str().and_then(InboxGroup::from_name) else {
+                return Err(format!(
+                    "group must be one of {:?}",
+                    InboxGroup::ALL.map(InboxGroup::name)
+                ));
+            };
+            app.update(cx, |t, cx| {
+                t.sidebar.group = group;
+                t.sidebar_settings_changed(cx);
+                cx.notify();
+            });
+            Ok(json!("ok"))
+        }
         "sort" => {
             let Some(order) = cmd["order"].as_str().and_then(InboxOrder::from_name) else {
                 return Err(format!(
@@ -4542,7 +5239,7 @@ pub(crate) fn automation(
             // An inbox heading, as clicking it does. The Rust app's section keys
             // are the Swift enum's raw values.
             let section = cmd["section"].as_str().unwrap_or("");
-            let key: &'static str = ["coordinators", "starred", "inbox", "running", "hibernating", "archived"].into_iter().find(|k| *k == section).ok_or_else(|| format!("section must be one of coordinators, starred, inbox, running, hibernating, archived, not {section:?}"))?;
+            let key: &'static str = ["starred", "inbox", "running", "hibernating", "archived"].into_iter().find(|k| *k == section).ok_or_else(|| format!("section must be one of starred, inbox, running, hibernating, archived, not {section:?}"))?;
             app.update(cx, |t, cx| {
                 if name == "expand" {
                     t.folded.remove(key);
@@ -4585,8 +5282,11 @@ pub(crate) fn automation(
                 app.update(cx, |t, cx| t.hibernate_when(id.clone(), said, window, cx));
             } else {
                 let seconds = cmd["seconds"].as_f64().unwrap_or(3600.);
+                let or_empty = cmd["orEmptyInbox"].as_bool().unwrap_or(false);
                 let until = now_ms() + (seconds * 1000.) as i64;
-                app.update(cx, |t, cx| t.snooze_row(id.clone(), until, window, cx));
+                app.update(cx, |t, cx| {
+                    t.snooze_row(id.clone(), until, or_empty, window, cx)
+                });
             }
             Ok(json!(format!("ok {id}")))
         }
@@ -4718,6 +5418,21 @@ pub(crate) fn automation(
                                 break;
                             }
                         }
+                        // Sideways: a tick past the right of the review
+                        // strip beside the thread.
+                        if found.is_empty() {
+                            if let Some(strip) = app.read(cx).review_pane_strip(cx) {
+                                let pane = strip.bounds();
+                                if bounds.center().y >= pane.top()
+                                    && bounds.center().y <= pane.bottom()
+                                    && crate::settings_window::scroll_to_x(&strip, bounds)
+                                {
+                                    window.refresh();
+                                    window.render_frame(cx);
+                                    found = shown(window);
+                                }
+                            }
+                        }
                     }
                 }
             }
@@ -4820,11 +5535,16 @@ pub(crate) fn automation(
                         .iter()
                         .find(|r| r.title == title)
                         .ok_or_else(|| format!("no row {title}"))?;
+                    // `trailing`: the line's button at its right end instead
+                    // (the Hibernate presets' "Or if inbox empties").
+                    let action = if cmd["trailing"].as_bool() == Some(true) {
+                        row.trailing.as_ref().map(|(_, _, a)| a.clone())
+                    } else {
+                        row.action.clone()
+                    };
                     (
                         m.thread.clone(),
-                        row.action
-                            .clone()
-                            .ok_or_else(|| format!("{title} has no action"))?,
+                        action.ok_or_else(|| format!("{title} has no action"))?,
                     )
                 };
                 app.update(cx, |t, cx| t.run_menu_action(thread, action, window, cx));

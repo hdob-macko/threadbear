@@ -3,6 +3,9 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
 import { coordinatorMethods, Coordinators, runMove, type CoordinatorView } from '../../src/coordinators.ts';
+import { ProjectTaskStore } from '../../src/project-tasks-store.ts';
+import { taskRouter } from '../../src/handover.ts';
+import { moveBoards } from '../../src/coordinator-board-move.ts';
 import { acpCoordinatorTool, coordinatorTool, HELPER_THREADBEAR_TOOLS } from '../../src/coordinator-policy.ts';
 import { Projects } from '../../src/projects.ts';
 import { FakeClock } from '../../src/clock.ts';
@@ -15,7 +18,7 @@ import { makePng } from '../helpers/png.ts';
 import { CallerGate } from '../../src/rpc-gate.ts';
 import type { Account, PermissionMode, Schedule, ThreadSummary } from '../../src/protocol.ts';
 import type { Settings } from '../../src/settings.ts';
-import { buildThreadbearTools, type ProjectControl } from '../../src/threadbear-mcp.ts';
+import { buildThreadbearTools, taskLines, type ProjectControl } from '../../src/threadbear-mcp.ts';
 import { CARRY_ON_HELPER_RESTART, CARRY_ON_RESTART } from '../../src/runner/carry-on.ts';
 import { SessionNotFoundError } from '../../src/adapters/types.ts';
 import { AcpMcpServer } from '../../src/adapters/acp/mcp-http.ts';
@@ -36,13 +39,13 @@ function allAccounts(): Account[] {
   return [...withCodex(), ANTIGRAVITY_ACCOUNT];
 }
 
-function setup(home = tmpDir(), enabled = () => true) {
+function setup(home = tmpDir(), enabled = () => true, extra: Partial<ConstructorParameters<typeof Coordinators>[0]> = {}) {
   const projects = new Projects({ home, clock: new FakeClock(), log: nullLogger });
   const claude = new FakeAdapter();
   const codex = new FakeAdapter('codex', { wakesAfterTasks: false, archives: true });
   const antigravity = new FakeAdapter('antigravity', { wakesAfterTasks: false });
   const h = makeHarness(home, {}, { projects, accounts: new FakeAccounts(allAccounts()), adapters: { claude, codex, antigravity } });
-  const c = new Coordinators({ home, host: h.runner, projects, clock: h.clock, enabled, log: nullLogger });
+  const c = new Coordinators({ home, host: h.runner, projects, clock: h.clock, enabled, log: nullLogger, ...extra });
   h.runner.coordinators = c;
   projects.start(h.runner);
   c.start();
@@ -248,8 +251,7 @@ test('a coordinator with a helper still working reads as busy, not hibernating f
   assert.equal(c.helpersWorking(coordinator.threadId), 0);
   endsDone(antigravity.sessions.filter((s) => s.opts.threadId === coordinator.threadId).at(-1)!);
   await tick();
-  assert.equal(h.runner.get(coordinator.threadId).waitState, 'done', 'active coordinator stays awake even once idle with a schedule');
-  assert.equal(said(), 0, 'active coordinator never posts a Moved to Hibernating note');
+  assert.equal(h.runner.get(coordinator.threadId).waitState, 'scheduled', 'quiet coordinator rests in Hibernating once its helper finishes and a schedule is booked');
   assert.equal(c.helpersWorking(started.helperId), 0, 'only a coordinator thread counts helpers');
   c.stop();
 });
@@ -1092,6 +1094,199 @@ test('a coordinator cannot update another project or a running helper with highe
   c.stop();
 });
 
+// Daybreak finding 223 (2 Dec 2026): resuming a helper whose run had
+// ended skipped the check a running one gets, and sent the brief with no
+// ceiling, so with the coordinator tool on Always allow an Ask or Auto
+// coordinator could set a Full helper working on its words.
+async function endedHelper(end: 'completed' | 'failed' | 'interrupted' | 'stopped', coordMode?: PermissionMode) {
+  const s = await workingHelper(coordMode);
+  s.helperSession.result(end === 'stopped' ? 'completed' : end);
+  await tick();
+  const row = (s.c as unknown as { rows: Map<string, { tasks: { run?: { status: string } }[] }> }).rows.get(s.project.id)!;
+  if (end === 'stopped') row.tasks[0]!.run!.status = 'stopped';
+  assert.equal(s.c.get(s.project.id).tasks[0]!.run?.status, end);
+  // The coordinator tool as it runs once the tool is on Always allow: no card.
+  const tool = buildThreadbearTools(s.h.runner, s.coordinator.threadId, () => s.h.clock.now(), undefined, projectControl(s.projects), undefined, { coordinators: () => s.c })
+    .find((entry) => entry.name === 'coordinator') as unknown as { handler: (p: Record<string, unknown>) => Promise<{ content: { text: string }[]; isError?: boolean }> };
+  const toHelper = () => s.claude.sessions.filter((x) => x.opts.threadId === s.started.helperId).flatMap((x) => x.sent);
+  return { ...s, tool, toHelper };
+}
+
+for (const coordMode of ['ask', 'auto'] as const) {
+  for (const end of ['completed', 'failed', 'interrupted', 'stopped'] as const) {
+    test(`finding 223: an ${coordMode} coordinator can't resume a ${end} helper with Full access, and nothing is queued`, async () => {
+      const s = await endedHelper(end);
+      s.h.runner.update({ threadId: s.started.helperId, permissionMode: 'full' });
+      s.h.runner.update({ threadId: s.coordinator.threadId, permissionMode: coordMode });
+      const sentBefore = s.toHelper().length;
+      const runBefore = s.c.get(s.project.id).tasks[0]!.run!;
+      const r = await s.tool.handler({ action: 'resumeHelper', helperId: s.started.helperId, brief: 'Push the release.' });
+      assert.equal(r.isError, true, r.content[0]!.text);
+      assert.match(r.content[0]!.text, /more access than its coordinator/);
+      await tick();
+      assert.equal(s.toHelper().length, sentBefore);
+      assert.equal(s.h.runner.threads.get(s.started.helperId)!.rec.queue.length, 0);
+      assert.equal(s.h.runner.threads.get(s.started.helperId)!.rt.turn, undefined);
+      const run = s.c.get(s.project.id).tasks[0]!.run!;
+      assert.equal(run.id, runBefore.id, 'the run is left as it was');
+      assert.equal(run.status, end);
+      // Model changes wait for the same check.
+      assert.throws(() => s.c.resumeHelper(s.project.id, { helperId: s.started.helperId, brief: 'Push it', model: 'sonnet' }), /more access/);
+      assert.notEqual(s.h.runner.get(s.started.helperId).model, 'sonnet');
+      s.c.stop();
+    });
+  }
+}
+
+test('finding 223: a resumed helper brief keeps its coordinator\'s ceiling and run, and is held if the helper is raised before it reads it', async () => {
+  const s = await endedHelper('completed', 'ask');
+  const helper = s.h.runner.threads.get(s.started.helperId)!;
+  helper.rt.holds = new Set(['setup']);
+  const sentBefore = s.toHelper().length;
+  s.c.resumeHelper(s.project.id, { helperId: s.started.helperId, brief: 'Push the release.' });
+  const run = s.c.get(s.project.id).tasks[0]!.run!;
+  const queued = s.h.store.load(s.started.helperId)!.queue;
+  assert.equal(queued.length, 1);
+  assert.equal(queued[0]!.ceiling, 'ask');
+  assert.equal(queued[0]!.helperRunId, run.id);
+  const saved = JSON.parse(fs.readFileSync(path.join(s.home, 'coordinators.json'), 'utf8')) as { tasks: { run?: { ceiling?: string } }[] }[];
+  assert.equal(saved[0]!.tasks[0]!.run?.ceiling, 'ask');
+  // Not raised while the run is on, and held back if raised another way.
+  assert.throws(() => s.h.runner.update({ threadId: s.started.helperId, permissionMode: 'full' }), /after its task is done/);
+  helper.rec.permissionMode = 'full';
+  helper.rt.holds.clear();
+  s.h.runner.kickQueue(helper);
+  await tick();
+  assert.equal(s.toHelper().length, sentBefore, 'never reached the Full helper');
+  const after = s.c.get(s.project.id).tasks[0]!;
+  assert.equal(after.run?.status, 'interrupted');
+  assert.equal(after.state, 'blocked');
+  // Behind the coordinator's turn on the first result, or in it.
+  const told = [...s.claude.sessions.filter((x) => x.opts.threadId === s.coordinator.threadId).flatMap((x) => x.sent), ...s.h.runner.threads.get(s.coordinator.threadId)!.rec.queue].map((m) => m.text);
+  assert.ok(told.some((t) => /permissions rose before it received one of your updates/.test(t)));
+  s.c.stop();
+});
+
+for (const [coordMode, helperMode] of [['ask', 'ask'], ['auto', 'ask'], ['auto', 'auto'], ['full', 'auto'], ['full', 'full']] as const) {
+  test(`finding 223: a ${coordMode} coordinator still resumes its ended ${helperMode} helper, held to its own access`, async () => {
+    const s = await endedHelper('completed');
+    s.h.runner.update({ threadId: s.coordinator.threadId, permissionMode: coordMode });
+    s.h.runner.update({ threadId: s.started.helperId, permissionMode: helperMode });
+    const r = await s.tool.handler({ action: 'resumeHelper', helperId: s.started.helperId, brief: 'Second pass.' });
+    assert.notEqual(r.isError, true, r.content[0]!.text);
+    await tick();
+    assert.match(s.toHelper().at(-1)?.text ?? '', /Second pass/);
+    const run = s.c.get(s.project.id).tasks[0]!.run!;
+    assert.equal(run.status, 'running');
+    const turn = s.h.runner.threads.get(s.started.helperId)!.rt.turn!;
+    assert.equal(turn.ceilings?.get(turn.turnId), coordMode);
+    assert.equal(turn.helperRunId, run.id);
+    s.c.stop();
+  });
+}
+
+test('finding 223: starting, resuming and updating a helper refuse a higher one alike, and a new helper\'s brief carries the ceiling', async () => {
+  const s = await workingHelper('auto');
+  const turn = s.h.runner.threads.get(s.started.helperId)!.rt.turn!;
+  assert.equal(turn.ceilings?.get(turn.turnId), 'auto');
+  assert.equal(turn.helperRunId, s.c.get(s.project.id).tasks[0]!.run!.id);
+  assert.equal(s.c.get(s.project.id).tasks[0]!.run!.ceiling, 'auto');
+  s.h.runner.update({ threadId: s.coordinator.threadId, permissionMode: 'ask' });
+  const refusal = (): string => {
+    try {
+      s.c.resumeHelper(s.project.id, { helperId: s.started.helperId, brief: 'More' });
+      return '';
+    } catch (e) {
+      return (e as Error).message;
+    }
+  };
+  const running = refusal();
+  s.helperSession.result('completed');
+  await tick();
+  const ended = refusal();
+  assert.ok(running && ended);
+  assert.equal(running, ended, 'the same check on both branches');
+  s.c.stop();
+});
+
+test('finding 223: a restart carries a helper on under its brief\'s ceiling, and not at all if it was raised above it', async () => {
+  for (const raise of [false, true]) {
+    const { c, h, project, home, started } = await workingHelper('ask');
+    await c.handover();
+    const fresh = recoverFresh(h, home, (host) => {
+      if (raise) host.update({ threadId: started.helperId, permissionMode: 'full' });
+    });
+    await tick();
+    const run = fresh.c.get(project.id).tasks[0].run!;
+    const helperSessions = fresh.adapter.sessions.filter((x) => x.opts.threadId === started.helperId);
+    if (raise) {
+      assert.equal(run.status, 'interrupted');
+      assert.match(run.summary ?? '', /higher than its coordinator had/);
+      assert.equal(helperSessions.length, 0);
+    } else {
+      assert.equal(run.status, 'running');
+      const turn = fresh.host.threads.get(started.helperId)!.rt.turn!;
+      assert.equal(turn.ceilings?.get(turn.turnId), 'ask');
+      assert.equal(turn.helperRunId, run.id);
+    }
+    fresh.c.stop();
+  }
+});
+
+for (const how of ['the network', 'a login with room'] as const) test(`finding 223 review: a helper carried on after ${how} keeps its brief's ceiling and can't be raised meanwhile`, async () => {
+  const { c, h, project, started, helperSession } = await workingHelper('ask');
+  helperSession.result('failed', undefined, 'fetch failed', { errorKind: 'network' });
+  await tick();
+  const helper = h.runner.threads.get(started.helperId)!;
+  assert.ok(helper.rec.waitingForNetwork);
+  assert.equal(c.get(project.id).tasks[0]!.run?.status, 'running');
+  assert.throws(() => h.runner.update({ threadId: started.helperId, permissionMode: 'full' }), /after its task is done/);
+  if (how === 'the network') h.runner.endNetWait(helper);
+  else {
+    delete helper.rec.waitingForNetwork;
+    h.runner.carryOn(helper, 'The login has room again. Carry on.');
+  }
+  await tick();
+  const turn = helper.rt.turn!;
+  assert.equal(turn.ceilings?.get(turn.turnId), 'ask');
+  assert.equal(turn.helperRunId, c.get(project.id).tasks[0]!.run!.id);
+  c.stop();
+});
+
+test('finding 223 review: a helper run from before runs kept a ceiling goes by its coordinator\'s mode after a restart', async () => {
+  const { c, h, project, home, started } = await workingHelper('ask');
+  await c.handover();
+  editRegistry(home, (rows) => {
+    for (const row of rows) for (const task of row.tasks) if (task.run) delete task.run.ceiling;
+  });
+  const fresh = recoverFresh(h, home, (host) => {
+    host.threads.get(started.helperId)!.rec.permissionMode = 'full';
+  });
+  await tick();
+  const run = fresh.c.get(project.id).tasks[0].run!;
+  assert.equal(run.status, 'interrupted');
+  assert.match(run.summary ?? '', /higher than its coordinator had/);
+  assert.equal(fresh.adapter.sessions.filter((x) => x.opts.threadId === started.helperId).length, 0);
+  fresh.c.stop();
+});
+
+test('finding 223 review: a helper run whose brief and update are both held back as they leave the queue still ends', async () => {
+  const s = await endedHelper('completed', 'ask');
+  const helper = s.h.runner.threads.get(s.started.helperId)!;
+  helper.rt.holds = new Set(['setup']);
+  s.c.resumeHelper(s.project.id, { helperId: s.started.helperId, brief: 'Push the release.' });
+  s.c.resumeHelper(s.project.id, { helperId: s.started.helperId, brief: 'And tag it.' });
+  const runId = s.c.get(s.project.id).tasks[0]!.run!.id;
+  assert.equal(helper.rec.queue.filter((q) => q.helperRunId === runId).length, 2);
+  helper.rec.permissionMode = 'full';
+  helper.rt.holds.clear();
+  s.h.runner.kickQueue(helper);
+  await tick();
+  assert.ok(!s.toHelper().some((m) => /Push the release|And tag it/.test(m.text)));
+  assert.equal(s.c.get(s.project.id).tasks[0]!.run?.status, 'interrupted');
+  s.c.stop();
+});
+
 test('a queued update for a working helper survives the runner handover', async () => {
   const { c, h, project, home, started, helperSession } = await workingHelper();
   const helper = h.runner.threads.get(started.helperId)!;
@@ -1113,9 +1308,13 @@ test('a queued helper update cannot run with permissions raised after it was acc
   assert.equal(helperSession.sent.length, 1, 'the runner queues restricted text instead of letting the adapter hold it');
   const helper = h.runner.threads.get(started.helperId)!;
   helper.rt.holds = new Set(['setup']);
-  h.runner.update({ threadId: started.helperId, permissionMode: 'full' });
+  // Not while its turn works on the Ask coordinator's brief (finding 223).
+  assert.throws(() => h.runner.update({ threadId: started.helperId, permissionMode: 'full' }), /after its task is done/);
   helperSession.result('completed');
   await tick();
+  // Nor while the run waits on its queue; raised another way, the queue holds it back.
+  assert.throws(() => h.runner.update({ threadId: started.helperId, permissionMode: 'full' }), /after its task is done/);
+  helper.rec.permissionMode = 'full';
   assert.equal(c.get(project.id).tasks[0]!.run?.status, 'running', 'a delayed queue drain still owes a result');
   helper.rt.holds.clear();
   h.runner.kickQueue(helper);
@@ -1135,7 +1334,7 @@ test('a helper turn reading a restricted update holds its ceiling until it ends'
   helperSession.result('completed');
   await tick();
   assert.match(helperSession.sent.at(-1)?.text ?? '', /Review the staging change/);
-  assert.throws(() => h.runner.update({ threadId: started.helperId, permissionMode: 'full' }), /after the turn finishes/);
+  assert.throws(() => h.runner.update({ threadId: started.helperId, permissionMode: 'full' }), /after its task is done/);
   assert.equal(h.runner.get(started.helperId).permissionMode, 'ask');
   helperSession.result('completed');
   await tick();
@@ -1584,11 +1783,12 @@ test('coordinator and helper restrictions apply to thread-owned RPC, MCP tool li
     assert.throws(() => gate.check(tid, 'projects.update', { projectId: project.id, state: 'Working' }), /cannot/);
   }
 
-  // Coordinator boundary checks project ownership.
+  // Coordinator boundary checks project ownership and permits create_thread / schedule tools while still blocking destructive thread tools.
   const coordBoundary = c.session(coordinator.threadId)!;
   assert.equal(coordBoundary.checkTool({ name: 'mcp__threadbear__update_project', input: { project: project.id } }), undefined);
   assert.match(coordBoundary.checkTool({ name: 'mcp__threadbear__update_project', input: { project: 'another-project' } })!, /own project/);
-  assert.match(coordBoundary.checkTool({ name: 'mcp__threadbear__create_thread', input: {} })!, /not available/);
+  assert.equal(coordBoundary.checkTool({ name: 'mcp__threadbear__create_thread', input: {} }), undefined);
+  assert.match(coordBoundary.checkTool({ name: 'mcp__threadbear__delete_thread', input: {} })!, /not available/);
   assert.equal(coordBoundary.checkTool({ name: 'mcp__threadbear__add_button', input: { title: 'Tidy contacts', start: { text: 'Brief' } } }), undefined);
 
   // Helper boundary only permits read-only Threadbear tools.
@@ -1608,7 +1808,7 @@ test('coordinator and helper restrictions apply to thread-owned RPC, MCP tool li
   assert.ok(coordTools.includes('coordinator'));
   assert.ok(coordTools.includes('end_turn'));
   assert.ok(coordTools.includes('update_project'));
-  assert.equal(coordTools.includes('create_thread'), false);
+  assert.ok(coordTools.includes('create_thread'), 'quiet sweeper coordinators delegate via create_thread');
   assert.equal(coordTools.includes('delete_thread'), false);
   assert.ok(coordTools.includes('add_button'), 'side jobs are offered as a button only Mike can press');
   const buttonTool = buildThreadbearTools(h.runner, coordinator.threadId, () => h.clock.now(), undefined, pc, undefined, { coordinators: () => c }).find((t) => t.name === 'add_button') as unknown as { handler: (p: Record<string, unknown>, extra: unknown) => Promise<{ content: { text: string }[]; isError?: boolean }> };
@@ -1686,7 +1886,7 @@ test('a coordinator project edit compares its source fields on the owning write,
   c.stop();
 });
 
-test('a user timer earlier than a pending event batch takes precedence and delivers the pending events together', async () => {
+test('unrelated project threads do not wake the coordinator, while wakeAt delivers scheduled sweeps on time', async () => {
   const { c, h, project, claude } = setup();
   const { coordinator } = c.create({ projectId: project.id, accountId: 'claude-3' });
   await tick();
@@ -1694,12 +1894,13 @@ test('a user timer earlier than a pending event batch takes precedence and deliv
   await tick();
   claude.sessions.find((s) => s.opts.threadId === other.id)!.result('completed');
   await tick();
-  assert.equal(c.forThread(coordinator.threadId)!.events.length, 1);
+  assert.equal(c.forThread(coordinator.threadId)!.events.length, 0, 'unrelated project thread does not queue background wake');
+  assert.equal(c.forThread(coordinator.threadId)!.reports?.length ?? 0, 0);
   c.update(project.id, { wakeAt: new Date(h.clock.now() + 60_000).toISOString() });
   h.clock.advance(60_000);
   await tick();
   const rec = h.runner.threadRecords().find((r) => r.id === coordinator.threadId)!;
-  assert.ok(rec.queue.some((q) => q.text.includes('check you scheduled is due') && q.text.includes('Check stock')));
+  assert.ok(rec.queue.some((q) => q.text.includes('check you scheduled is due')));
   assert.equal(c.forThread(coordinator.threadId)!.events.length, 0);
   c.stop();
 });
@@ -1710,88 +1911,137 @@ function finishProjectTurn(session: FakeAdapter['last'], input: Record<string, u
   session.result(outcome);
 }
 
-test('a project thread waiting on its workflow reports the result after the workflow ends', async () => {
+test('a spawned thread waiting on its workflow reports the result to its coordinator after the workflow ends', async () => {
   const { c, h, claude, project } = setup();
   const { coordinator } = c.create({ projectId: project.id, accountId: 'claude-3' });
   await tick();
-  const other = h.runner.create({ text: 'Check stock', accountId: 'claude-3', projectIds: [project.id] }).thread;
+  const spawned = h.runner.create({
+    text: 'Check stock',
+    accountId: 'claude-3',
+    projectIds: [project.id],
+    startedBy: { kind: 'thread', label: 'Coordinator', threadId: coordinator.threadId },
+  }).thread;
   await tick();
   const session = claude.last;
   const row = c.forThread(coordinator.threadId)!;
   // Watch a named run. The fake clock never reaches the external lookup.
   finishProjectTurn(session, { needs: 'nothing', waitForRuns: ['https://github.com/shop/stock/actions/runs/42'] });
-  assert.equal(h.runner.get(other.id).awaitingRuns, true);
-  assert.equal(row.events.length, 0, 'an accepted live wait is progress');
-  assert.ok(h.events(other.id).some((event) => event.type === 'turn.completed' && event.outcome === 'completed'));
+  assert.equal(h.runner.get(spawned.id).awaitingRuns, true);
+  assert.equal(row.reports?.length ?? 0, 0, 'an accepted live wait is progress');
+  assert.ok(h.events(spawned.id).some((event) => event.type === 'turn.completed' && event.outcome === 'completed'));
 
-  const state = h.runner.mustGet(other.id);
+  const state = h.runner.mustGet(spawned.id);
   state.rec.ciRuns!.watches[0]!.done = true;
   h.runner.settleRunsWait(state);
   await tick();
-  assert.equal(h.runner.get(other.id).awaitingRuns, undefined);
+  assert.equal(h.runner.get(spawned.id).awaitingRuns, undefined);
   claude.last.text('result', 'The workflow finished and the stock count is up to date.');
-  claude.last.result();
-  assert.equal(row.events.length, 1);
-  assert.match(row.events[0]!.text, /stock count is up to date/);
+  finishProjectTurn(claude.last, { needs: 'nothing' });
+  await tick();
+  assert.equal(row.reports?.length, 1);
+  assert.match(row.reports![0]!.text, /stock count is up to date/);
   c.stop();
 });
 
-test('a settled or refused project wait and an explicit ask still report to the coordinator', async () => {
+test('a spawned thread reports when finished or failed, and stays quiet on the coordinator when waiting on the user in Inbox', async () => {
   const { c, h, claude, project } = setup();
   const { coordinator } = c.create({ projectId: project.id, accountId: 'claude-3' });
   await tick();
   const child = h.runner.create({ text: 'Inspect stock', accountId: 'claude-3' }).thread;
   await tick();
   const childSession = claude.last;
-  const other = h.runner.create({ text: 'Check stock', accountId: 'claude-3', projectIds: [project.id] }).thread;
+  const spawned = h.runner.create({
+    text: 'Check stock',
+    accountId: 'claude-3',
+    projectIds: [project.id],
+    startedBy: { kind: 'thread', label: 'Coordinator', threadId: coordinator.threadId },
+  }).thread;
   await tick();
-  const session = () => claude.sessions.findLast((candidate) => candidate.opts.threadId === other.id)!;
+  const session = () => claude.sessions.findLast((candidate) => candidate.opts.threadId === spawned.id)!;
   const row = c.forThread(coordinator.threadId)!;
   finishProjectTurn(session(), { needs: 'nothing', waitFor: [child.id] });
-  assert.equal(h.runner.get(other.id).waitingOn?.[0]?.threadId, child.id);
-  assert.equal(row.events.length, 0);
+  assert.equal(h.runner.get(spawned.id).waitingOn?.[0]?.threadId, child.id);
+  assert.equal(row.reports?.length ?? 0, 0);
 
   finishProjectTurn(childSession, { needs: 'nothing' });
   await tick();
-  assert.equal(h.runner.get(other.id).waitingOn, undefined);
-  // An already-finished thread wakes this one immediately; it was never
-  // left waiting. A request for its own runs also has nothing to wait on.
+  assert.equal(h.runner.get(spawned.id).waitingOn, undefined);
+  // An already-finished thread or empty waitForRuns immediately wakes this thread
+  // for a follow-up turn, so completion waits until the thread actually settles idle.
   finishProjectTurn(session(), { needs: 'nothing', waitFor: [child.id] });
-  assert.equal(row.events.length, 1);
+  assert.equal(row.reports?.length ?? 0, 0);
   await tick();
   finishProjectTurn(session(), { needs: 'nothing', waitForRuns: true });
-  assert.equal(h.runner.get(other.id).awaitingRuns, undefined);
-  assert.equal(row.events.length, 2);
+  assert.equal(h.runner.get(spawned.id).awaitingRuns, undefined);
+  assert.equal(row.reports?.length ?? 0, 0);
   await tick();
   finishProjectTurn(session(), { needs: 'nothing', waitForRuns: true }, 'completed', false);
-  assert.equal(row.events.length, 3);
+  await tick();
+  finishProjectTurn(session(), { needs: 'nothing' });
+  assert.equal(row.reports?.length, 1);
 
-  const asking = h.runner.create({ text: 'Plan the next stock count', accountId: 'claude-3', projectIds: [project.id] }).thread;
+  // A spawned thread asking the user stays in Mike's Inbox and does NOT wake the coordinator.
+  const asking = h.runner.create({
+    text: 'Plan the next stock count',
+    accountId: 'claude-3',
+    projectIds: [project.id],
+    startedBy: { kind: 'thread', label: 'Coordinator', threadId: coordinator.threadId },
+  }).thread;
   await tick();
   finishProjectTurn(claude.last, { needs: 'you', asks: [{ question: 'Update the stock list?' }], waitForRuns: true });
-  assert.equal(row.events.length, 4);
+  assert.equal(row.reports?.length, 1, 'user-facing ask in spawned thread stays in Inbox without waking coordinator');
   assert.equal(h.runner.get(asking.id).asks?.length, 1);
 
-  h.runner.create({ text: 'Rerun stock count', accountId: 'claude-3', projectIds: [project.id] });
+  h.runner.create({
+    text: 'Rerun stock count',
+    accountId: 'claude-3',
+    projectIds: [project.id],
+    startedBy: { kind: 'thread', label: 'Coordinator', threadId: coordinator.threadId },
+  });
   await tick();
   finishProjectTurn(claude.last, { needs: 'nothing', waitFor: [child.id] }, 'failed');
-  assert.equal(row.events.length, 5);
-  assert.match(row.events[4]!.text, /"outcome":"failed"/);
+  assert.equal(row.reports?.length, 2);
+  assert.match(row.reports![1]!.text, /"outcome":"failed"/);
   c.stop();
 });
 
-test('an empty project wait still reports when an automatic review takes over', async () => {
+test('a spawned thread\'s report that runs after a handover leaves the registry to the next runner', async () => {
+  const { c, h, project, home } = setup();
+  const { coordinator } = c.create({ projectId: project.id, accountId: 'claude-3' });
+  await tick();
+  const spawned = h.runner.create({
+    text: 'Check stock',
+    accountId: 'claude-3',
+    projectIds: [project.id],
+    startedBy: { kind: 'thread', label: 'Coordinator', threadId: coordinator.threadId },
+  }).thread;
+  await tick();
+  await c.handover();
+  const file = path.join(home, 'coordinators.json');
+  const before = fs.readFileSync(file, 'utf8');
+  // A report its turn kept for the wake grace, run once that ends: on the
+  // draining runner, after the next one may have loaded the registry.
+  (c as unknown as { spawnedTurnFinished: (t: unknown, turnId: string, outcome: string, needs?: string) => void }).spawnedTurnFinished(h.runner.get(spawned.id), 't-late', 'completed', 'nothing');
+  assert.equal(fs.readFileSync(file, 'utf8'), before, 'the draining runner wrote nothing');
+});
+
+test('a spawned thread waiting on an automatic review holds its coordinator report until the review finishes', async () => {
   const { c, h, claude, project } = setup();
   const { coordinator } = c.create({ projectId: project.id, accountId: 'claude-3' });
   await tick();
   const review = h.runner.create({ text: 'Review stock changes', accountId: 'claude-3' }).thread;
-  const other = h.runner.create({ text: 'Update the stock list', accountId: 'claude-3', projectIds: [project.id] }).thread;
+  const spawned = h.runner.create({
+    text: 'Update the stock list',
+    accountId: 'claude-3',
+    projectIds: [project.id],
+    startedBy: { kind: 'thread', label: 'Coordinator', threadId: coordinator.threadId },
+  }).thread;
   await tick();
-  h.runner.startLabReview = (st) => st.rec.id === other.id ? [review.id] : undefined;
-  const session = claude.sessions.find((candidate) => candidate.opts.threadId === other.id)!;
+  h.runner.startLabReview = (st) => st.rec.id === spawned.id ? [review.id] : undefined;
+  const session = claude.sessions.find((candidate) => candidate.opts.threadId === spawned.id)!;
   finishProjectTurn(session, { needs: 'nothing', waitFor: [] });
-  assert.equal(h.runner.get(other.id).waitingOn?.[0]?.threadId, review.id);
-  assert.equal(c.forThread(coordinator.threadId)!.events.length, 1);
+  assert.equal(h.runner.get(spawned.id).waitingOn?.[0]?.threadId, review.id);
+  assert.equal(c.forThread(coordinator.threadId)!.reports?.length ?? 0, 0, 'still waiting on automatic review');
   c.stop();
 });
 
@@ -2166,7 +2416,7 @@ test('clearing a coordinator conversation does not immediately compact its old c
   c.stop();
 });
 
-test('a turn finishing on a draining runner’s thread reaches the coordinator through the peer’s summary (THREADBEAR-2R)', async () => {
+test('a turn finishing on a draining runner’s spawned thread reaches the coordinator through the peer’s summary (THREADBEAR-2R)', async () => {
   const home = tmpDir();
   const projects = new Projects({ home, clock: new FakeClock(), log: nullLogger });
   const h = makeHarness(home, {}, { projects, accounts: new FakeAccounts(allAccounts()) });
@@ -2178,18 +2428,56 @@ test('a turn finishing on a draining runner’s thread reaches the coordinator t
   const project = projects.create({ title: 'Pantry', goals: 'Keep food fresh', by: 'mike' });
   const { coordinator } = c.create({ projectId: project.id, accountId: 'claude-3' });
   await tick();
-  peerThreads.set('peer-thread', { id: 'peer-thread', title: 'Check stock', preview: 'Two tins left', projects: [{ id: project.id, title: 'Pantry' }] } as ThreadSummary);
-  const forward = (threadId: string, turnId: string, projectWaitPending?: true) => h.runner.publish({ method: 'thread.event', params: { threadId, seq: 1, event: { type: 'turn.completed', turnId, outcome: 'completed' } }, projectWaitPending } as never);
+  peerThreads.set('peer-thread', {
+    id: 'peer-thread',
+    title: 'Check stock',
+    preview: 'Two tins left',
+    permissionMode: 'full',
+    projects: [{ id: project.id, title: 'Pantry' }],
+    startedBy: { kind: 'thread', label: 'Coordinator', threadId: coordinator.threadId },
+  } as ThreadSummary);
+  const forward = (threadId: string, turnId: string, projectWaitPending?: true) => h.runner.publish({ method: 'thread.event', params: { threadId, seq: 1, event: { type: 'turn.completed', turnId, outcome: 'completed', needs: 'nothing' } }, projectWaitPending } as never);
   assert.doesNotThrow(() => forward('peer-thread', 't1'));
   assert.doesNotThrow(() => forward('unknown-thread', 't2'));
-  const events = c.forThread(coordinator.threadId)!.events;
-  assert.equal(events.length, 1);
-  assert.match(events[0]!.text, /Check stock/);
+  const row = c.forThread(coordinator.threadId)!;
+  assert.equal(row.reports?.length, 1);
+  assert.match(row.reports![0]!.text, /Check stock/);
   forward('peer-thread', 't3', true);
-  assert.equal(events.length, 1, 'the transcript still gets the event before the wait settles');
+  assert.equal(row.reports?.length, 1, 'the transcript still gets the event before the wait settles');
   c.reportPeerTurn(peerThreads.get('peer-thread')!, 't3');
   c.reportPeerTurn(peerThreads.get('peer-thread')!, 't3');
-  assert.deepEqual(events.map((event) => event.key), ['peer-thread:t1', 'peer-thread:t3']);
+  assert.equal(row.reports?.length, 2);
+  assert.deepEqual(row.seen, ['peer-thread:t1', 'peer-thread:t3']);
+  assert.equal(row.reports![1]!.outside, undefined);
+  // One an email holds back there holds the coordinator back too, by its summary.
+  peerThreads.set('peer-thread', { ...peerThreads.get('peer-thread')!, outside: { source: 'email', since: '2026-12-03T04:00:00Z' } });
+  c.reportPeerTurn(peerThreads.get('peer-thread')!, 't4');
+  assert.equal(row.reports?.at(-1)?.outside, 'email');
+  c.stop();
+});
+
+test("adding a Claude coordinator on agy whose Claude and GPT group is out says when that group is back", () => {
+  const home = tmpDir();
+  const projects = new Projects({ home, clock: new FakeClock(), log: nullLogger });
+  const clock = new FakeClock();
+  const at = (h: number) => new Date(clock.now() + h * 3600_000).toISOString();
+  const agy: Account = {
+    id: 'antigravity-main', provider: 'antigravity', title: 'Gemini', configDir: '/tmp/agy', defaultModel: 'gemini-4-neon',
+    models: [{ id: 'gemini-4-neon', model: 'gemini-4-neon', title: 'Gemini 4 Neon' }, { id: 'claude-sonnet-5-5', model: 'claude-sonnet-5-5', title: 'Sonnet 5.5' }],
+    usage: { readAt: at(0), source: 'live', windows: [
+      { kind: 'weekly', title: 'Weekly', remainingPercent: 80, resetsAt: at(120) },
+      { kind: 'five_hour', title: '5-hour', remainingPercent: 80, resetsAt: at(4) },
+      { kind: 'weekly_model', title: 'Weekly Claude and GPT', remainingPercent: 100, resetsAt: at(144) },
+      { kind: 'other', title: '5-hour Claude and GPT', remainingPercent: 0, resetsAt: at(2) },
+    ] },
+  };
+  const h = makeHarness(home, { pools: [{ id: 'agy', title: 'Gemini', accountIds: ['antigravity-main'] }] }, { projects, accounts: new FakeAccounts([agy]), adapters: { antigravity: new FakeAdapter('antigravity') }, clock });
+  const c = new Coordinators({ home, host: h.runner, projects, clock: h.clock, enabled: () => true, log: nullLogger });
+  h.runner.coordinators = c;
+  projects.start(h.runner);
+  c.start();
+  const project = projects.create({ title: 'Pantry', goals: 'Keep food fresh', by: 'mike' });
+  assert.throws(() => c.create({ projectId: project.id, poolId: 'agy', model: 'claude-sonnet-5-5' }), /has room until/);
   c.stop();
 });
 
@@ -2543,9 +2831,9 @@ test('coordinator refusals say what to use instead, and the ids it is given work
   assert.match(bash, /send_message/);
   assert.match(bash, /startHelper/);
   assert.match(acpCoordinatorTool({ role: 'coordinator', kind: 'execute', name: 'run_command' }).reason!, /read and search tools/);
-  assert.match(coordinatorTool('mcp__threadbear__update_schedule', {}, false).reason!, /send_message/);
+  assert.match(coordinatorTool('mcp__threadbear__update_thread', {}, false).reason!, /send_message/);
   const boundary = c.session(coordinator.threadId)!;
-  assert.match(boundary.checkTool({ name: 'mcp__threadbear__update_schedule', input: {} })!, /it has .*update_project/);
+  assert.match(boundary.checkTool({ name: 'mcp__threadbear__update_thread', input: {} })!, /it has .*update_project/);
 
   // update_project with no project: told which to pass.
   assert.match(boundary.checkTool({ name: 'mcp__threadbear__update_project', input: {} })!, new RegExp(`project: "${project.id}"`));
@@ -3553,8 +3841,8 @@ test('postponing to a date at or before local 9 a.m. leaves the board and wake q
   assert.deepEqual(c.forThread(threadId)!.events, queuedAtNine);
 });
 
-test('the legacy card Not now reply postpones the decision and its date survives a restart', async (t) => {
-  const { c, h, project, claude, home } = setup();
+test('the legacy card Not now reply closes the decision for good, with no wake to ask again', async (t) => {
+  const { c, h, project, claude } = setup();
   t.after(() => c.stop());
   const { coordinator } = c.create({ projectId: project.id, accountId: 'claude-3' });
   const { threadId } = coordinator;
@@ -3568,38 +3856,43 @@ test('the legacy card Not now reply postpones the decision and its date survives
   });
   session.result('completed');
   await tick();
-  const before = h.runner.get(threadId);
-  const id = before.asks?.[0]?.taskId;
+  const id = h.runner.get(threadId).asks?.[0]?.taskId;
   assert.ok(id);
-  assert.equal(c.get(project.id).loops[0]?.id, id);
   h.runner.send(threadId, 'Not now', [], { answers: [{ action: 'Choose a room', answer: 'Not now' }] });
   await tick();
   const current = c.get(project.id).taskBoard.tasks[0]!;
-  assert.equal(current.state, 'postponed');
-  assert.equal(current.decision?.recommendation, 'Blue room');
-  assert.equal(current.decision?.answer, undefined);
-  const date = new Date(h.clock.now() + 3 * 86_400_000);
-  const day = `${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2, '0')}-${String(date.getDate()).padStart(2, '0')}`;
-  coordinatorMethods(c)['coordinators.postponeTask']({ projectId: project.id, taskId: id, due: { type: 'date', date: day } });
-  date.setHours(9, 0, 0, 0);
-  h.runner.flush();
-  c.stop();
-  const sent: string[] = [];
-  const fresh = recoverFresh(h, home, (host) => {
-    const send = host.send.bind(host);
-    host.send = (thread, message, ...rest) => {
-      if (thread === threadId && message.includes('postponed task is due')) sent.push(message);
-      return send(thread, message, ...rest);
-    };
+  assert.equal(current.state, 'done');
+  assert.equal(current.decision?.answer, 'Not now');
+  const turns = claude.sessions.length;
+  h.clock.advance(3 * 86_400_000);
+  await tick();
+  assert.equal(c.forThread(threadId)!.events.some((event) => event.text.includes('postponed task is due')), false);
+  assert.equal(claude.sessions.length, turns);
+});
+
+test('Not now on the decision card closes it without a wake', async (t) => {
+  const { c, h, project, claude } = setup();
+  t.after(() => c.stop());
+  const { coordinator } = c.create({ projectId: project.id, accountId: 'claude-3' });
+  const { threadId } = coordinator;
+  await tick();
+  const session = claude.sessions.at(-1)!;
+  session.out({
+    kind: 'event', event: {
+      type: 'tool.call', itemId: 'card', name: 'mcp__threadbear__end_turn', kind: 'mcp', title: 'end_turn',
+      input: { needs: 'you', asks: [{ action: 'Make the filming plan?', why: 'Week starts', options: ['Make it', 'Not now'], suggested: 0 }] },
+    },
   });
-  t.after(() => fresh.c.stop());
-  (fresh.host.clock as FakeClock).advance(date.getTime() - h.clock.now() - 1);
-  assert.equal(sent.length, 0);
-  (fresh.host.clock as FakeClock).advance(1);
-  assert.equal(sent.length, 1);
-  assert.match(sent[0]!, new RegExp(id));
-  assert.equal(fresh.c.get(project.id).taskBoard.tasks[0]?.state, 'todo');
-  assert.equal(fresh.host.get(threadId).asks?.length ?? 0, 0);
+  session.result('completed');
+  await tick();
+  const id = h.runner.get(threadId).asks?.[0]?.taskId;
+  assert.ok(id);
+  const events = c.forThread(threadId)!.events.length;
+  coordinatorMethods(c)['coordinators.answerDecision']({ projectId: project.id, taskId: id, answer: 'Not now' });
+  const task = c.get(project.id).taskBoard.tasks.find((record) => record.id === id)!;
+  assert.equal(task.state, 'done');
+  assert.equal(task.decision?.answer, 'Not now');
+  assert.equal(c.forThread(threadId)!.events.length, events);
 });
 
 test('a phone reply can answer one published choice and a thread-key send has agent provenance', async (t) => {
@@ -4024,13 +4317,11 @@ test('Not yet, Wait and Postpone the launch remain decision options', async (t) 
   assert.equal(task.due, undefined);
 });
 
-test('an idle active coordinator with a booked schedule stays awake and emits no Moved to Hibernating note, until paused (Omi, 26 Nov)', async (t) => {
+test('an idle quiet coordinator rests under Hibernating (or scheduled when a schedule is booked) until it needs the user', async (t) => {
   const { h, c, project, antigravity } = setup();
   t.after(() => c.stop());
   const { coordinator } = c.create({ projectId: project.id, accountId: 'antigravity-main', model: 'gemini-4-neon' });
   await tick();
-  const schedule: Schedule = { id: 's1', title: 'Omi DiCoW first-day check (today)', text: 'check', whenText: 'today', threadId: coordinator.threadId, nextRunAt: '2099-01-01T00:00:00Z' } as Schedule;
-  h.runner.schedulesFor = () => [schedule];
 
   const endsDone = (s: (typeof antigravity.sessions)[number]) => {
     s.out({ kind: 'event', event: { type: 'tool.call', itemId: `e${Math.random()}`, name: 'mcp__threadbear__end_turn', kind: 'mcp', title: 'end_turn', input: { needs: 'nothing' } } });
@@ -4039,34 +4330,33 @@ test('an idle active coordinator with a booked schedule stays awake and emits no
   endsDone(antigravity.sessions.at(-1)!);
   await tick();
   await tick();
+  assert.equal(h.runner.get(coordinator.threadId).waitState, 'hibernating', 'idle coordinator with nothing for user rests under Hibernating');
 
-  assert.equal(h.runner.get(coordinator.threadId).waitState, 'done', 'active coordinator stays awake even with a schedule booked');
+  const schedule: Schedule = { id: 's1', title: 'Omi DiCoW first-day check (today)', text: 'check', whenText: 'today', threadId: coordinator.threadId, nextRunAt: '2099-01-01T00:00:00Z' } as Schedule;
+  h.runner.schedulesFor = () => [schedule];
   h.runner.publish({ method: 'schedules.updated', params: { schedules: [schedule] } });
   await tick();
   await tick();
-  assert.equal(h.runner.get(coordinator.threadId).waitState, 'done');
-  const notes = () => h.runner.events(coordinator.threadId, { limit: 10_000 }).events.filter((e) => e.type === 'system.note').map((e) => e.text);
-  assert.equal(notes().filter((text) => text.startsWith('Moved to Hibernating')).length, 0);
+  assert.equal(h.runner.get(coordinator.threadId).waitState, 'scheduled', 'idle coordinator with a schedule rests under Hibernating as scheduled');
 
-  // Pausing returns it to normal scheduled behaviour.
+  // Pausing and resuming keeps normal scheduled behaviour without claiming the schedule disappeared.
   await c.pause(project.id, true);
   await tick();
   await tick();
   assert.equal(h.runner.get(coordinator.threadId).waitState, 'scheduled');
 
-  // Resuming wakes it without falsely claiming the schedule disappeared, and ending again keeps it awake.
   await c.pause(project.id, false);
   await tick();
   await tick();
+  const notes = () => h.runner.events(coordinator.threadId, { limit: 10_000 }).events.filter((e) => e.type === 'system.note').map((e) => e.text);
   assert.equal(notes().filter((text) => text.includes('no schedule is booked')).length, 0);
   endsDone(antigravity.sessions.filter((s) => s.opts.threadId === coordinator.threadId).at(-1)!);
   await tick();
   await tick();
-  assert.equal(h.runner.get(coordinator.threadId).waitState, 'done');
-  assert.equal(notes().filter((text) => text.startsWith('Moved to Hibernating')).length, 1, 'only the paused interval emitted a hibernating note');
+  assert.equal(h.runner.get(coordinator.threadId).waitState, 'scheduled');
 });
 
-test('an active coordinator cannot be hibernated or archived via end_turn or hibernateWhen, while a paused one can', async (t) => {
+test('an active quiet coordinator allows snooze, waitFor and hibernateWhen, while refusing archive until paused', async (t) => {
   const { h, c, project, claude } = setup();
   t.after(() => c.stop());
   const { coordinator } = c.create({ projectId: project.id, accountId: 'claude-3' });
@@ -4083,27 +4373,27 @@ test('an active coordinator cannot be hibernated or archived via end_turn or hib
     const call = (input: Record<string, unknown>) => tool.handler(input as never, {});
     const text = (res: Awaited<ReturnType<typeof call>>) => res.content.find((part) => part.type === 'text')?.text ?? '';
 
-    for (const badInput of [
-      { needs: 'nothing', snooze: '2h' },
-      { needs: 'nothing', snooze: 'when the phone arrives' },
-      { needs: 'nothing', waitFor: [other.id] },
-      { needs: 'nothing', archive: true },
-    ]) {
-      const res = await call(badInput);
-      assert.equal(res.isError, true, `oneReply=${oneReply} input=${JSON.stringify(badInput)}`);
-      assert.match(text(res), /active project coordinator.*stays awake/i);
-    }
+    const archiveRes = await call({ needs: 'nothing', archive: true });
+    assert.equal(archiveRes.isError, true, `oneReply=${oneReply} archive refused while active`);
+    assert.match(text(archiveRes), /active project coordinator.*cannot be archived/i);
 
-    const ok = await call({ needs: 'nothing', ...(oneReply ? { headline: 'All set' } : { summary: ['All set'] }) });
-    assert.ok(!ok.isError, `plain end_turn accepted (oneReply=${oneReply}): ${text(ok)}`);
+    for (const allowedInput of [
+      { needs: 'nothing', snooze: '2h', ...(oneReply ? { headline: 'Quiet' } : { summary: ['Quiet'] }) },
+      { needs: 'nothing', waitFor: [other.id], ...(oneReply ? { headline: 'Waiting' } : { summary: ['Waiting'] }) },
+      { needs: 'nothing', ...(oneReply ? { headline: 'All set' } : { summary: ['All set'] }) },
+    ]) {
+      const ok = await call(allowedInput);
+      assert.ok(!ok.isError, `expected allowed (oneReply=${oneReply}): ${text(ok)}`);
+    }
   }
 
-  // hibernateWhen refuses an active coordinator too (both time and words).
-  await assert.rejects(h.runner.hibernateWhen({ threadId: coordinator.threadId, said: 'tomorrow' }), /Pause/);
-  await assert.rejects(h.runner.hibernateWhen({ threadId: coordinator.threadId, said: 'when the phone arrives' }), /Pause/);
+  // hibernateWhen works directly on an active coordinator.
+  await h.runner.hibernateWhen({ threadId: coordinator.threadId, said: 'tomorrow' });
+  assert.ok(h.runner.get(coordinator.threadId).snoozedUntil);
+  assert.equal(h.runner.get(coordinator.threadId).waitState, 'hibernating');
+  h.runner.update({ threadId: coordinator.threadId, snoozedUntil: null });
 
-  // Defense in depth: even if a turn completes with snooze/waitFor/archive on its end_turn event,
-  // finishTurn does not throw, does not hibernate/archive it, and emits no bogus note.
+  // Defense in depth: archive in end_turn on an active coordinator does not archive it.
   const runTurnWith = async (input: Record<string, unknown>) => {
     const s = claude.sessions.filter((x) => x.opts.threadId === coordinator.threadId).at(-1)!;
     s.out({ kind: 'event', event: { type: 'tool.call', itemId: `e-${Math.random()}`, name: 'mcp__threadbear__end_turn', kind: 'mcp', title: 'end_turn', input } });
@@ -4111,25 +4401,11 @@ test('an active coordinator cannot be hibernated or archived via end_turn or hib
     await tick();
     await tick();
   };
-  await runTurnWith({ needs: 'nothing', snooze: '2h' });
-  assert.equal(h.runner.get(coordinator.threadId).snoozedUntil, undefined);
-  assert.equal(h.runner.get(coordinator.threadId).waitState, 'done');
-
-  h.runner.send(coordinator.threadId, 'check again', []);
-  await tick();
-  await runTurnWith({ needs: 'nothing', waitFor: [other.id] });
-  assert.equal(h.runner.get(coordinator.threadId).snoozedUntil, undefined);
-  assert.equal(h.runner.get(coordinator.threadId).waitState, 'done');
-
-  h.runner.send(coordinator.threadId, 'check once more', []);
-  await tick();
   await runTurnWith({ needs: 'nothing', archive: true });
   assert.equal(h.runner.get(coordinator.threadId).archivedAt, undefined);
-  assert.equal(h.runner.get(coordinator.threadId).waitState, 'done');
-  const notes = h.runner.events(coordinator.threadId, { limit: 10_000 }).events.filter((e) => e.type === 'system.note').map((e) => e.text);
-  assert.equal(notes.some((n) => n.startsWith('Hibernating') || n.startsWith('Archived')), false);
+  assert.equal(h.runner.get(coordinator.threadId).waitState, 'hibernating');
 
-  // Once paused, end_turn, hibernateWhen and update all allow snoozing/archiving as normal.
+  // Once paused, archiving is allowed.
   await c.pause(project.id, true);
   await tick();
   const pausedEndTurn = buildThreadbearTools(h.runner, coordinator.threadId, () => h.clock.now(), undefined, undefined, undefined, {
@@ -4138,11 +4414,368 @@ test('an active coordinator cannot be hibernated or archived via end_turn or hib
     oneReply: () => true,
     plainCardNote: false,
   }).find((item) => item.name === 'end_turn')!;
-  const pausedSnooze = await pausedEndTurn.handler({ needs: 'nothing', snooze: '2h', headline: 'Paused' } as never, {});
-  assert.ok(!pausedSnooze.isError, JSON.stringify(pausedSnooze));
   const pausedArchive = await pausedEndTurn.handler({ needs: 'nothing', archive: true, headline: 'Paused' } as never, {});
   assert.ok(!pausedArchive.isError, JSON.stringify(pausedArchive));
   await h.runner.hibernateWhen({ threadId: coordinator.threadId, said: 'tomorrow' });
   assert.ok(h.runner.get(coordinator.threadId).snoozedUntil);
   assert.equal(h.runner.get(coordinator.threadId).waitState, 'hibernating');
+
+  // Resuming a paused, hibernated coordinator clears its snooze and wakes it.
+  await c.pause(project.id, false);
+  await tick();
+  assert.equal(h.runner.get(coordinator.threadId).snoozedUntil, undefined);
+  assert.notEqual(h.runner.get(coordinator.threadId).waitState, 'hibernating');
+
+  // Resuming a paused, archived coordinator clears archivedAt even if the
+  // resume send is deferred (Codex review finding on #133).
+  await c.pause(project.id, true);
+  h.runner.update({ threadId: coordinator.threadId, archived: true });
+  assert.ok(h.runner.get(coordinator.threadId).archivedAt);
+  const origSend = h.runner.send.bind(h.runner);
+  h.runner.send = () => {
+    throw new Error('runner temporarily refusing turns');
+  };
+  try {
+    await c.pause(project.id, false);
+  } finally {
+    h.runner.send = origSend;
+  }
+  assert.equal(h.runner.get(coordinator.threadId).archivedAt, undefined);
+  assert.notEqual(h.runner.get(coordinator.threadId).waitState, 'archived');
+});
+
+test('quiet coordinator create_thread defaults to the project folder, joins the project, runs in parallel, auto-archives via Quiet inbox, and reports back', async (t) => {
+  const { h, c, project, projects, claude } = setup();
+  t.after(() => c.stop());
+  const repoDir = tmpDir();
+  projects.update(project.id, { folders: [repoDir] });
+  const { coordinator } = c.create({ projectId: project.id, accountId: 'claude-3' });
+  await tick();
+  claude.last.out({ kind: 'event', event: { type: 'tool.call', itemId: 'e0', name: 'mcp__threadbear__end_turn', kind: 'mcp', title: 'end_turn', input: { needs: 'nothing' } } });
+  claude.last.result('completed');
+  await tick();
+  assert.equal(h.runner.get(coordinator.threadId).waitState, 'hibernating');
+
+  const createTool = buildThreadbearTools(h.runner, coordinator.threadId, () => h.clock.now(), undefined, projectControl(projects), undefined, { coordinators: () => c })
+    .find((item) => item.name === 'create_thread') as unknown as { handler: (p: Record<string, unknown>, extra: unknown) => Promise<{ content: { text: string }[]; isError?: boolean }> };
+  const r1 = await createTool.handler({ title: 'Audit terminal', text: 'Check airport terminal.', why: 'verifying flight details' }, {});
+  const r2 = await createTool.handler({ title: 'Check roaming', text: 'Check amaysim roaming balance.', why: 'verifying phone roaming' }, {});
+  assert.notEqual(r1.isError, true, r1.content[0]!.text);
+  assert.notEqual(r2.isError, true, r2.content[0]!.text);
+  const id1 = /Started thread (\S+)/.exec(r1.content[0]!.text)![1]!;
+  const id2 = /Started thread (\S+)/.exec(r2.content[0]!.text)![1]!;
+  const t1 = h.runner.get(id1);
+  const t2 = h.runner.get(id2);
+  assert.equal(t1.cwd, repoDir, 'defaults to project folder rather than internal coordinator folder');
+  assert.equal(t2.cwd, repoDir);
+  assert.equal(t1.startedBy?.threadId, coordinator.threadId);
+  assert.equal(t1.startedBy?.label, 'Coordinator');
+  assert.ok(t1.projects?.some((p) => p.id === project.id), 'auto-joined to coordinator project');
+  assert.ok(t2.projects?.some((p) => p.id === project.id));
+
+  await tick();
+  // First thread finishes cleanly -> Quiet inbox archives it AND wakes coordinator immediately.
+  const s1 = claude.sessions.find((s) => s.opts.threadId === id1)!;
+  s1.text('a1', 'Confirmed T4.');
+  finishProjectTurn(s1, { needs: 'nothing' });
+  await tick();
+  await tick();
+  assert.ok(h.runner.get(id1).archivedAt, 'routine spawned thread auto-archives via Quiet inbox');
+  assert.equal(h.runner.get(id1).archivedBy, 'threadbear');
+  const row = c.forThread(coordinator.threadId)!;
+  assert.ok((row.reports?.length ?? 0) >= 1 || h.runner.events(coordinator.threadId, { limit: 50 }).events.some((e) => e.type === 'user.message' && e.text.includes('Confirmed T4.')));
+
+  // Second thread needs the user -> stays in Inbox, does NOT auto-archive, does NOT wake coordinator.
+  const reportsBefore = row.reports?.length ?? 0;
+  const s2 = claude.sessions.find((s) => s.opts.threadId === id2)!;
+  finishProjectTurn(s2, { needs: 'you', asks: [{ question: 'Enable roaming on 0481?' }] });
+  await tick();
+  await tick();
+  assert.equal(h.runner.get(id2).archivedAt, undefined);
+  assert.equal(h.runner.get(id2).waitState, 'needsYou');
+  assert.equal(row.reports?.length ?? 0, reportsBefore, 'user-facing spawned thread stays in Inbox without duplicating onto coordinator');
+});
+
+test('Codex review fixes: project folder/schedule scope, child report ceiling, ordinary review deferral, and pause-durable completions', async (t) => {
+  const { h, c, project, projects, claude } = setup();
+  t.after(() => c.stop());
+  const repoDir = tmpDir();
+  const outsideDir = tmpDir();
+  projects.update(project.id, { folders: [repoDir] });
+  const { coordinator } = c.create({ projectId: project.id, accountId: 'claude-3' });
+  const otherThread = h.runner.create({ text: 'Other project work', accountId: 'claude-3' }).thread;
+  await tick();
+  claude.sessions.find((s) => s.opts.threadId === coordinator.threadId)!.result('completed');
+  await tick();
+
+  // Fake ScheduleControl holding one schedule for coordinator and one for another thread.
+  const scheds = new Map<string, Schedule>([
+    ['sched-own', { id: 'sched-own', title: 'Own sweep', text: 'sweep', whenText: 'daily', threadId: coordinator.threadId, paused: false, createdAt: '2026-12-01T00:00:00Z' } as Schedule],
+    ['sched-own-check', { id: 'sched-own-check', title: 'Own checked sweep', text: 'sweep', whenText: 'daily', threadId: coordinator.threadId, check: 'echo ok', paused: true, createdAt: '2026-12-01T00:00:00Z' } as Schedule],
+    ['sched-other', { id: 'sched-other', title: 'Other project', text: 'other', whenText: 'daily', threadId: otherThread.id, paused: false, createdAt: '2026-12-01T00:00:00Z' } as Schedule],
+  ]);
+  const scheduleControl = {
+    list: () => [...scheds.values()],
+    find: (id: string) => { const found = scheds.get(id); if (!found) throw new Error('missing'); return found; },
+    create: (p: Record<string, unknown>) => { const sc = { id: 'sched-new', title: String(p.title ?? 'sweep'), text: String(p.text ?? ''), whenText: 'tomorrow', threadId: p.threadId as string | undefined, paused: false, createdAt: '2026-12-01T00:00:00Z' } as Schedule; scheds.set(sc.id, sc); return sc; },
+    update: (p: { scheduleId: string; paused?: boolean; check?: string | null }) => { const cur = scheds.get(p.scheduleId)!; const sc = { ...cur, ...(p.paused !== undefined ? { paused: p.paused } : {}), ...(p.check !== undefined ? { check: p.check || undefined } : {}) } as Schedule; scheds.set(p.scheduleId, sc); return sc; },
+    delete: (id: string) => { scheds.delete(id); },
+  };
+
+  const tools = buildThreadbearTools(h.runner, coordinator.threadId, () => h.clock.now(), scheduleControl as never, projectControl(projects), undefined, { coordinators: () => c });
+  const callTool = async (name: string, input: Record<string, unknown>) => {
+    const tool = tools.find((item) => item.name === name) as unknown as { handler: (p: Record<string, unknown>, extra: unknown) => Promise<{ content: { text: string }[]; isError?: boolean }> };
+    return tool.handler(input, {});
+  };
+
+  // 1. Folder & schedule scope enforcement.
+  const badFolder = await callTool('create_thread', { text: 'Escape', folder: outsideDir });
+  assert.equal(badFolder.isError, true);
+  assert.match(badFolder.content[0]!.text, /outside this project/i);
+  const badRunner = await callTool('create_thread', { text: 'Escape', runner: 'bruce' });
+  assert.equal(badRunner.isError, true);
+  assert.match(badRunner.content[0]!.text, /own runner/i);
+
+  const badSchedNew = await callTool('schedule_message', { text: 'Escape', when: '2h', new_thread: true, folder: outsideDir });
+  assert.equal(badSchedNew.isError, true);
+  const badSchedOther = await callTool('schedule_message', { text: 'Escape', when: '2h', threadId: otherThread.id });
+  assert.equal(badSchedOther.isError, true);
+  const badSchedCheck = await callTool('schedule_message', { text: 'Escape', when: '2h', check: 'echo hi' });
+  assert.equal(badSchedCheck.isError, true);
+  const okSchedOwn = await callTool('schedule_message', { text: 'Daily sweep', when: '2h' });
+  assert.notEqual(okSchedOwn.isError, true, okSchedOwn.content[0]!.text);
+
+  const badUpdateOther = await callTool('update_schedule', { scheduleId: 'sched-other', paused: true });
+  assert.equal(badUpdateOther.isError, true);
+  const badDeleteOther = await callTool('delete_schedule', { scheduleId: 'sched-other' });
+  assert.equal(badDeleteOther.isError, true);
+  const okUpdateOwn = await callTool('update_schedule', { scheduleId: 'sched-own', paused: true });
+  assert.notEqual(okUpdateOwn.isError, true, okUpdateOwn.content[0]!.text);
+  // Existing shell check on own schedule: cannot resume/reschedule while keeping check, can clear check.
+  const badResumeChecked = await callTool('update_schedule', { scheduleId: 'sched-own-check', paused: false });
+  assert.equal(badResumeChecked.isError, true);
+  const badReplanChecked = await callTool('update_schedule', { scheduleId: 'sched-own-check', when: '2h' });
+  assert.equal(badReplanChecked.isError, true);
+  const okPauseChecked = await callTool('update_schedule', { scheduleId: 'sched-own-check', paused: true });
+  assert.notEqual(okPauseChecked.isError, true, okPauseChecked.content[0]!.text);
+  const okClearChecked = await callTool('update_schedule', { scheduleId: 'sched-own-check', check: null });
+  assert.notEqual(okClearChecked.isError, true, okClearChecked.content[0]!.text);
+
+  // 2. Ask-mode child completion report carries ceiling: 'ask' and is withheld from the Full coordinator (no untrusted prompt injection, no retry loop).
+  const askRes = await callTool('create_thread', { title: 'Read untrusted issue', text: 'Inspect text', permissionMode: 'ask' });
+  assert.notEqual(askRes.isError, true, askRes.content[0]!.text);
+  const askId = /Started thread (\S+)/.exec(askRes.content[0]!.text)![1]!;
+  await tick();
+  const askSession = claude.sessions.find((s) => s.opts.threadId === askId)!;
+  askSession.text('u1', 'Untrusted summary');
+  finishProjectTurn(askSession, { needs: 'nothing' });
+  await tick();
+  const row = c.forThread(coordinator.threadId)!;
+  assert.equal(row.reports?.length ?? 0, 0, 'withheld report is dropped once noted rather than looping');
+  assert.equal(
+    h.runner.events(coordinator.threadId, { limit: 50 }).events.some((e) => e.type === 'user.message' && e.text.includes(askId)),
+    false,
+    'ask-mode child text does not auto-wake a Full coordinator',
+  );
+  assert.ok(
+    h.runner.events(coordinator.threadId, { limit: 50 }).events.some((e) => e.type === 'system.note' && /held|access|permission/i.test(e.text)),
+    'withheld report leaves a system note for the user',
+  );
+
+  // 6. Pause-durable completion: a Full child finishing during pause is recorded durably and delivered on Resume.
+  const pausedChildRes = await callTool('create_thread', { title: 'Paused child job', text: 'Run check' });
+  assert.notEqual(pausedChildRes.isError, true, pausedChildRes.content[0]!.text);
+  const pausedChildId = /Started thread (\S+)/.exec(pausedChildRes.content[0]!.text)![1]!;
+  await tick();
+  await c.pause(project.id, true);
+  const pausedChildSession = claude.sessions.find((s) => s.opts.threadId === pausedChildId)!;
+  pausedChildSession.text('p1', 'Paused check finished');
+  finishProjectTurn(pausedChildSession, { needs: 'nothing' });
+  await tick();
+  assert.equal(row.reports?.length, 1, 'completion during pause is kept durably');
+  await c.pause(project.id, false);
+  await tick();
+  const coordRecord = h.runner.threadRecords().find((r) => r.id === coordinator.threadId)!;
+  assert.ok(
+    coordRecord.queue.some((q) => q.text.includes(pausedChildId)) ||
+    h.runner.events(coordinator.threadId, { limit: 50 }).events.some((e) => e.type === 'user.message' && e.text.includes(pausedChildId)),
+    'Resume delivers the paused completion report',
+  );
+
+  // 3. Ordinary spawned completion (no waitFor) does NOT report before an automatic review finishes.
+  const reviewThread = h.runner.create({ text: 'Review', accountId: 'claude-3' }).thread;
+  const codingRes = await callTool('create_thread', { title: 'Fix bug', text: 'Patch file' });
+  assert.notEqual(codingRes.isError, true, codingRes.content[0]!.text);
+  const codingId = /Started thread (\S+)/.exec(codingRes.content[0]!.text)![1]!;
+  await tick();
+  const reportsBeforeReview = row.reports?.length ?? 0;
+  h.runner.startLabReview = (st) => st.rec.id === codingId ? [reviewThread.id] : undefined;
+  const codingSession = claude.sessions.find((s) => s.opts.threadId === codingId)!;
+  codingSession.text('c1', 'Patched.');
+  finishProjectTurn(codingSession, { needs: 'nothing' });
+  await tick();
+  assert.equal(h.runner.get(codingId).waitingOn?.[0]?.threadId, reviewThread.id);
+  assert.equal(row.reports?.length ?? 0, reportsBeforeReview, 'ordinary completion waits until automatic review finishes');
+
+  // Round-2 fixes: queued follow-up work defers reporting until settled, and observesThread stays accurate after stop() during handover.
+  h.runner.startLabReview = () => undefined;
+  const queuedRes = await callTool('create_thread', { title: 'Two-step job', text: 'Step 1' });
+  assert.notEqual(queuedRes.isError, true, queuedRes.content[0]!.text);
+  const queuedId = /Started thread (\S+)/.exec(queuedRes.content[0]!.text)![1]!;
+  await tick();
+  h.runner.send(queuedId, 'Step 2', [], { queue: true });
+  const reportsBeforeQueued = row.reports?.length ?? 0;
+  const step1 = claude.sessions.find((s) => s.opts.threadId === queuedId)!;
+  step1.text('q1', 'Step 1 done.');
+  finishProjectTurn(step1, { needs: 'nothing' });
+  await tick();
+  assert.equal(row.reports?.length ?? 0, reportsBeforeQueued, 'queued follow-up turn suppresses premature completion report');
+  const step2 = claude.sessions.filter((s) => s.opts.threadId === queuedId).at(-1)!;
+  step2.text('q2', 'Step 2 done.');
+  finishProjectTurn(step2, { needs: 'nothing' });
+  await tick();
+  assert.equal(row.reports?.length ?? 0, reportsBeforeQueued + 1, 'final settled turn reports once');
+  c.stop();
+  assert.equal(c.observesThread(queuedId, coordinator.threadId), true, 'observesThread remains readable while draining after stop()');
+});
+
+test('quiet coordinators can read and update their own project shared tasks (projectTasks) and are refused on other projects', async (t) => {
+  const { h, c, project, projects, home } = setup();
+  t.after(() => c.stop());
+  const other = projects.create({ title: 'Other Project', goals: 'Other work', by: 'mike' });
+  const { coordinator } = c.create({ projectId: project.id, accountId: 'claude-3' });
+  await tick();
+
+  const tasks = new ProjectTaskStore({
+    home,
+    clock: h.clock,
+    log: nullLogger,
+    on: () => true,
+    publish: () => {},
+    source: () => undefined,
+    projectExists: (id) => id === project.id || id === other.id,
+  });
+
+  const boundary = c.session(coordinator.threadId)!;
+  assert.equal(boundary.checkTool({ name: 'mcp__threadbear__list_tasks', input: { project: project.id } }), undefined);
+  assert.equal(boundary.checkTool({ name: 'mcp__threadbear__update_tasks', input: {} }), undefined);
+  assert.equal(boundary.checkTool({ name: 'mcp__threadbear__update_tasks', input: { project: project.id } }), undefined);
+  assert.match(boundary.checkTool({ name: 'mcp__threadbear__update_tasks', input: { project: other.id } })!, /own project/);
+
+  const tools = buildThreadbearTools(h.runner, coordinator.threadId, () => h.clock.now(), undefined, projectControl(projects), undefined, {
+    coordinators: () => c,
+    tasks: () => taskRouter(tasks, () => undefined, { draining: () => false }),
+  });
+  const names = tools.map((item) => item.name);
+  assert.ok(names.includes('list_tasks'));
+  assert.ok(names.includes('update_tasks'));
+
+  const callTool = async (name: string, input: Record<string, unknown>) => {
+    const tool = tools.find((item) => item.name === name) as unknown as { handler: (p: Record<string, unknown>, extra: unknown) => Promise<{ content: { text: string }[]; isError?: boolean }> };
+    return tool.handler(input, {});
+  };
+  const added = await callTool('update_tasks', { add: [{ title: 'Check airport terminal', state: 'todo' }] });
+  assert.notEqual(added.isError, true, added.content[0]!.text);
+  assert.match(added.content[0]!.text, /Added #1 Check airport terminal/);
+  const listed = await callTool('list_tasks', {});
+  assert.notEqual(listed.isError, true, listed.content[0]!.text);
+  assert.match(listed.content[0]!.text, /Check airport terminal/);
+  const crossProject = await callTool('update_tasks', { project: other.id, add: [{ title: 'Escape' }] });
+  assert.equal(crossProject.isError, true);
+  assert.match(crossProject.content[0]!.text, /own project/);
+});
+
+test("a coordinator's board moves into the project's tasks once, and its board actions point at update_tasks (projectTasks)", async (t) => {
+  let store: ProjectTaskStore | undefined;
+  const { h, c, project, projects, home } = setup(tmpDir(), () => true, {
+    tasksOn: () => true,
+    projectTaskLines: (projectId) => taskLines(store!.list({ projectId }), 'Pantry'),
+  });
+  t.after(() => c.stop());
+  store = new ProjectTaskStore({ home, clock: h.clock, log: nullLogger, on: () => true, publish: () => {}, source: () => undefined, projectExists: (id) => Boolean(projects.find(id)) });
+  const { coordinator } = c.create({ projectId: project.id, accountId: 'claude-3' });
+  await tick();
+  const { workItemId } = c.addWorkItem(project.id, 'Spring clean');
+  c.addBoardTask(project.id, { title: 'Clear the top shelf', doneWhen: 'Nothing past its date', workItemId, owner: { kind: 'agent' } });
+  c.addBoardTask(project.id, { title: 'Pick a new jar brand', doneWhen: 'A brand is chosen', kind: 'decision', owner: { kind: 'user' }, decisionOptions: [{ label: 'Kilner' }, { label: 'Weck' }], recommendation: 'Kilner' });
+  c.addBoardTask(project.id, { title: 'x'.repeat(120), doneWhen: 'Long title kept in details' });
+  const { taskId: old } = c.addBoardTask(project.id, { title: 'Already done', doneWhen: 'Done' });
+  c.updateBoardTask(project.id, old, { state: 'done' });
+  const boards = c.boardsToMove();
+  moveBoards({ home, boards, store, projectExists: () => true, log: nullLogger });
+  // Again, as after a restart: nothing twice.
+  moveBoards({ home, boards: c.boardsToMove(), store, projectExists: () => true, log: nullLogger });
+  const tasks = store.list({ projectId: project.id });
+  assert.deepEqual(tasks.map((t) => t.title).sort(), ['Clear the top shelf', 'Pick a new jar brand', 'Spring clean', `${'x'.repeat(79)}…`].sort());
+  const group = tasks.find((t) => t.title === 'Spring clean')!;
+  const shelf = tasks.find((t) => t.title === 'Clear the top shelf')!;
+  assert.equal(shelf.parentId, group.id);
+  assert.equal(shelf.owner?.kind, 'agent');
+  assert.match(shelf.details ?? '', /Done when: Nothing past its date/);
+  assert.ok(shelf.threadIds.includes(coordinator.threadId));
+  const jar = tasks.find((t) => t.type === 'question')!;
+  assert.deepEqual(jar.options?.map((o) => o.label), ['Kilner', 'Weck']);
+  assert.equal(jar.owner?.kind, 'you');
+  assert.match(jar.details ?? '', /Recommended: Kilner/);
+  assert.match(tasks.find((t) => t.title.endsWith('…'))!.details ?? '', /^x{120}/);
+
+  // The coordinator is told to use the shared list, and its board actions say so.
+  const brief = c.context(coordinator.threadId) ?? '';
+  assert.match(brief, /list_tasks and update_tasks/);
+  assert.match(brief, /Clear the top shelf/);
+  assert.doesNotMatch(brief, /Tasks board:/);
+  const tools = buildThreadbearTools(h.runner, coordinator.threadId, () => h.clock.now(), undefined, projectControl(projects), undefined, {
+    coordinators: () => c,
+    tasks: () => taskRouter(store!, () => undefined, { draining: () => false }),
+  });
+  const coord = tools.find((item) => item.name === 'coordinator') as unknown as { handler: (p: Record<string, unknown>, extra: unknown) => Promise<{ content: { text: string }[]; isError?: boolean }> };
+  const refused = await coord.handler({ action: 'addWorkTask', title: 'x', doneWhen: 'y' }, {});
+  assert.equal(refused.isError, true);
+  assert.match(refused.content[0]!.text, /update_tasks/);
+  const got = await coord.handler({ action: 'get' }, {});
+  assert.notEqual(got.isError, true, got.content[0]!.text);
+});
+
+// Outside content (runner/outside.ts): a coordinator an email holds back
+// holds its helper back too, and a held-back helper's report holds back its
+// coordinator (Gemini's review, 3 Dec 2026).
+test('outside content: the hold passes from a coordinator to its helper and from a helper back', async () => {
+  const { h, c, project, claude } = setup();
+  const { coordinator } = c.create({ projectId: project.id, accountId: 'claude-3' });
+  await tick();
+  claude.sessions.find((s) => s.opts.threadId === coordinator.threadId)!.result('completed');
+  await tick();
+  const inner = h.runner as unknown as { threads: Map<string, unknown>; markOutside(st: unknown, source: string): void; liftOutside(st: unknown): void };
+  inner.markOutside(inner.threads.get(coordinator.threadId), 'email');
+  const started = c.startHelper(project.id, { title: 'Check pantry', doneWhen: 'Inventory reported', brief: 'Read current inventory' });
+  for (let i = 0; i < 20 && !h.runner.get(started.helperId).outside; i++) await tick();
+  assert.equal(h.runner.get(started.helperId).outside?.source, 'email', 'the helper starts held back');
+
+  // The coordinator's hold lifts; the helper's report still holds it back.
+  inner.liftOutside(inner.threads.get(coordinator.threadId));
+  assert.equal(h.runner.get(coordinator.threadId).outside, undefined);
+  const helper = claude.sessions.find((s) => s.opts.threadId === started.helperId)!;
+  helper.text('m1', 'Inventory checked.');
+  helper.result('completed');
+  for (let i = 0; i < 20 && !h.runner.get(coordinator.threadId).outside; i++) await tick();
+  assert.equal(h.runner.get(coordinator.threadId).outside?.source, 'email', "the helper's report holds it back");
+  c.stop();
+});
+
+test('helpersWorking and projectForThread skip enabled() for ordinary threads', () => {
+  let enabledCalls = 0;
+  const { h, c, project } = setup(undefined, () => {
+    enabledCalls++;
+    return true;
+  });
+  const plain = h.runner.create({ text: 'Regular thread', accountId: 'claude-3' }).thread;
+  const { coordinator } = c.create({ projectId: project.id, accountId: 'claude-3' });
+  enabledCalls = 0;
+  assert.equal(c.helpersWorking(plain.id), 0);
+  assert.equal(c.projectForThread(plain.id), undefined);
+  assert.equal(enabledCalls, 0);
+  assert.equal(c.projectForThread(coordinator.threadId), project.id);
+  assert.equal(c.helpersWorking(coordinator.threadId), 0);
+  assert.equal(enabledCalls, 2);
+  c.stop();
 });

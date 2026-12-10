@@ -96,9 +96,6 @@ class WireRowsTest {
         "waiting" -> WaitingSend.read(row).let { w ->
             mapOf("commandId" to w.commandId, "state" to w.state.name.lowercase(), "text" to w.text, "photos" to n(w.photos), "createdAt" to w.createdAt)
         }
-        "pocket" -> PocketCard.read(row).let { p ->
-            mapOf("id" to p.id, "title" to p.title, "text" to p.text, "place" to p.place, "icon" to p.icon, "threadId" to p.threadId, "source" to p.source, "updatedAt" to p.updatedAt)
-        }
         "account" -> PhoneAccount.read(row).let { a ->
             mutableMapOf<String, Any?>(
                 "id" to a.id, "runnerId" to a.runnerId, "provider" to a.provider, "title" to a.title,
@@ -183,6 +180,7 @@ class WireRowsTest {
             "wakeReason" to m.wakeReason,
         ) +
             under("wokeBy", list(m.wokeBy) { mapOf("kind" to it.kind, "description" to it.description) }) +
+            under("answers", list(m.answers) { mapOf("action" to it.action, "answer" to it.answer) }) +
             under("buttons", list(m.buttons) { b ->
                 mapOf("id" to b.id, "title" to b.title, "kind" to b.kind, "target" to b.target, "pressedThreadId" to b.pressedThreadId, "failed" to b.failed)
             })

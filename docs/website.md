@@ -29,10 +29,19 @@ Built 28 Oct 2026 (thread 66935d23).
   each with `/<id>`, a project's with `/<runnerId>/<id>` as its id is only
   its runner's own), which subscribe only while they're showing. A schedule
   has Pause and Run now (`phone:schedule`); anything else, and any change to a
-  project, is on the Mac or through an agent. A project's page lists all its
+  project other than adding and ticking its tasks, is on the Mac or through an agent. A project's page lists all its
   threads, live then archived, newest first, from `phone:projectThreads`
   for that runner's project (Show
-  more for older ones). A runner's page has its CPU, memory and disk, reported
+  more for older ones), and above them its tasks and open questions
+  (`phone:projectTasks`), grouped as the Mac's page
+  has them by `web/src/project-tasks.ts`; a task's circle ticks it off or
+  opens it again (`phone:setTaskState`), at once, rolled back with a short
+  note if it's refused or the task changed meanwhile. A New task field at
+  the top adds one (`phone:createTask`, titles up to 80 characters): it
+  clears at once and a row with no number stands in until the live list has
+  it, or goes with a short note and the title back in the field if it's
+  refused. On a backend older than API 126 there's no field, and the section
+  shows only when the project has tasks. A runner's page has its CPU, memory and disk, reported
   only while that view is open (docs/protocol/moves.md, Sync, "Runner figures"), and
   its tile an orange dot while it's low on memory or disk. The sidebar and rail
   read `phone:wakes`, not the schedules. On a phone the rail is a tab bar, with Runners and Usage under
@@ -41,7 +50,9 @@ Built 28 Oct 2026 (thread 66935d23).
   Nov; `web/src/new-thread-choices.ts`, a port of the iPhone's
   `NewThreadChoices`) listing the models its runner has logins for. And a
   thread whose finished turns fold to "Worked for 4m 12s" and the reply
-  (`web/src/turns.ts`, a port of the iPhone's `Turns.fold`), with the
+  (`web/src/turns.ts`, a port of the iPhone's `Turns.fold`), a schedule's
+  or another thread's message folded to one line until it's clicked
+  (`web/src/folded-message.ts`, a port of the Mac's `UserMessage::gist`), with the
   pending approval, the end_turn card of asks or the done card's
   follow-ups joined to the composer. Return sends; Shift-Return is a new
   line. The header's Share button and ... menu (Copy link, Star,
@@ -65,7 +76,7 @@ Built 28 Oct 2026 (thread 66935d23).
 
 ## Hosted HTML artifacts
 
-The desktop app's **Publish HTML previews** experiment uploads a preview
+Opening a local HTML preview in the desktop app uploads it automatically
 through the owner runner. Publishing via the deployment's signed-in
 Convex CLI also works. Run these from the repo root with the deployment
 selected in `.env.local`:
@@ -86,15 +97,68 @@ storage (`_storage`). Opening a local HTML preview in the desktop app uploads
 it automatically as **Private** (viewable only when signed in to Threadbear in
 that browser via a one-use HttpOnly ticket cookie) and shows **Open on web**,
 a visibility menu (**Private** / **Anyone with link**), and **Copy link**.
-Inline styles, embedded media and inline scripts run inside an opaque sandbox
-(`sandbox allow-scripts allow-popups allow-popups-to-escape-sandbox allow-downloads`,
-`default-src 'none'`, `connect-src 'none'`, `form-action 'none'`, no
-`allow-same-origin`), isolating Threadbear's origin/sign-in and blocking
-background requests, subresources and forms. The public
+Inline styles, embedded media and inline scripts run in an opaque iframe inside a
+trusted viewer. The parent's `frame-src 'none'` also blocks the child's
+self-navigation; networking, forms, popups and top-level navigation are blocked.
+No browser enforces CSP `webrtc 'block'` yet, so the frame's first script (the
+frame guard in `convex/artifactPage.ts`, Daybreak 229) takes WebRTC away before
+the page runs and removes any nested frame the moment it appears (a nested
+`srcdoc` frame would get WebRTC back), on the light DOM and in every shadow
+root; declarative shadow roots, which it couldn't watch, are switched off by
+renaming `shadowrootmode`. Workers never had `RTCPeerConnection`. The viewer
+and gate send `Cross-Origin-Opener-Policy: same-origin`, so a page opened from
+another site has no opener to post to.
+`runner/test/unit/artifact-sandbox-browser.test.ts` tries all of it in
+Chromium, WebKit and Firefox when playwright-core is around.
+An external link appears in the viewer for a separate **Open link** click, so an
+app interaction cannot send the browser elsewhere by itself. A `#section` in
+the link scrolls the page there, and in-page `#links` move the address bar's
+hash with them: the frame's `<base href="about:srcdoc">` (CSP `base-uri
+about:`) makes them native jumps within the frame, and the viewer follows each
+hash with `replaceState`, adding no history of its own. The public
 route is `GET /a/<slug>`; it returns 404 for an unknown or removed link, a
-sign-in gate for private links, and its responses are never cached. Only the
-owner runner and deployment admins can upload, change visibility or remove
-artifacts.
+private gate for private links, and its responses are never cached. On a
+private link, visitors can click **Request access** (`POST /a/<slug>/access-request`,
+rate-limited per IP and per page; API 129) with an optional name, then wait
+while the page polls `GET /a/<slug>/access-status` and reloads automatically
+once the owner flips it to **Anyone with link** from Mac, phone, or web (phones
+get a push when away, throttled per page, using an opaque push id so the page slug never leaves the deployment). Only the
+owner runner, deployment admins, and signed-in owner phones/browsers answering
+an access request can change visibility; only the owner runner and deployment
+admins can upload or remove artifacts.
+
+A page can declare tables of its own (API 121; the guide's "Pages with
+data"), parsed from its `<script id="threadbear-tables">` block by the runner
+(`runner/src/artifact-tables.ts`, shared with Convex) and kept in the
+`artifactData` component (`convex/components/artifactData/`), apart from
+Threadbear's tables. Only then does the viewer give the page
+`window.threadbear.data` and open `connect-src` to that one page's
+`POST /a/<slug>/data`; the page's own frame still has no network and asks the
+viewer by `postMessage`. That route answers CORS for any origin (the viewer is
+itself a sandboxed, opaque origin) and never reads cookies: a visitor gets
+only what each table's `access` allows on an **Anyone with link** page, and the
+owner, after the same sign-in gate (`?owner=1` on a public page), gets a
+two-hour bearer token that opens that one page's data (`artifactDataTokens`).
+Removing the web copy deletes its rows and tokens. Each load's sign-in
+(`POST /a/auth`) is counted before it writes anything, per phone or browser
+sign-in, per sign-in and page, per source, per page and deployment-wide
+(`VIEW_LIMITS` in `convex/artifacts.ts`, Daybreak 247; past one, a 429 and
+"Too many sign-ins"), and a sign-in keeps at most 8 live tickets and, of
+owner tokens, 8 for one page and 32 in all, the oldest going so the newest
+load always gets one that works. Revoking a sign-in, or its running out,
+deletes its tickets and owner tokens a batch at a time
+(`artifacts:dropSignInViews`). Writes from anyone without
+the owner's token are limited per source (the `X-Forwarded-For`
+address, hashed with the slug and keyed with `RUNNER_KEY`): a share of each
+table's rows (kept on the row as `source`, never returned) and a rate; and
+per page and deployment-wide (`VISITOR_WRITE_LIMITS` in `convex/artifacts.ts`,
+Daybreak 233). Only writes that go through count. The rates are counted in
+the component's `writeLimits` table, pruned hourly. Convex's cloud edge sets
+`X-Forwarded-For` to the caller's address itself, so a visitor can't make up
+sources; an IPv6 caller counts by its /56, and a source also has a limit
+across all pages. A self-hosted backend needs a proxy in front that does the
+same: without one a client's header passes through, and with no forwarded
+address at all every visitor counts as one source.
 
 ## Sharing
 
@@ -189,7 +253,7 @@ in `window.__reviewSent`).
 
 The browser holds a browser token (`convex/tokens.ts`) in localStorage. The
 Mac app gets one for it through the runner (docs/protocol/moves.md "Devices"):
-Settings › Phone & browser › "Open signed in" opens the site in the default
+Settings › Phone & browser › "Open signed in" (or clicking "Sign in with Threadbear" on a private HTML page or the sign-in screen, which deep-links `threadbear://sign-in` into a dedicated approval modal on your Mac) opens the site in the default
 browser with a one-use sign-in code in the link's `#fragment`, which the
 page trades for the token (`tokens:claim`) and wipes from the address bar,
 and the same tab lists the signed-in browsers with Revoke. Since 28 Oct
@@ -283,3 +347,5 @@ Commas and semicolons are refused so an address cannot change the image policy.
   still `npm run web:sign-in -- --qr`.
 - Sharing from an agent's tools (the iPhone and Android apps have it,
   from a thread's menu).
+
+Stored pictures are checked before browser decoding, including files uploaded by older runners. Compressed files stay below 10 MiB; canvases stay below 16 megapixels and 8,192 pixels per side. Animations allow at most 120 frames, 64 megapixels across composed frames and 64 megapixels per second. Four picture downloads run at once, with an aggregate 64 megapixel budget for decoded media near the viewport; offscreen pictures release their object URLs. Pictures outside these limits remain links to open deliberately. Remote comparison-board results are validated before storage and layout: 100 review summaries, 12 options, 48 shots and 96 agent marks total, bounded strings and finite coordinates.

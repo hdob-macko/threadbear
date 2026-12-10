@@ -61,8 +61,8 @@ import com.mikerosoft.threadbear.android.LocalModel
 import com.mikerosoft.threadbear.android.LocalSnackbar
 import com.mikerosoft.threadbear.android.NewThreadDraft
 import com.mikerosoft.threadbear.android.PhotoDecoding
+import com.mikerosoft.threadbear.android.retryUpload
 import com.mikerosoft.threadbear.android.sent
-import com.mikerosoft.threadbear.android.startUpload
 import com.mikerosoft.threadbear.android.upload
 import com.mikerosoft.threadbear.kit.BackendApi
 import com.mikerosoft.threadbear.kit.NewThreadChoices
@@ -91,7 +91,6 @@ fun NewThreadScreen(close: () -> Unit) {
     val context = LocalContext.current
     val colors = MaterialTheme.colorScheme
     val retry = remember { model.shell.retryDraft.value.also { model.shell.retryDraft.value = null } }
-    val startText = remember { model.shell.composeText.value.also { model.shell.composeText.value = null } }
     val box = rememberPhotoBox()
     val dictation = rememberDictation()
     val scope = rememberCoroutineScope()
@@ -132,9 +131,7 @@ fun NewThreadScreen(close: () -> Unit) {
     LaunchedEffect(Unit) {
         if (retry != null) {
             box.restore(retry.text, retry.photos)
-            retry.photos.forEach(model::startUpload)
-        } else if (startText != null && box.text.text.isEmpty()) {
-            box.restore(startText, emptyList())
+            retry.photos.forEach(model::retryUpload)
         }
         withFrameNanos { }
         runCatching { focus.requestFocus() }
@@ -168,7 +165,8 @@ fun NewThreadScreen(close: () -> Unit) {
     }
 
     fun start() {
-        val backend = model.backend.value ?: return
+        val pairingEpoch = model.currentPairingEpoch
+        if (model.liveBackend(pairingEpoch) == null) return
         if (starting != null) return
         dictation.stop()
         val message = box.message
@@ -176,26 +174,31 @@ fun NewThreadScreen(close: () -> Unit) {
         val photos = box.photos.toList()
         starting = scope.launch {
             try {
-                val images = model.upload(photos)
+                val uploaded = model.upload(photos, pairingEpoch)
                 if (canChooseRunner && runnerId == null) runnerId = NewThreadChoices.runner(runners, Instant.now())?.runnerId
+                val resolved = pickerContext.resolvedNewThreadSettings(draftSettings)
                 val draft = NewThreadDraft(
                     text = typed,
                     photos = photos,
                     runnerId = if (canChooseRunner) runnerId else null,
-                    modelId = modelId,
-                    effort = effort,
-                    poolId = if (canChoosePoolAndLogin) poolId else null,
-                    accountId = if (canChoosePoolAndLogin) accountId else null,
-                    provider = if (canChoosePoolAndLogin) provider else null,
+                    modelId = resolved.model,
+                    effort = resolved.effort,
+                    poolId = if (canChoosePoolAndLogin) resolved.poolId else null,
+                    accountId = if (canChoosePoolAndLogin) resolved.accountId else null,
+                    provider = if (canChoosePoolAndLogin) resolved.provider else null,
                 )
-                val commandId = backend.create(message, draft.runnerId, null, images, draft.settings)
-                sent(photos)
+                val live = model.liveBackend(pairingEpoch) ?: throw com.mikerosoft.threadbear.kit.TransportError.Server("Not connected.")
+                val commandId = live.create(message, draft.runnerId, null, uploaded.images, draft.settings, uploaded.videos)
+                if (model.currentPairingEpoch != pairingEpoch) return@launch
+                // Keep local video files until ShellModel drops the draft (succeeded or dismissed) so failed starts can retry.
+                sent(photos, deleteLocal = false)
                 model.shell.started(commandId, message, draft.runnerId, photos.size, draft)
+                box.clear()
                 close()
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
-                model.report(e)
+                if (model.currentPairingEpoch == pairingEpoch) model.report(e)
             } finally {
                 starting = null
             }
@@ -231,7 +234,7 @@ fun NewThreadScreen(close: () -> Unit) {
             Column(Modifier.fillMaxWidth().clip(RoundedCornerShape(16.dp)).background(colors.surfaceContainer).padding(start = 16.dp, end = 8.dp, top = 14.dp, bottom = 6.dp)) {
                 PhotoField(
                     box, "What should it do?", TextFieldLineLimits.MultiLine(4, 12),
-                    onPasteImages = if (photosOn) ({ uris -> box.add(uris.map { PhotoDecoding.fromUri(context, it, imagesOnly = true) }, model, scope) }) else null,
+                    onPasteImages = if (photosOn) ({ uris -> box.add(uris.map { PhotoDecoding.fromUri(context, it, imagesOnly = true) }, model) }) else null,
                     modifier = Modifier.padding(end = 8.dp),
                     readOnly = busy,
                     fieldModifier = Modifier.focusRequester(focus),
@@ -239,7 +242,8 @@ fun NewThreadScreen(close: () -> Unit) {
                 Spacer(Modifier.height(8.dp))
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     if (photosOn) {
-                        PhotoMenu(box) { open -> LabelButton("Add a photo", ComposeLine.Photo, enabled = !busy && box.room > 0, onClick = open) }
+                        val videosOn = api >= BackendApi.VIDEOS
+                        PhotoMenu(box) { open -> LabelButton(if (videosOn) "Photo or video" else "Add a photo", ComposeLine.Photo, enabled = !busy && box.room > 0, onClick = open) }
                     }
                     Spacer(Modifier.weight(1f))
                     if (dictation.isHearing) ListeningBar(dictation, Modifier.width(200.dp))
@@ -287,15 +291,44 @@ fun NewThreadScreen(close: () -> Unit) {
         ModelPickerSheet(
             context = pickerContext,
             now = now,
+            starredModels = model.starredModels,
+            onToggleStar = { prov, id -> model.toggleStarredModel(prov, id) },
             onDismiss = { pickerOpen = false },
             onPickModel = { row, column, pickedProvider ->
-                applySettings(pickerContext.draftForPickingModel(draftSettings, row, column, pickedProvider))
+                val next = pickerContext.draftForPickingModel(draftSettings, row, column, pickedProvider)
+                applySettings(next)
+                val poolId = if (column == com.mikerosoft.threadbear.kit.ModelPicker.UNPOOLED_COLUMN) null else column
+                model.rememberNewThreadPicker(
+                    poolId = poolId,
+                    provider = pickedProvider,
+                    modelId = row.id,
+                    effort = next.effort,
+                    folderKept = poolId?.let { pickerContext.pool(it)?.folderKept } == true,
+                )
             },
             onPickEffort = { level ->
-                applySettings(pickerContext.draftForEffort(draftSettings, level))
+                val next = pickerContext.draftForEffort(draftSettings, level)
+                applySettings(next)
+                model.rememberNewThreadPicker(
+                    poolId = pickerContext.poolId,
+                    provider = pickerContext.provider,
+                    modelId = null,
+                    effort = level,
+                    folderKept = pickerContext.pool?.folderKept == true,
+                )
             },
             onPickLogin = { pickedAccountId, column ->
-                applySettings(pickerContext.draftForLogin(draftSettings, pickedAccountId, column))
+                val next = pickerContext.draftForLogin(draftSettings, pickedAccountId, column)
+                applySettings(next)
+                if (pickedAccountId == null && column != com.mikerosoft.threadbear.kit.ModelPicker.UNPOOLED_COLUMN) {
+                    model.rememberNewThreadPicker(
+                        poolId = column,
+                        provider = next.provider,
+                        modelId = null,
+                        effort = null,
+                        folderKept = pickerContext.pool(column)?.folderKept == true,
+                    )
+                }
             },
         )
     }

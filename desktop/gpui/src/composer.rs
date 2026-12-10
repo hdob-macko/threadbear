@@ -725,7 +725,7 @@ impl Composer {
     }
 
     /// A card's or thread's chip is its link in the draft (composer_inline.rs).
-    fn draft(&self, cx: &App) -> (String, Vec<ImageRef>) {
+    pub(crate) fn draft(&self, cx: &App) -> (String, Vec<ImageRef>) {
         let text = self.input.read(cx).value().to_string();
         let end = text.len();
         threadbear_core::inline_chips::draft_in(&text, &self.box_chips(cx), 0..end)
@@ -817,7 +817,84 @@ impl Composer {
 
     /// Whether there's anything to send (ComposerView.canSend).
     fn can_send(&self, cx: &App) -> bool {
-        !self.loading_pictures(cx) && self.has_send_content(cx)
+        !self.loading_pictures(cx)
+            && self.has_send_content(cx)
+            && self.paused_coordinator(cx).is_none()
+    }
+
+    /// Paused project coordinator for this thread, plus whether Pause/Resume
+    /// is currently in flight.
+    fn paused_coordinator(
+        &self,
+        cx: &App,
+    ) -> Option<(threadbear_core::coordinators::Coordinator, bool)> {
+        let id = self.thread_id.as_deref()?;
+        let app = self.app.upgrade()?;
+        let t = app.read(cx);
+        let coordinator = t.coordinator_for_thread(id)?;
+        if coordinator.state != threadbear_core::coordinators::State::Paused {
+            return None;
+        }
+        let busy = t
+            .coordinators
+            .busy
+            .contains(&format!("pause:{}", coordinator.project_id));
+        Some((coordinator.clone(), busy))
+    }
+
+    /// Quiet banner at the top of the composer when this thread's project
+    /// coordinator is paused, with a one-click Resume button.
+    fn render_paused_coordinator_box(&self, cx: &App) -> Option<AnyElement> {
+        use gpui_kit::component::button::{Button, ButtonVariants as _};
+        use gpui_kit::component::Disableable as _;
+        let (coordinator, busy) = self.paused_coordinator(cx)?;
+        let app = self.app.clone();
+        let secondary = style::secondary_text(cx);
+        let text = "This coordinator is paused. Resume it to send work, or hibernate or archive it from the sidebar.";
+        let row = h_flex()
+            .w_full()
+            .px(px(style::COMPOSER_PADDING))
+            .py(px(10.))
+            .gap(px(8.))
+            .items_center()
+            .text_size(px(style::size::LABEL))
+            .line_height(px(16.))
+            .child(
+                div().flex_none().child(
+                    crate::icons::symbol("pause.circle")
+                        .with_size(px(13.))
+                        .text_color(secondary),
+                ),
+            )
+            .child(
+                div()
+                    .id("composer-coordinator-paused-text")
+                    .flex_1()
+                    .min_w_0()
+                    .text_color(secondary)
+                    .child(text),
+            )
+            .child(
+                Button::new("composer-coordinator-resume")
+                    .label("Resume")
+                    .small()
+                    .secondary()
+                    .loading(busy)
+                    .disabled(busy)
+                    .tooltip("Resume this coordinator and its helpers")
+                    .on_click(move |_, _, cx| {
+                        if let Some(app) = app.upgrade() {
+                            app.update(cx, |this, cx| this.pause_coordinator(&coordinator, cx));
+                        }
+                    }),
+            );
+        Some(
+            v_flex()
+                .w_full()
+                .child(row)
+                .child(div().w_full().h(gpui_kit::px(1.)).bg(style::hairline(cx)))
+                .into_any_element(),
+        )
     }
 
     fn has_send_content(&self, cx: &App) -> bool {
@@ -829,6 +906,9 @@ impl Composer {
             // A changed draft's chip says it goes with the message, so it
             // can go on its own (composer_drafts.rs).
             || self.has_pending_drafts(cx)
+            // Ticks on the review beside the thread are an answer by
+            // themselves (review_window/pane.rs).
+            || self.has_review_pane_picks(cx)
     }
 
     /// AppModel.send: the box empties at once and the message shows dimmed
@@ -847,11 +927,24 @@ impl Composer {
         if self.moving_line(cx).is_some() {
             return;
         }
+        // A paused coordinator rejects messages on the runner; the banner over
+        // the composer has Resume so Return doesn't fire a doomed send.
+        if self.paused_coordinator(cx).is_some() {
+            return;
+        }
         if self.thread_id.is_none() {
             return self.send_new_thread(window, cx);
         }
         if self.editing.is_some() {
             return self.send_edit(cx);
+        }
+        if self.run_bang_command(window, cx) {
+            return;
+        }
+        // With something ticked on the review beside the thread, the box's
+        // words are that review's answer (review_window/pane.rs).
+        if self.send_review_pane_answer(window, cx) {
+            return;
         }
         let (draft_text, images) = self.draft(cx);
         // Pictures from the asks' boxes come first, numbered as the answers
@@ -864,7 +957,25 @@ impl Composer {
         // the agent to use his words (draft_boxes.rs).
         let thread = self.thread_id.clone().unwrap_or_default();
         let edits = crate::draft_boxes::unsent_edits(&thread, cx);
-        let words = [words, edits.clone()]
+        // The Storybook story beside the thread, when its chip shows and
+        // there's a message for it to go with (story_chip.rs).
+        let story = (!words.is_empty() || !images.is_empty() || !edits.is_empty())
+            .then(|| self.story_line(&words, cx))
+            .flatten();
+        let story_words = story
+            .as_ref()
+            .and_then(|(_, line)| line.clone())
+            .unwrap_or_default();
+        // The same for the option on show in the review beside the thread
+        // (review_window/pane.rs).
+        let review_at = (!words.is_empty() || !images.is_empty() || !edits.is_empty())
+            .then(|| self.review_pane_at(cx))
+            .flatten();
+        let review_words = review_at
+            .as_ref()
+            .map(|at| at.line.clone())
+            .unwrap_or_default();
+        let words = [words, story_words, review_words, edits.clone()]
             .into_iter()
             .filter(|w| !w.is_empty())
             .collect::<Vec<_>>()
@@ -899,13 +1010,86 @@ impl Composer {
             card: picks,
             as_sent: None,
         };
+        let is_command = text.trim_start().starts_with('/');
         pane.update(cx, |p, cx| {
             p.send_message(text, images_to_send, answers, Some(restore), composer, cx)
         });
         if !edits.is_empty() {
             crate::draft_boxes::note_edits_sent(&thread, cx);
         }
+        if let Some((story, _)) = &story {
+            self.story_sent(story);
+        }
+        if let Some(at) = &review_at {
+            self.review_pane_told(at, cx);
+        }
+        if !is_command {
+            self.close_review_pane_on_send(cx);
+        }
         cx.notify();
+    }
+
+    /// A message that starts with `!` (and has no pictures) is a command for
+    /// the thread's Terminal, as in Claude Code's bash mode: the Terminal
+    /// opens, it runs there with Return pressed, and the agent never sees
+    /// it. Only ever what's typed in this box: a command out of a reply
+    /// waits at the prompt for Return. A card of asks stays as it was, as a
+    /// `!` line is never an answer (Ville, 25 Nov: it went out as one). The
+    /// box empties at once; the words come back with a note when the shell
+    /// can't take them. False when it isn't one, so it sends as usual.
+    fn run_bang_command(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let (text, images) = self.draft(cx);
+        let Some(command) = threadbear_core::terminal::bang_command(&text) else {
+            return false;
+        };
+        if !images.is_empty() {
+            return false;
+        }
+        let (Some(thread), Some(app)) = (self.thread_id.clone(), self.app.upgrade()) else {
+            return false;
+        };
+        let block = threadbear_core::terminal::ShellBlock {
+            command: command.to_owned(),
+        };
+        let task = app.update(cx, |a, cx| {
+            crate::terminal::put_in_terminal(a, block, &thread, true, window, cx)
+        });
+        let Some(task) = task else {
+            // Where a play icon would be missing: the words stay in the box.
+            app.update(cx, |a, cx| {
+                a.show_error(
+                    "A ! command runs in the thread's Terminal, which only a thread on this Mac, open in the main panel, has. The words are still in the box."
+                        .into(),
+                    cx,
+                )
+            });
+            return true;
+        };
+        let typed = self.input.read(cx).value().to_string();
+        self.input.update(cx, |s, cx| s.set_value("", window, cx));
+        cx.spawn_in(window, async move |this, cx| {
+            use crate::terminal::PutOutcome;
+            let why = match task.await {
+                Some(PutOutcome::Typed | PutOutcome::AlreadyThere) => return,
+                Some(PutOutcome::Occupied) => {
+                    "Another command is waiting for Return in the Terminal, so this one is back in the box."
+                }
+                _ => "The Terminal is busy, so the command is back in the box.",
+            };
+            this.update_in(cx, |this, window, cx| {
+                // Not over anything typed since.
+                if this.input.read(cx).value().is_empty() {
+                    this.input.update(cx, |s, cx| s.set_value(typed, window, cx));
+                }
+                if let Some(app) = this.app.upgrade() {
+                    app.update(cx, |a, cx| a.show_error(why.into(), cx));
+                }
+            })
+            .ok();
+        })
+        .detach();
+        cx.notify();
+        true
     }
 
     /// `AppModel.send(threadId: nil)`: the new-thread page's box. The words
@@ -941,8 +1125,8 @@ impl Composer {
         })
     }
 
-    /// The Stop button (⌘. goes through ThreadPane::stop too).
-    fn stop(&mut self, cx: &mut Context<Self>) {
+    /// The Stop button, and ⌘. (shell.rs).
+    pub(crate) fn stop(&mut self, cx: &mut Context<Self>) {
         self.stopping = Some(crate::now_ms());
         if let Some(pane) = self.pane() {
             pane.update(cx, |p, cx| p.stop(cx));
@@ -1266,7 +1450,11 @@ impl Composer {
         self.take_clipboard_in(&target, item, window, cx)
     }
 
-    fn take_native_paste(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+    pub(crate) fn take_native_paste(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
         if !self.can_take_pictures(cx) {
             return false;
         }
@@ -1505,6 +1693,9 @@ impl Composer {
         for (id, path) in ids.into_iter().zip(paths) {
             self.import_picture(id, path, target.downgrade(), window, cx);
         }
+        if *target != self.input {
+            self.notify_transcript_card(cx);
+        }
         cx.notify();
     }
 
@@ -1667,6 +1858,9 @@ impl Composer {
                 }
             }
         }
+        if target != self.input {
+            self.notify_transcript_card(cx);
+        }
         cx.notify();
     }
 
@@ -1754,6 +1948,9 @@ impl Composer {
         if let Some(range) = Self::chip_range(target, &id, cx) {
             Self::remove_chip_range(target, range, window, cx);
         }
+        if *target != self.input {
+            self.notify_transcript_card(cx);
+        }
         cx.notify();
     }
 
@@ -1795,7 +1992,7 @@ impl Composer {
     /// The box emptied: its chips' pictures and links go too, unless an edit
     /// is holding the box from before it, whose chips still point at them
     /// (Schedule… during an edit took them, Codex, 18 Nov).
-    fn forget_chips(&mut self) {
+    pub(crate) fn forget_chips(&mut self) {
         if self.editing.is_none() {
             self.pictures.clear();
             self.mentions.clear();
@@ -2234,6 +2431,14 @@ impl Composer {
         }
         if running && !can_send {
             let (fg, bg) = (cx.theme().background, cx.theme().foreground);
+            let stop_key = self.app.upgrade().and_then(|a| {
+                a.read(cx)
+                    .shortcut_display(threadbear_core::shortcuts::ShortcutCommand::Stop)
+            });
+            let stop_tip = match &stop_key {
+                Some(key) => format!("Stop ({key})"),
+                None => "Stop".to_owned(),
+            };
             return circle()
                 .id("composer-stop")
                 .test_support()
@@ -2246,23 +2451,18 @@ impl Composer {
                 // button doesn't look quite right").
                 .child(div().size(px(9.)).rounded(px(2.)).bg(fg))
                 .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.stop(cx)))
-                .tip(if cfg!(target_os = "macos") {
-                    "Stop (⌘.)"
-                } else {
-                    "Stop (Ctrl+.)"
-                })
+                .tip(stop_tip)
                 // Its key to the left while ⌘ is held (key_hints.rs).
                 .relative()
                 .children(crate::key_hints::hint(
-                    self.app.upgrade().and_then(|a| {
-                        a.read(cx)
-                            .shortcut_display(threadbear_core::shortcuts::ShortcutCommand::Stop)
-                    }),
+                    stop_key,
                     crate::key_hints::Placement::Before,
                 ))
                 .into_any_element();
         }
-        let tip = if running {
+        let tip = if self.paused_coordinator(cx).is_some() {
+            "Resume this coordinator before sending work"
+        } else if running {
             "Send (into this turn)"
         } else {
             "Send (Return)"
@@ -2414,6 +2614,7 @@ impl Composer {
                     });
                 }
             })
+            .relative()
             .child(
                 bare_textarea(Textarea::new(&self.input))
                     .disabled(creating)
@@ -2454,6 +2655,14 @@ impl Composer {
                         }
                     }),
             )
+            .children(crate::key_hints::hint(
+                self.app.upgrade().and_then(|a| {
+                    a.read(cx).shortcut_display(
+                        threadbear_core::shortcuts::ShortcutCommand::FocusMessageBox,
+                    )
+                }),
+                crate::key_hints::Placement::InsideRight,
+            ))
     }
 
     /// The card over a chip while the pointer rests on it: the picture, to
@@ -2512,9 +2721,11 @@ impl Render for Composer {
         // With answers picked the box is for anything else; under asks with
         // none picked it's the way to answer in other words.
         let moving = self.moving_line(cx);
+        let paused_coordinator = self.paused_coordinator(cx).is_some();
         let placeholder: SharedString = match &moving {
             Some(line) => line.clone().into(),
             None if self.editing.is_some() => "Your message…".into(),
+            None if paused_coordinator => "Coordinator is paused. Resume above to send…".into(),
             None => self.card_placeholder(cx).into(),
         };
         if self.shown_placeholder != placeholder {
@@ -2534,8 +2745,9 @@ impl Render for Composer {
         // Right-click it to send the message later (composer_send.rs).
         let send_button = self.with_send_menu(send_button, cx);
         let controls = self.render_controls(send_button, window, cx);
-        // The box: the limit box and the open card, each over a line, then
-        // the message.
+        // The box: the limit box, paused coordinator banner and open card, each
+        // over a line, then the message.
+        let paused_banner = self.render_paused_coordinator_box(cx);
         let limit = self.render_limit_box(window, cx);
         // A thread on a virtual runner whose login needs a cloud token
         // (token_card.rs), in the same place.
@@ -2569,6 +2781,11 @@ impl Render for Composer {
         // Drafts he's changed in this thread's replies, which go with the
         // message: a chip each, so it's plain they do (composer_drafts.rs).
         let draft_chips = self.render_draft_chips(cx);
+        // The Storybook story beside the thread, which goes too (story_chip.rs).
+        let story_chip = self.render_story_chip(cx);
+        // The ticks on the review beside the thread, and which of its
+        // options is on show (review_window/pane.rs).
+        let review_chips = self.render_review_pane_chips(cx);
         let needs_you = self.open_card(cx).is_some_and(|c| !c.is_done());
         // The slash palette, on the box's top edge, or else the # thread
         // picker, on the text's (thread_palette.rs).
@@ -2605,6 +2822,8 @@ impl Render for Composer {
             .children(editing_banner)
             .children(answer_chips)
             .children(draft_chips)
+            .children(story_chip)
+            .children(review_chips)
             .when_some(strip, |s, strip| s.child(strip))
             // The # picker hangs off the text, not the box's top: with a
             // card or chips over the text it sat a card's height away from
@@ -2699,6 +2918,7 @@ impl Render for Composer {
                                 }),
                             )
                             .children(token_card)
+                            .children(paused_banner)
                             .children(limit)
                             .children(card)
                             .child(body)

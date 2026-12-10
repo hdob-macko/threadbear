@@ -211,7 +211,8 @@ for (const mode of MODES) {
 }
 
 test('every read the gate lets through is a real read, not a change', () => {
-  for (const m of GATED_READS) assert.doesNotMatch(m.split('.').pop()!, /^(create|update|delete|set|save|respond|press|trust|run|pair|revoke|restart|answer|edit|share|move|merge|send)/i, m);
+  for (const m of GATED_READS) assert.doesNotMatch(m.split('.').pop()!, /^(create|update|delete|set|save|respond|press|trust|run|pair|revoke|restart|answer|edit|share|move|merge|send|refresh)/i, m);
+  assert.equal(GATED_READS.has('usage.refresh'), false);
 });
 
 test('a thread on Full access still has the lot, through its key', async () => {
@@ -260,6 +261,24 @@ test("a Full access thread can't make a year-long token, here or on another runn
     }
     // Nor send this Mac's logins to another runner (login-share.ts).
     await assert.rejects(c.call('runners.shareLogins', { runnerId: 'cb921b2447ea', on: true }), /user's to do/);
+    // Nor switch on, open or approve a runner's screen (screen.ts).
+    for (const [method, params] of [['screen.set', { runnerId: 'cb921b2447ea', on: true }], ['screen.open', { runnerId: 'cb921b2447ea' }], ['screen.approve', { runnerId: 'cb921b2447ea' }]] as const) {
+      await assert.rejects(c.call(method, params), /user's to switch on and open/, method);
+    }
+    c.close();
+  } finally {
+    await server.close();
+  }
+});
+
+test("a Full access thread can't call the methods between runners (drain.*)", async () => {
+  const { h, server, token, url } = await serve();
+  const me = thread(h, 'full');
+  try {
+    const c = await as(url, token, me.id);
+    for (const [method, params] of [['drain.tasks', { op: 'create', args: [{ projectId: 'p1', title: 'x', state: 'bad' }] }], ['drain.projects', { op: 'list', args: [{}] }], ['drain.hello', {}]] as const) {
+      await assert.rejects(c.call(method, params), /Only a runner/);
+    }
     c.close();
   } finally {
     await server.close();
@@ -853,7 +872,8 @@ test('the process lookup finds a real connection through lsof and ps', async () 
     // The runner's 3 s limit is for live connections; on a loaded Mac lsof
     // alone took longer, so this real lookup gets the suite's patience.
     const lookupMs = PATIENCE_MS;
-    assert.equal(who(await threadOfSocket(sock, { registry, known: () => true, log: nullLogger, lookupMs })), 'th9');
+    const { ownThreadMarks: inheritedMarks } = await import('../../src/peer.ts');
+    assert.equal(who(await threadOfSocket(sock, { registry, known: () => true, log: nullLogger, lookupMs, own: await inheritedMarks() })), 'th9');
     // Under another process: its parent (this test) is the CLI.
     const up = { threadOfPid: (p: number) => (p === process.pid ? 'th8' : undefined) };
     assert.equal(who(await threadOfSocket(sock, { registry: up, known: () => true, log: nullLogger, lookupMs })), 'th8');
@@ -918,7 +938,7 @@ test('the process lookup names the process on this exact connection, not another
   }
 });
 
-test('the registry names a thread only for a live CLI, and sees a draining runner\'s', async () => {
+test('the registry names a live CLI and accepts only authenticated draining entries', async () => {
   const { ProcessRegistry } = await import('../../src/proc.ts');
   const dir = fs.mkdtempSync(path.join(process.env.TMPDIR ?? '/tmp', 'tb-reg-'));
   try {
@@ -931,12 +951,16 @@ test('the registry names a thread only for a live CLI, and sees a draining runne
     const { processInfo } = await import('../../src/proc.ts');
     const lstart = processInfo(process.pid)!.lstart;
     fs.writeFileSync(path.join(dir, 'children-99.json'), JSON.stringify([{ pid: process.pid, command: 'x', startedAt: 'x', lstart, threadId: 'th2' }]));
+    assert.equal(await r.threadOfPid(process.pid), undefined, 'writable files never authorize');
+    r.foreignEntries = async () => [{ pid: process.pid, command: 'x', startedAt: 'x', lstart, threadId: 'th2' }];
     assert.equal(await r.threadOfPid(process.pid), 'th2');
     fs.writeFileSync(path.join(dir, 'children-99.json'), JSON.stringify([{ pid: process.pid, command: 'x', startedAt: 'x', lstart: 'some other start', threadId: 'th2' }]));
-    assert.equal(await r.threadOfPid(process.pid), undefined, 'a recycled pid');
+    r.foreignEntries = async () => [{ pid: process.pid, command: 'x', startedAt: 'x', lstart: 'some other start', threadId: 'th2' }];
+    await assert.rejects(r.threadOfPid(process.pid), /process/);
     // A draining runner's CLI whose start can't be read: no answer, not "not that thread" (finding 175 reviews).
     const { StaleProcess } = await import('../../src/proc.ts');
     fs.writeFileSync(path.join(dir, 'children-99.json'), JSON.stringify([{ pid: 2 ** 22 + 17, command: 'x', startedAt: 'x', lstart, threadId: 'th2' }]));
+    r.foreignEntries = async () => [{ pid: 2 ** 22 + 17, command: 'x', startedAt: 'x', lstart, threadId: 'th2' }];
     await assert.rejects(r.threadOfPid(2 ** 22 + 17), (e) => e instanceof StaleProcess);
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
@@ -1609,6 +1633,8 @@ test('on Windows a connection is placed by the Threadbear jobs its process is in
   assert.deepEqual(await threadOfSocket(sockAt, { ...base, jobsOf: inJobs(job('a')) }), { kind: 'thread', threadId: 'mine' });
   // In another runner's thread's job: turned away.
   await assert.rejects(threadOfSocket(sockAt, { ...base, jobsOf: inJobs(job('c')) }), (e) => e instanceof ForeignPeer);
+  const inheritedKey = 'a'.repeat(64);
+  assert.deepEqual(await threadOfSocket(sockAt, { ...base, jobsOf: inJobs(job('c')), legacyDraining: (id) => id === 'mine', keyOf: () => inheritedKey, envOf: async (pids) => new Map(pids.map((pid) => [pid, `THREADBEAR_THREAD_ID=mine THREADBEAR_THREAD_KEY=${inheritedKey}`])) }), { kind: 'thread', threadId: 'mine' }, 'a legacy draining key still connects at its capped authority');
   // ...unless this runner was started in that job (a dev runner from that thread's shell).
   assert.deepEqual(await threadOfSocket(sockAt, { ...base, jobsOf: inJobs(job('c')), own: { keys: new Set(), ids: new Set(), jobs: new Set([job('c')]) } }), { kind: 'owner' });
   // A dev runner's own thread inside it: that thread.
@@ -1648,4 +1674,92 @@ test("on Windows the helper's environ and jobsOf questions asked together go as 
   // A failed question fails only those it was for.
   const failing = batched(async () => { throw new Error('the helper exited'); });
   await assert.rejects(failing([9]), /exited/);
+});
+
+// Daybreak finding 222: calls on one connection run side by side, so a
+// thread's own key can start a schedules.create, lower itself in the next
+// frame, and have the create land afterwards. The gate stamps the mode the
+// create was allowed at, and the scheduler checks it again as it saves.
+test('auto: a schedule made over a thread key is refused if the thread lowers itself while it waits', async () => {
+  const { h, server, token, url, scheduler } = await serve();
+  const me = thread(h, 'auto');
+  let release!: () => void;
+  const held = new Promise<void>((r) => (release = r));
+  // Finding the runner it's for waits, as the backend would.
+  const s = scheduler as unknown as { resolveRunner(id: string): Promise<string> };
+  const resolve = s.resolveRunner.bind(scheduler);
+  s.resolveRunner = async (id) => {
+    await held;
+    return resolve(id);
+  };
+  try {
+    const c = await as(url, token, me.id);
+    const at = new Date(Date.now() + 60_000).toISOString();
+    const made = c.call('schedules.create', { text: 'x', at, cwd: h.home, accountId: 'claude-3', runnerId: 'runner', title: 'Stale' });
+    await c.call('threads.update', { threadId: me.id, permissionMode: 'ask' });
+    assert.equal(h.runner.get(me.id).permissionMode, 'ask');
+    release();
+    await assert.rejects(made, (e: { code?: number; message?: string }) => refused(e) && /less access now/.test(e.message ?? ''));
+    assert.equal(scheduler.list().find((x) => x.title === 'Stale'), undefined, 'no Auto schedule kept');
+    // At the mode it has now, the same call goes through.
+    const ok = await c.call<{ schedule: { permissionMode?: string } }>('schedules.create', { text: 'x', at, cwd: h.home, accountId: 'claude-3', runnerId: 'runner', title: 'Fine' });
+    assert.equal(ok.schedule.permissionMode, 'ask');
+    c.close();
+  } finally {
+    await server.close();
+  }
+});
+
+test("the gate stamps a thread's own mode on what it creates, whatever the call says", () => {
+  const h = makeHarness();
+  const me = thread(h, 'auto');
+  const full = thread(h, 'full');
+  const gate = new CallerGate({ runner: h.runner });
+  assert.equal(gate.check(me.id, 'schedules.create', { text: 'x', creatorMode: 'full' }).creatorMode, 'auto');
+  assert.equal(gate.check(me.id, 'threads.create', { text: 'x', creatorMode: 'full' }).creatorMode, 'auto');
+  assert.equal(gate.check(full.id, 'threads.create', { text: 'x', creatorMode: 'ask' }).creatorMode, 'full');
+});
+
+test("a limited thread's key can't start a thread above Ask on another runner, which couldn't check it again", () => {
+  const h = makeHarness();
+  const me = thread(h, 'auto');
+  const gate = new CallerGate({ runner: h.runner });
+  assert.throws(() => gate.check(me.id, 'threads.create', { text: 'x', runnerId: 'r-other' }), (e: { code?: number; message?: string }) => refused(e) && /create_thread/.test(e.message ?? ''));
+  assert.equal(gate.check(me.id, 'threads.create', { text: 'x', runnerId: 'r-other', permissionMode: 'ask' }).permissionMode, 'ask');
+  assert.equal(gate.check(me.id, 'threads.create', { text: 'x' }).permissionMode, 'auto', 'here, as before');
+});
+
+test("a limited thread's key can't schedule new threads above Ask on another runner", () => {
+  const h = makeHarness();
+  const me = thread(h, 'auto');
+  const scheduler = new Scheduler({ runner: h.runner, home: h.home, clock: h.clock, log: nullLogger, zone: () => 'UTC' });
+  const gate = new CallerGate({ runner: h.runner, schedules: scheduler });
+  assert.throws(() => gate.check(me.id, 'schedules.create', { text: 'x', cron: '@daily', runnerId: 'r-other' }), (e: { code?: number }) => refused(e));
+  assert.equal(gate.check(me.id, 'schedules.create', { text: 'x', cron: '@daily', runnerId: 'r-other', permissionMode: 'ask' }).permissionMode, 'ask');
+});
+
+test("which page's Data view is open, and when its rows change, reaches the app but no agent", async () => {
+  const { h, server, token, url } = await serve();
+  const me = thread(h, 'full');
+  try {
+    const owner = await RunnerClient.connect(url, token);
+    const agent = await as(url, token, me.id);
+    const heard = { owner: [] as string[], agent: [] as string[] };
+    owner.onNotification((m) => heard.owner.push(m));
+    agent.onNotification((m) => heard.agent.push(m));
+    h.runner.publish({ method: 'artifacts.dataChanged', params: { path: '/Users/me/party.html' } });
+    // A note every client gets, after it: once both have it, the first has arrived where it was going.
+    h.runner.publish({ method: 'recipes.updated', params: {} });
+    const until = Date.now() + 5000;
+    while ((!heard.owner.includes('recipes.updated') || !heard.agent.includes('recipes.updated')) && Date.now() < until) {
+      await new Promise((r) => setImmediate(r));
+    }
+    assert.ok(heard.owner.includes('artifacts.dataChanged'));
+    assert.ok(heard.agent.includes('recipes.updated'));
+    assert.ok(!heard.agent.includes('artifacts.dataChanged'));
+    owner.close();
+    agent.close();
+  } finally {
+    await server.close();
+  }
 });

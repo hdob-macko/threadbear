@@ -1,5 +1,4 @@
-// runner.json's claudeLogins (the claudeLogins experiment,
-// src/experiments/claudeLogins.md): Claude config folders someone already
+// runner.json's claudeLogins: Claude config folders someone already
 // signs in to by hand, such as ~/.claude-personal, run as logins of their own
 // without moving them into the accounts folder.
 //
@@ -10,7 +9,6 @@
 // only resolved to compare them.
 import fs from 'node:fs';
 import path from 'node:path';
-import { isDirectory } from './fsutil.ts';
 import { ACP_AGENTS } from './adapters/acp/agents.ts';
 
 export type ClaudeLogin = { id: string; dir: string };
@@ -116,6 +114,7 @@ export function claudeLoginsToAdd(
   logins: readonly ClaudeLogin[],
   taken: { ids: Iterable<string>; dirs: Iterable<string> },
   forbidden: { never?: readonly string[]; notIn?: readonly string[] } = {},
+  onScanError?: () => void,
 ): ClaudeLogin[] {
   const ids = new Set(taken.ids);
   const dirs = new Set([...taken.dirs].map(sameFolderKey));
@@ -123,7 +122,14 @@ export function claudeLoginsToAdd(
   const notIn = new Set((forbidden.notIn ?? []).map(sameFolderKey));
   const out: ClaudeLogin[] = [];
   for (const login of logins) {
-    if (!isDirectory(login.dir)) continue;
+    let dirOk = false;
+    try {
+      dirOk = fs.statSync(login.dir).isDirectory();
+    } catch (e) {
+      const code = (e as NodeJS.ErrnoException | undefined)?.code;
+      if (code !== 'ENOENT' && code !== 'ENOTDIR') onScanError?.();
+    }
+    if (!dirOk) continue;
     const key = sameFolderKey(login.dir);
     const clash = ids.has(login.id)
       ? 'another login has that id'

@@ -2,27 +2,38 @@ import type { HighlightState } from './highlights.ts';
 import type { CiRunsState } from './ci-runs.ts';
 import fs from 'node:fs';
 import path from 'node:path';
-import type { WaitingForRoom, Ask, AskAnswer, NeedsWho, DesignReview, ReplyButton, ReviewDraft, EffortLevel, MessageOrigin, PanelRequest, PermissionMode, ThreadShare, PersistedEvent, Provider, ArchivedBy, ArchiveVerdict, Subagent, ThreadProject, ThreadSchedule, ThreadStartedBy, ThreadStatus, ImageRef, LooseEnd, ContextUsage, LabReviewLedger, ReviewFinding } from './protocol.ts';
+import type { WaitingForRoom, Ask, AskAnswer, NeedsWho, DesignReview, ReplyButton, ReviewDraft, EffortLevel, MessageOrigin, PanelRequest, PermissionMode, ThreadShare, PersistedEvent, Provider, ArchivedBy, ArchiveVerdict, Subagent, ThreadProject, ThreadSchedule, ThreadStartedBy, ThreadStatus, OutsideMark, ImageRef, LooseEnd, ContextUsage, LabReviewLedger, ReviewFinding } from './protocol.ts';
 import { atomicWriteFileSync, readJsonSync } from './fsutil.ts';
 import { paths } from './config.ts';
 import type { WorktreeRecord } from './worktrees.ts';
 import type { LateChecks, WakeWhen } from './wake-when.ts';
+import type { RuleAsk } from './rule-cards.ts';
+import type { ThreadMoving } from './moves.ts';
+import type { SiblingNote } from './cross-thread.ts';
 
 // Review by another lab's ledger as the runner keeps it: what goes on the
 // card (LabReviewLedger), plus where it is. delivered: the latest round's
 // findings went to the agent; answered: the round whose answers the
 // agent's turn gave (and the card showed).
-export type LabLedger = LabReviewLedger & { delivered?: number; answered?: number };
+// baseLines, fixLines: a fix-size cap's counts, gone since 7 Dec 2026; kept
+// in the type so ledgerCard still strips them from older records.
+// cause: the reviewer's word on whether the change caused a finding or it
+// was there before. The runner's own: the card and the backend don't get it.
+export type LedgerFinding = ReviewFinding & { cause?: 'change' | 'before' };
+export type LabLedger = Omit<LabReviewLedger, 'findings'> & { findings: LedgerFinding[]; delivered?: number; answered?: number; baseLines?: number; fixLines?: number; basePanel?: true };
 // A reviewer's verdict: its findings, none when nothing holds up.
-export type ReviewVerdict = { findings: Pick<ReviewFinding, 'severity' | 'claim' | 'where' | 'case'>[] };
+export type ReviewVerdict = { findings: Pick<LedgerFinding, 'severity' | 'claim' | 'where' | 'case' | 'cause'>[] };
 
-export type QueuedSend = { helperRunId?: string; beforeMessage?: true; retryAfterInterrupt?: true; preserveSchedule?: boolean; scheduledSince?: number; turnId: string; text: string; images: ImageRef[]; origin?: MessageOrigin; wakeReason?: string; scheduleId?: string; reviewId?: string; reviewResponse?: ReviewDraft; answers?: AskAnswer[]; editOf?: number; ceiling?: PermissionMode; seq?: number };
+// `notOwner`: sent with a key or by an agent, not written by Mike
+// (runner/messages.ts fromMike), kept so it still isn't his once queued.
+export type QueuedSend = { helperRunId?: string; beforeMessage?: true; retryAfterInterrupt?: true; preserveSchedule?: boolean; scheduledSince?: number; waitForRoom?: 'reset' | 'message'; turnId: string; text: string; images: ImageRef[]; videos?: ImageRef[]; origin?: MessageOrigin; wakeReason?: string; scheduleId?: string; reviewId?: string; reviewResponse?: ReviewDraft; answers?: AskAnswer[]; editOf?: number; ceiling?: PermissionMode; seq?: number; outside?: string; byOwner?: true; notOwner?: true };
 
 // What thread.json holds: the public summary fields plus a few internal ones.
 // A report held for a thread from one it started (runner/nested.ts).
 // `ceiling`: the most access the starter may have when it's passed on
 // (runner/ceiling.ts).
-export type HeldReport = { from: string; text: string; at: string; ceiling?: PermissionMode };
+// `outside`: written while its sender read an email (runner/outside.ts).
+export type HeldReport = { from: string; text: string; at: string; ceiling?: PermissionMode; outside?: string };
 // An email kept for a thread's next turn (runner/mail.ts).
 export type HeldMail = { text: string; at: string };
 export type PressNote = { id: string; line: string; told?: { seq: number; inFlight?: boolean } };
@@ -60,10 +71,10 @@ export function cleanPresses(raw: unknown): PressNote[] | undefined {
 // summary and the start loop walk these for every thread: `presses: {}`,
 // then `queue: {}`, stopped the runner at every start (security review and
 // Muse's review of the fix, 11 Nov 2026, finding 96). True if it changed.
-const OBJECT_LISTS = ['heldReports', 'heldMail', 'waitingOn', 'reviews', 'buttons', 'subagents', 'projects', 'rewinds', 'queue', 'messageRecoveries'];
-const STRING_LISTS = ['reviewDeliveries', 'allowRules', 'pendingApprovals', 'projectsLeft', 'projectsTold'];
+const OBJECT_LISTS = ['heldReports', 'heldMail', 'waitingOn', 'pendingReview', 'reviews', 'buttons', 'subagents', 'projects', 'rewinds', 'queue', 'messageRecoveries'];
+const STRING_LISTS = ['reviewDeliveries', 'allowRules', 'pendingApprovals', 'projectsLeft', 'projectsTold', 'vaultTold', 'vaultViews', 'ruleNews'];
 const NUMBER_LISTS = ['interruptedMessages', 'withheldSeqs'];
-const OBJECTS = ['wakeCeiling', 'needs', 'looseEnds', 'stoppedWork', 'stoppedMidTurn', 'highlights', 'worktree', 'handoff', 'moved', 'startedBy', 'labReview', 'labReviewOwed', 'reviewVerdict', 'finished', 'lateChecks', 'wakeNews'];
+const OBJECTS = ['wakeCeiling', 'interruptedCeilings', 'needs', 'looseEnds', 'stoppedWork', 'stoppedMidTurn', 'highlights', 'worktree', 'handoff', 'moved', 'startedBy', 'labReview', 'labReviewOwed', 'reviewVerdict', 'finished', 'lateChecks', 'wakeNews', 'ruleAsks'];
 const NESTED: [string, string, 'object' | 'string' | 'number'][] = [
   ['needs', 'asks', 'object'],
   ['needs', 'ticked', 'number'],
@@ -78,6 +89,7 @@ const NESTED: [string, string, 'object' | 'string' | 'number'][] = [
   ['labReview', 'findings', 'object'],
   ['labReview', 'panel', 'object'],
   ['reviewVerdict', 'findings', 'object'],
+  ['ruleAsks', 'items', 'object'],
 ];
 // The longest a wake's line for the agent is (wake-when.ts, lateNews: the
 // agent's words, 300 at most, a topic of 80 and a few sentences).
@@ -90,6 +102,7 @@ function listOf(v: unknown, kind: 'object' | 'string' | 'number'): unknown[] | u
 export function normaliseRecord(rec: Record<string, unknown>, trackChanged = true): boolean {
   const before = trackChanged ? JSON.stringify(rec) : undefined;
   if (!rec.model || (rec.explicitModel !== 'pickerId' && rec.explicitModel !== 'modelId' && rec.explicitModel !== 'unresolved')) delete rec.explicitModel;
+  if (rec.modelFallback !== true || !rec.poolId) delete rec.modelFallback;
   for (const k of OBJECTS) if (rec[k] !== undefined && !isObject(rec[k])) delete rec[k];
   for (const [k, kind] of [...OBJECT_LISTS.map((k) => [k, 'object'] as const), ...STRING_LISTS.map((k) => [k, 'string'] as const), ...NUMBER_LISTS.map((k) => [k, 'number'] as const)]) {
     if (rec[k] === undefined) continue;
@@ -123,19 +136,34 @@ export function normaliseRecord(rec: Record<string, unknown>, trackChanged = tru
   // looseEnds is drawn from its ends; one without them is no check. The
   // Highlights need both their lists, so without either they start again.
   if (isObject(rec.looseEnds) && !Array.isArray(rec.looseEnds.ends)) delete rec.looseEnds;
+  // Rule asks are read by their card's seq, each by its index, proposal and words.
+  if (isObject(rec.ruleAsks)) {
+    // Each is signed and checked against the signed proposal before Add does anything (rule-cards.ts).
+    const items = Array.isArray(rec.ruleAsks.items) ? rec.ruleAsks.items.filter((h: Record<string, unknown>) => Number.isInteger(h.index) && typeof h.id === 'string' && typeof h.question === 'string' && typeof h.rel === 'string' && typeof h.where === 'string' && Array.isArray(h.lines) && h.lines.every((l) => typeof l === 'string') && (h.more === undefined || Number.isInteger(h.more)) && (h.project === undefined || (isObject(h.project) && typeof h.project.id === 'string' && typeof h.project.title === 'string' && (h.project.folder === undefined || typeof h.project.folder === 'string'))) && (h.sig === undefined || typeof h.sig === 'string')) : [];
+    if (typeof rec.ruleAsks.seq !== 'number' || !items.length) delete rec.ruleAsks;
+    else rec.ruleAsks.items = items;
+  }
   // A lab review's ledger is read as its rounds and findings.
   if (isObject(rec.labReview) && !(typeof rec.labReview.rounds === 'number' && Array.isArray(rec.labReview.findings))) delete rec.labReview;
+  if (rec.reviewHeldForMike !== undefined && rec.reviewHeldForMike !== true) delete rec.reviewHeldForMike;
   if (isObject(rec.highlights) && !(Array.isArray(rec.highlights.items) && Array.isArray(rec.highlights.edited))) delete rec.highlights;
-  // A wait is on a thread, by its id.
-  if (Array.isArray(rec.waitingOn)) {
-    const waits = rec.waitingOn.filter((w) => typeof w.threadId === 'string' && typeof (w.title ?? '') === 'string' && (w.done === undefined || (isObject(w.done) && typeof (w.done.reply ?? '') === 'string' && typeof (w.done.why ?? '') === 'string')));
-    rec.waitingOn = waits;
+  // A wait is on a thread, by its id (both sleep waitingOn and in-flight pendingReview).
+  for (const field of ['waitingOn', 'pendingReview'] as const) {
+    if (!Array.isArray(rec[field])) continue;
+    const waits = rec[field].filter((w) => typeof w.threadId === 'string' && typeof (w.title ?? '') === 'string' && (w.done === undefined || (isObject(w.done) && typeof (w.done.reply ?? '') === 'string' && typeof (w.done.why ?? '') === 'string')));
     // A `by` that isn't one is dropped, and the wait counts as from the least (hibernation.ts, mayHear).
     // One saved by a thread in the old sandbox (`confined: true`) counts as the least too.
-    for (const w of waits) if (w.by !== undefined && !(isObject(w.by) && ['ask', 'plan', 'auto', 'full'].includes(w.by.mode) && (w.by as { confined?: unknown }).confined !== true)) delete w.by;
+    for (const w of waits) {
+      if (w.by !== undefined && !(isObject(w.by) && ['ask', 'plan', 'auto', 'full'].includes(w.by.mode) && (w.by as { confined?: unknown }).confined !== true)) delete w.by;
+      if (w.seq !== undefined && !(Number.isInteger(w.seq) && w.seq >= 0)) delete w.seq;
+      if (field === 'pendingReview') w.review = true;
+    }
+    if (field === 'pendingReview' && !waits.length) delete rec.pendingReview;
+    else rec[field] = waits;
   }
   // What it said last, which a wait on it carries.
   if (isObject(rec.finished) && rec.finished.reply !== undefined && typeof rec.finished.reply !== 'string') delete rec.finished.reply;
+  if (isObject(rec.finished) && rec.finished.outside !== undefined && typeof rec.finished.outside !== 'string') delete rec.finished.outside;
   if (isObject(rec.reviewVerdict) && !Array.isArray(rec.reviewVerdict.findings)) delete rec.reviewVerdict;
   if (rec.presses !== undefined) {
     const presses = cleanPresses(rec.presses);
@@ -153,6 +181,10 @@ export function normaliseRecord(rec: Record<string, unknown>, trackChanged = tru
     if (!ok) delete rec.wakeNews;
   }
   if (rec.title !== undefined && typeof rec.title !== 'string') rec.title = String(rec.title);
+  // A mark that isn't the shape the runner writes still marks it: the
+  // thread is held to less until Mike writes, never let off by a bad file.
+  if (rec.outside !== undefined && !(isObject(rec.outside) && typeof rec.outside.source === 'string' && rec.outside.source.trim() && typeof rec.outside.since === 'string')) rec.outside = { source: 'outside', since: '' };
+  if (rec.outsideAt !== undefined && typeof rec.outsideAt !== 'string') rec.outsideAt = '';
   return before !== undefined && JSON.stringify(rec) !== before;
 }
 
@@ -174,6 +206,10 @@ export type ThreadRecord = {
   // The turn that stopped at its login's limit, until the next turn
   // starts, so turning carryOnAtReset back on knows it's still stuck there.
   limitHitTurn?: string;
+  // When that limit explicitly named Claude's 5-hour window, kept alongside
+  // limitHitTurn so rebuilding a pinned thread's wait (setCarryOnAtReset,
+  // endWait) still waits on the 5-hour reset rather than a tighter weekly one.
+  limitHitKind?: 'five_hour';
   // A turn failed because the API couldn't be reached (errorKind network):
   // the thread carries on by itself once a probe reaches it again
   // (Runner.onNetworkLost). `since` is when the line first went, `tries`
@@ -205,6 +241,18 @@ export type ThreadRecord = {
   // The requested model survived validation. Defaults and older records
   // that didn't save its origin keep the usual pool spillover.
   explicitModel?: 'pickerId' | 'modelId' | 'unresolved';
+  // The schedule accepts other models in its pool, including after a switch.
+  modelFallback?: true;
+  // The most access it may have when its first message reaches its agent:
+  // what the thread or schedule that started it had (new-threads.ts,
+  // startCeiling). The name is from when only a schedule's had one.
+  scheduleStartCeiling?: PermissionMode;
+  // The lowest ceiling of the messages in turns since its last completed
+  // one: words its agent may not have read (a turn that failed on a limit,
+  // the network or a restart before the model got to them). The runner's
+  // own carry-ons hold to it (runner/ceiling.ts, carryOnCeiling). Cleared
+  // when a turn completes.
+  carryCeiling?: PermissionMode;
   effort?: EffortLevel;
   modelInUse?: string; // full id the CLI ran the last turn on
   effortInUse?: EffortLevel; // the level the CLI reported for the last turn
@@ -216,6 +264,9 @@ export type ThreadRecord = {
   // "Plan first": the mode approving the plan goes back to, and the plan
   // waiting for Mike (its plan.proposed itemId).
   modeBeforePlan?: PermissionMode;
+  // The least access it has been raised from (threads.update), if ever: its
+  // earlier words are still that thread's (librarian.ts look).
+  lowestMode?: PermissionMode;
   openPlan?: string;
   status: ThreadStatus;
   createdAt: string;
@@ -257,10 +308,13 @@ export type ThreadRecord = {
   // work since), been archived or been deleted.
   // `until`: waits for something in particular, which the librarian
   // judges from its looks at that thread (met), not for any finish.
+  // `seq`: with `until`, that thread's last seq when the wait was asked for:
+  // only what it says after that counts (hibernation.ts, waitMet). None on
+  // a wait from before 3 Dec 2026, where all of it counts, as it did then.
   // `review`: the thread is a review of this one's change (runner/lab-review.ts).
   // `by`: the waiting thread's access when it said to wait (hibernation.ts,
   // mayHear): what it asked to hear isn't passed on once it has more.
-  waitingOn?: { threadId: string; title: string; until?: string; review?: true; by?: { mode: PermissionMode }; done?: { at: string; how: 'finished' | 'met' | 'archived' | 'deleted'; reply?: string; why?: string; verdict?: ReviewVerdict; edited?: string[] } }[];
+  waitingOn?: { threadId: string; title: string; until?: string; seq?: number; review?: true; by?: { mode: PermissionMode }; done?: { at: string; how: 'finished' | 'met' | 'archived' | 'deleted'; reply?: string; why?: string; verdict?: ReviewVerdict; edited?: string[]; outside?: string } }[];
   // Hibernating until Mike's app restarts onto what its turn landed
   // (wait_for_app_restart), not for him: sent as awaitingAppRestart, so the
   // app keeps it under Running. Cleared with the rest of a wait.
@@ -275,7 +329,7 @@ export type ThreadRecord = {
   // turn's reply, for threads waiting on it, including on a runner it
   // moves to (runner/hibernation.ts, reconcileWaits). Cleared by any new
   // work (a message, a turn its CLI opens), so no clock is compared.
-  finished?: { at: string; reply?: string };
+  finished?: { at: string; reply?: string; outside?: string };
   // Review by another lab (runner/lab-review.ts): reviewOf is set on a
   // review thread (the thread whose change it checks), which never gets a
   // review of its own; labReviews counts the reviews since Mike last wrote.
@@ -289,11 +343,30 @@ export type ThreadRecord = {
   // On a review thread: the verdict its end_turn gave (findings), for the
   // thread it reviewed.
   reviewVerdict?: ReviewVerdict;
+  // On a review thread: Mike stepped in (stopped it) or an authority/control-
+  // ceiling check held it for him, so automatic review cleanup must never
+  // archive it behind his back.
+  reviewHeldForMike?: true;
+  // In-flight automatic lab review waits (single reviewer or panel). Kept
+  // outside place.ts's SLEEP_FIELDS so waking the thread (an FYI message from
+  // another thread, a schedule, or a wake) never orphans the reviewer thread(s)
+  // or loses collected panel verdicts. Cleared when delivered, or abandoned
+  // when Mike writes, or when the thread is archived or deleted.
+  pendingReview?: ThreadRecord['waitingOn'];
   // A review a draining, restarting or stopping runner couldn't start (it
   // makes no threads), for the runner that adopts or loads this one to start.
   // `seq`: where that turn's events end, which its diff is read back from.
-  labReviewOwed?: { turnId: string; seq?: number; reply?: string };
+  labReviewOwed?: { turnId: string; seq?: number; reply?: string; outside?: string };
+  // The turn the review under way checks, as labReviewOwed keeps one: a
+  // reviewer whose login turns out to be out of usage hands the same round
+  // to the next one with room, and its brief is built again from this
+  // (lab-review.ts, replaceReviewer). `ask`: Mike's message it answered,
+  // as the brief gave it; `cwd`: its folder then (moved since, it isn't
+  // handed on); `reviewers`: who the round is on now; `tried`:
+  // logins that turned out out of usage or wouldn't start, this round.
+  labReviewSource?: { turnId: string; seq: number; cwd?: string; reply?: string; ask?: string; reviewers?: { threadId: string; accountId: string; provider: Provider }[]; tried?: string[] };
   snoozedByAgent?: true; // its snooze until a time was its agent's, not Mike's (place.ts)
+  wakeOnEmptyInbox?: true; // Mike's "or if inbox empties": the Inbox emptying wakes it before its time (inbox-empty.ts)
   snoozedAt?: string; // when it was last put away, for how long it slept; may be stale once awake
   woke?: { at: string; since?: string }; // woke by itself and not looked at yet (since = snoozedAt)
   archivedAt?: string;
@@ -328,6 +401,11 @@ export type ThreadRecord = {
   wakeCeiling?: { said: string; ceiling: PermissionMode };
   // Emails about its work, kept for its agent's next turn (runner/mail.ts).
   heldMail?: HeldMail[];
+  // Outside content started its agent's work without Mike since he last
+  // wrote, and when outside content last reached it so
+  // (docs/protocol/outside.md, "Outside content"; runner/outside.ts).
+  outside?: OutsideMark;
+  outsideAt?: string;
   starredAt?: string; // Mike starred it: the Starred section, oldest star first
   preview: string;
   lastSeq: number;
@@ -354,6 +432,10 @@ export type ThreadRecord = {
   // itself (Codex) is waiting for the next turn, which says so. The
   // session carries on; there's no handoff.
   moved?: { fromCwd: string };
+  // Persisted while a cross-runner move is actively freezing this thread on S,
+  // so a runner restart mid-move keeps it frozen until Convex settles the move
+  // (Moves F3). Stripped when packed or adopted on T.
+  moving?: ThreadMoving;
   sessionUsed?: boolean; // nativeSessionId has a transcript, so the next start resumes it
   sessionCostTotal?: number; // the CLI's running total_cost_usd for this native session
   lastTurnCompletedSeq: number;
@@ -368,15 +450,17 @@ export type ThreadRecord = {
   // rebuilt; the next turn starts a new native session with a note.
   // lost: the session to resume couldn't be found (never saved; only set
   // while the fresh session's first message is put together).
-  // quickAsk: the thread began as a quick ask from the phone (Runner.quickAsk),
-  // answered by a fast model rather than a session of its own.
-  handoff?: { fromCwd: string; fromAccountId: string; rebuilt?: boolean; lost?: boolean; quickAsk?: boolean };
+  handoff?: { fromCwd: string; fromAccountId: string; rebuilt?: boolean; lost?: boolean };
   copied?: true; // a copy of a real thread on a dev runner's --clone-real data: never runs (real-copy.ts)
   sample?: true; // one of the tour's sample threads (Runner.samples): made up, never sent to
   allowRules?: string[]; // "Always allow" rules, in the CLI's syntax
   queue: QueuedSend[];
   // User message seqs in the event log, saved by an early Stop for the next send.
   interruptedMessages?: number[];
+  // The ceilings of those saved messages that had one below Full (by seq):
+  // another thread's words, merged into Mike's next message only while the
+  // thread is still within them (withInterruptedMessages).
+  interruptedCeilings?: Record<string, PermissionMode>;
   // Which ordinary message carried saved rows, so an edit can undo delivery.
   messageRecoveries?: { seq: number; messages: number[] }[];
   pendingApprovals: string[];
@@ -392,6 +476,26 @@ export type ThreadRecord = {
   // The projects the native session has been told about (the brief, or a
   // line when it joined one), so it hears about each once.
   projectsTold?: string[];
+  // The projects whose memory vault scope (CREW.md, MEMORY.md, NOTES.md, and
+  // COORDINATOR.md for a coordinator) the native session has been given, so
+  // it gets each once (Runner.vaultNews); absent while the memoryVault
+  // experiment was off when it started.
+  vaultTold?: string[];
+  // The memory vault snapshot folders (`memory-vault-views/<id>`) the native
+  // session has been pointed at, oldest first: kept on disk while the thread
+  // is active (Runner.vaultViewsInUse).
+  vaultViews?: string[];
+  // Where the event log was up to when a message last carried vault memory
+  // (Runner.vaultNews), so a clear or a rewind past it sends it again.
+  vaultNewsAt?: number;
+  // That message's turn hasn't settled: one that doesn't complete (a crash
+  // included) sends the whole brief again (Runner.settlePresses).
+  vaultInFlight?: true;
+  // The "Add this rule" asks on the card of `seq` (rule-cards.ts): which
+  // ask stands for which rule proposal, for Mike's Add or Skip.
+  ruleAsks?: { seq: number; items: RuleAsk[] };
+  // What came of them, for its agent with the next message.
+  ruleNews?: string[];
   // The hash of Mike's standing instructions the native session was last
   // told, so it hears each change once; 'cleared' or 'rewound' (instructions.ts).
   // Absent while it has never held any.
@@ -402,6 +506,19 @@ export type ThreadRecord = {
   // a move); `told` once a message carried it, `inFlight` until that turn
   // completes, and `seq` so an edit back past that message tells it again.
   presses?: PressNote[];
+  // Related recent threads handed to a fresh thread with its first message
+  // (cross-thread.ts, crossThreadSharing experiment). `inFlight` until that
+  // turn completes; `text`/`ceiling` kept only while inFlight for session retry.
+  siblingsTold?: { seq: number; inFlight?: true; text?: string; ceiling?: PermissionMode };
+  // Passive cross-thread updates queued by the librarian for this thread's
+  // next message (cross-thread.ts, crossThreadSharing experiment).
+  siblingNotes?: SiblingNote[];
+  // Highest event seq of a direct user message from Mike, for anti-ping-pong
+  // checks in cross-thread relays (cross-thread.ts).
+  lastMikeSeq?: number;
+  // Thread previously ran in a private folder (cross-thread.ts): stays set
+  // after moving out so earlier private messages are never shared.
+  wasPrivate?: true;
   // Highlights (highlights.ts): what's been found and pinned, and the
   // event it had read up to. Brought up to date when a client asks.
   highlights?: HighlightState;
@@ -411,10 +528,10 @@ export type ThreadRecord = {
   worktree?: WorktreeRecord;
   // The done card's loose ends (runner/loose-ends.ts), for the card at seq.
   looseEnds?: { seq: number; ends: LooseEnd[]; at: string };
-  // The inboxGuess experiment's guesses for the done card `seq`
-  // (runner/inbox-guess.ts): written down, never acted on.
+  // Quiet inbox's guess for the done card `seq` (runner/inbox-guess.ts), kept
+  // until the next done card so a wrongHide line can include it.
   inboxGuess?: { seq: number; guesses: Array<{ by: string; skip: boolean; why: string; strong?: true }> };
-  // Archived by the quietInboxMine experiment for the done card `seq`, with
+  // Archived by Quiet inbox (Settings.quietInbox) for the done card `seq`, with
   // the strong model's why (runner/inbox-guess.ts). Cleared by any move that
   // takes it out of the archive, or leaves it archived by someone else
   // (parkRecord).
@@ -477,6 +594,7 @@ export class EventLog {
   readonly file: string;
   // Built on the first read(); appends keep it up to date once it is.
   private offsets: number[] | undefined;
+  private base = 0;
   private count = 0;
   private size = 0;
 
@@ -554,7 +672,19 @@ export class EventLog {
       fs.truncateSync(this.file, start);
     }
     this.offsets = offsets;
-    this.count = offsets.length;
+    if (offsets.length > 0) {
+      const firstEnd = offsets.length > 1 ? offsets[1]! : start;
+      let firstSeq: unknown;
+      try {
+        firstSeq = (JSON.parse(buf.subarray(0, firstEnd).toString('utf8')) as { seq?: unknown }).seq;
+      } catch {
+        firstSeq = undefined;
+      }
+      this.base = typeof firstSeq === 'number' && Number.isInteger(firstSeq) && firstSeq >= 1 ? firstSeq - 1 : 0;
+      this.count = this.base + offsets.length;
+    } else {
+      this.count = this.base;
+    }
     this.size = start;
   }
 
@@ -563,8 +693,22 @@ export class EventLog {
     return this.offsets!;
   }
 
+  get firstSeq(): number {
+    this.index();
+    return this.base + 1;
+  }
+
   get lastSeq(): number {
     return this.count;
+  }
+
+  // Starts a fresh, empty log past seqs already mirrored on the backend
+  // (a box thread recreated after its last box died before saving).
+  seedSeq(afterSeq: number): void {
+    if (this.count > 0 || this.size > 0 || !Number.isInteger(afterSeq) || afterSeq <= 0) return;
+    this.base = afterSeq;
+    this.count = afterSeq;
+    this.offsets = [];
   }
 
   append(event: PersistedEvent): void {
@@ -596,11 +740,13 @@ export class EventLog {
     // last seq isn't its line count (only a damaged one: append keeps them
     // equal, and all 1,273 of Mike's agreed on 12 Nov).
     const offsets = this.index();
-    const from = Math.max(1, fromSeq);
+    const from = Math.max(this.base + 1, fromSeq);
     const to = Math.min(this.count, toSeq);
     if (to < from) return [];
-    const startByte = offsets[from - 1];
-    const endByte = to < offsets.length ? offsets[to] : this.size;
+    const startIdx = from - this.base - 1;
+    const endIdx = to - this.base;
+    const startByte = offsets[startIdx];
+    const endByte = endIdx < offsets.length ? offsets[endIdx] : this.size;
     const buf = Buffer.alloc(endByte - startByte);
     const fd = fs.openSync(this.file, 'r');
     try {
@@ -624,6 +770,10 @@ export class EventLog {
 export class ThreadStore {
   readonly home: string;
   private logs = new Map<string, EventLog>();
+  // When set (by a draining runner), returns false once this runner has lost
+  // ownership of its threads so no direct or queued save can overwrite a newer
+  // thread.json on disk.
+  writeGuard?: () => boolean;
 
   constructor(home: string) {
     this.home = home;
@@ -714,6 +864,7 @@ export class ThreadStore {
   }
 
   save(rec: ThreadRecord): void {
+    if (this.writeGuard && !this.writeGuard()) return;
     atomicWriteFileSync(path.join(this.threadDir(rec.id), 'thread.json'), JSON.stringify(rec, null, 1) + '\n');
   }
 
@@ -722,6 +873,7 @@ export class ThreadStore {
   // and an fsync each for ~1,250 threads held the new runner back 5.5 s
   // (12 Nov). Reading the file back is a few milliseconds for all of them.
   saveIfChanged(rec: ThreadRecord): boolean {
+    if (this.writeGuard && !this.writeGuard()) return false;
     const file = path.join(this.threadDir(rec.id), 'thread.json');
     const text = JSON.stringify(rec, null, 1) + '\n';
     try {

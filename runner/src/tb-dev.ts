@@ -26,6 +26,8 @@ export const DEV_HELP = `Working on Threadbear itself:
   tb self [--json]                the thread this command runs in (THREADBEAR_THREAD_ID)
   tb updates [check] [--json]     Mike's newest release and what this copy's main is missing
                                   (docs/bringing-in-updates.md); check fetches upstream now
+  tb updates approve <commit>     terminal only: approve a local main commit for self-update
+                                  when main moved while a restricted thread was running
   tb updates publish [--json]     Mike's runner: tags and signs today's release now, asking for
                                   Touch ID at once (the newest commit green on every check);
                                   renews the weekly signing key first if it's due
@@ -349,8 +351,10 @@ export async function runDev(client: RunnerClient, cmd: string, args: string[], 
 }
 
 // For commands printed to paste into a shell; the default data dir has a space.
+// Never bare with an "=": zsh reads "=ls" as ls's path (shell-quote-property
+// .test.ts), and a first word "a=b" is an assignment, not a command.
 export function shQuote(s: string): string {
-  return /^[\w@%+=:,./-]+$/.test(s) ? s : `'${s.replace(/'/g, `'\\''`)}'`;
+  return /^[\w@%+:,./-]+$/.test(s) ? s : `'${s.replace(/'/g, `'\\''`)}'`;
 }
 
 // Why tb restart won't restart this runner, if it won't. onIt: the runner
@@ -556,8 +560,8 @@ function formatSync(y: NonNullable<RunnerStatus['sync']>, now: number): string {
     ? u.warning
       ? `\n${u.warning}`
       : now - Date.parse(u.since) < 86_400_000
-        // Its first day counts as a whole one (convex-use.ts), so a monthly
-        // figure from a few minutes reads far too low: say what's been sent.
+        // On its first day there's no rate yet, only what was sent
+        // (convex-use.ts): say that rather than a monthly figure.
         ? `\nConvex use, from this runner: ${mbText(u.sent)} sent since ${new Date(u.since).toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' })}; a monthly estimate comes after its first day.`
         : `\nConvex use, estimated from this runner: about ${mbText(u.io)} of I/O a month and ${mbText(u.storage)} of stored tool output (Free has 1 GB and 0.5 GB).`
     : '';

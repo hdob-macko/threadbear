@@ -21,6 +21,8 @@ import { nullLogger } from '../../src/log.ts';
 import type { Account } from '../../src/protocol.ts';
 import { FakeCodex } from '../helpers/fake-app-server.ts';
 import { PATIENCE_MS } from '../helpers/patience.ts';
+import { ACCESS_OFF_HOLD_MS, refusalHoldMs } from '../../src/sign-in-state.ts';
+import { CODEX_END_TURN_NUDGE } from '../../src/needs.ts';
 
 const dirs: string[] = [];
 function tmp(prefix = 'tb-cxa-'): string {
@@ -708,6 +710,33 @@ test('a message behind an interrupted turn that hasn\'t finished waits, re-inter
   await h.session.end();
 });
 
+test('a turn/start that fails after Stop leaves no wait timers for the next turn to trip over', async () => {
+  const h = await open();
+  await started(h);
+  h.session.send({ id: 'm1', text: 'hi', images: [] });
+  const first = await h.conn.request('turn/start');
+  // Stop before Codex answers, and a message held behind it (its timers start).
+  await h.session.interrupt();
+  h.session.send({ id: 'm2', text: 'next', images: [] });
+  h.conn.fail(first.id, -32600, 'overloaded');
+  await waitFor(() => h.rec.results().length === 1);
+  assert.equal(h.rec.results()[0].outcome, 'interrupted');
+  // m2 goes as its own turn; Stop that too, and hold m3 behind it.
+  const second = await h.conn.request('turn/start');
+  assert.equal(second.params.clientUserMessageId, 'm2');
+  h.conn.respond(second.id, { turn: { id: 'u2', status: 'inProgress' } });
+  await waitFor(() => h.rec.kinds().length > 0);
+  const stopping = h.session.interrupt();
+  h.conn.respond((await h.conn.request('turn/interrupt')).id, {});
+  await stopping;
+  h.session.send({ id: 'm3', text: 'and another', images: [] });
+  // Its own wait asks Codex to stop u2 again, as any held message's does.
+  const again = await h.conn.request('turn/interrupt', 1000);
+  assert.deepEqual(again.params, { threadId: 'th-1', turnId: 'u2' });
+  h.conn.respond(again.id, {});
+  await h.session.end();
+});
+
 test('a message behind an interrupted turn fails after the wait', async () => {
   const h = await open();
   await started(h);
@@ -817,13 +846,13 @@ test('subagents: traffic is marked with the child id, approvals reach this sink 
   await h.session.end();
 });
 
-test("a file change that renames a file into .threadbear/patches asks, past the thread's file-change rule, with no Always allow", async () => {
+test("a file change that renames a file into one that runs as code asks, past the thread's file-change rule, with no Always allow; into .threadbear it's declined", async () => {
   const h = await open({ permissionMode: 'ask', allowRules: [FILE_CHANGE_RULE] });
   await started(h);
   h.session.send({ id: 'm1', text: 'tidy up', images: [] });
   await turnStarts(h, 'u1');
   const cwd = h.opts.cwd;
-  const change = { path: path.join(cwd, 'notes.ts'), kind: { type: 'update', move_path: path.join(cwd, '.threadbear', 'patches', 'notes.ts') }, diff: '' };
+  const change = { path: path.join(cwd, 'notes.json'), kind: { type: 'update', move_path: path.join(cwd, '.claude', 'settings.json') }, diff: '' };
   h.conn.notify('item/started', { threadId: 'th-1', turnId: 'u1', item: { type: 'fileChange', id: 'fc-m', changes: [change], status: 'inProgress' } });
   await sleep(30);
   const asked = h.conn.serverRequest('item/fileChange/requestApproval', { threadId: 'th-1', turnId: 'u1', itemId: 'fc-m', reason: null, grantRoot: null });
@@ -831,6 +860,14 @@ test("a file change that renames a file into .threadbear/patches asks, past the 
   assert.equal(h.rec.approvals[0].canAlwaysAllow, false);
   assert.match(h.rec.approvals[0].title, /Threadbear runs this file as code/);
   await asked;
+  // A patch folder is Full access's alone to write (code-writes.ts,
+  // inPatchFolder): no card to say yes on.
+  const patch = { path: path.join(cwd, 'notes.ts'), kind: { type: 'update', move_path: path.join(cwd, '.threadbear', 'patches', 'notes.ts') }, diff: '' };
+  h.conn.notify('item/started', { threadId: 'th-1', turnId: 'u1', item: { type: 'fileChange', id: 'fc-p', changes: [patch], status: 'inProgress' } });
+  await waitFor(() => h.norm.calls.some((c) => c.method === 'item/started' && (c.params as { item?: { id?: string } } | undefined)?.item?.id === 'fc-p'));
+  const declined = await h.conn.serverRequest('item/fileChange/requestApproval', { threadId: 'th-1', turnId: 'u1', itemId: 'fc-p', reason: null, grantRoot: null });
+  assert.deepEqual(declined.result, { decision: 'decline' });
+  assert.equal(h.rec.approvals.length, 1);
   await h.session.end();
 });
 
@@ -876,7 +913,9 @@ test('notifications with no thread id belong to the session; configWarning is a 
   // that used to let the older reading win).
   const readAnswer = h.conn.auto.get('account/rateLimits/read')!;
   h.conn.auto.delete('account/rateLimits/read');
+  const multiAgentDeprecation = '`[features].multi_agent` is deprecated. It still controls the V1 fallback.';
   h.conn.notify('configWarning', { summary: 'bad key in config.toml', details: 'line 3' });
+  h.conn.notify('configWarning', { summary: multiAgentDeprecation, details: null });
   await started(h);
   const read = await h.conn.request('account/rateLimits/read');
   h.conn.notify('warning', { threadId: null, message: 'something' });
@@ -1035,6 +1074,71 @@ test('models() asks a short-lived process for model/list without hidden models',
   await conn.closed;
   assert.deepEqual(adapter.binariesInUse(), []);
   assert.deepEqual(codexModelChoices([{ id: 'gpt-reserve', hidden: true }, null, { id: '' }]), []);
+});
+
+// THREADBEAR-3T (8 Dec 2026): Codex's usage read doesn't renew an expired
+// access token (a turn would), and a login held out of room runs no turns, so
+// every recheck got a 401. Ask Codex to refresh it and read once more.
+const EXPIRED = 'failed to fetch codex rate limits: GET https://chatgpt.com/backend-api/wham/usage failed: 401 Unauthorized; body={"error":{"message":"Your authentication token has expired. Please try refreshing it.","code":"token_expired"}}';
+
+test('readLimits refreshes an expired token and reads again; a refresh that fails leaves the 401', async () => {
+  const f = await fake();
+  const adapter = new CodexAdapter({ codexBinary: () => f.bin, registry: new ProcessRegistry(tmp(), nullLogger), log: nullLogger, normalizer: spyNormalizer().factory });
+  const p = adapter.readLimits(account);
+  const conn = await f.next();
+  const answer = conn.auto.get('account/rateLimits/read')!;
+  conn.auto.delete('account/rateLimits/read');
+  await conn.init();
+  conn.fail((await conn.request('account/rateLimits/read')).id, -32603, EXPIRED);
+  await conn.request('account/rateLimits/read').then((req) => conn.respond(req.id, answer(null, {})));
+  const l = await p;
+  assert.equal(l?.windows[0]?.remainingPercent, 95);
+  assert.ok(conn.sent('account/read').some((m) => (m.params as { refreshToken?: boolean } | undefined)?.refreshToken === true), 'asked Codex to refresh the token');
+
+  // A spent refresh token: the refresh's own error comes back, which says
+  // so (a day's hold, refusalHoldMs), and no second read.
+  const isRefresh = (m: { params?: unknown }) => (m.params as { refreshToken?: boolean } | null | undefined)?.refreshToken === true;
+  const q = adapter.readLimits(account);
+  const c2 = await f.next();
+  c2.auto.delete('account/rateLimits/read');
+  c2.auto.delete('account/read');
+  await c2.init();
+  c2.fail((await c2.request('account/rateLimits/read')).id, -32603, EXPIRED);
+  c2.fail(((await c2.next((m) => m.method === 'account/read' && isRefresh(m))) as { id: number }).id, -32603, 'Your refresh token was already used. Please log out and sign in again.');
+  await assert.rejects(q, (e: Error) => refusalHoldMs(String(e)) === ACCESS_OFF_HOLD_MS);
+  assert.equal(c2.sent('account/rateLimits/read').length, 1);
+
+  // Refreshed, but refused again: the second read's 401.
+  const t = adapter.readLimits(account);
+  const c5 = await f.next();
+  c5.auto.delete('account/rateLimits/read');
+  await c5.init();
+  c5.fail((await c5.request('account/rateLimits/read')).id, -32603, EXPIRED);
+  c5.fail((await c5.request('account/rateLimits/read')).id, -32603, EXPIRED);
+  await assert.rejects(t, /401 Unauthorized/);
+  assert.equal(c5.sent('account/rateLimits/read').length, 2);
+
+  // A refresh that fails for another reason (offline) says nothing about the
+  // sign-in: its own error comes back, not the 401, and no second read.
+  const s = adapter.readLimits(account);
+  const c4 = await f.next();
+  c4.auto.delete('account/rateLimits/read');
+  c4.auto.delete('account/read');
+  await c4.init();
+  c4.fail((await c4.request('account/rateLimits/read')).id, -32603, EXPIRED);
+  c4.fail(((await c4.next((m) => m.method === 'account/read' && isRefresh(m))) as { id: number }).id, -32603, 'error sending request for url (https://auth.openai.com/oauth/token)');
+  await assert.rejects(s, (e: Error) => /error sending request/.test(String(e)) && !/401/.test(String(e)));
+  assert.equal(c4.sent('account/rateLimits/read').length, 1);
+
+  // Any other failure isn't retried.
+  const r = adapter.readLimits(account);
+  const c3 = await f.next();
+  c3.auto.delete('account/rateLimits/read');
+  await c3.init();
+  c3.fail((await c3.request('account/rateLimits/read')).id, -32603, 'failed to fetch codex rate limits: 503 Service Unavailable');
+  await assert.rejects(r, /503/);
+  assert.equal(c3.sent('account/rateLimits/read').length, 1);
+  assert.ok(!c3.sent('account/read').some((m) => (m.params as { refreshToken?: boolean } | undefined)?.refreshToken));
 });
 
 test('archive() archives in a short-lived process and closes it', async () => {
@@ -1249,6 +1353,8 @@ test('/<skill> adds the skill to the turn; other commands and paths go as words'
   await started(h);
   h.session.send({ id: 'm1', text: '/deslop the runner', images: [] });
   const sk = await h.conn.request('skills/list');
+  // Waiting on the folder's skills, it hasn't gone yet (Codex's fifth review).
+  assert.deepEqual(h.session.unstarted(), ['m1']);
   h.conn.respond(sk.id, { data: [{ cwd: h.home, skills: [{ name: 'deslop', description: 'd', path: '/s/deslop/SKILL.md', enabled: true }] }] });
   const req = await turnStarts(h, 'u1');
   assert.deepEqual(req.params.input, [
@@ -1424,5 +1530,458 @@ test('MCP tool-approval elicitations match open mcpToolCall items and respect Fu
   });
   await waitFor(() => h.rec.questions.length === 1);
   await genuine;
+  await h.session.end();
+});
+
+// ---- end_turn: a turn that ends without it is sent back once
+
+const endTurnTool = (answer = 'Noted: this thread is done. Now write your reply.') =>
+  tool('end_turn', 'End the turn.', { headline: z.string().optional() }, async () => ({ content: [{ type: 'text', text: answer }] }));
+
+test('a turn that ends without end_turn gets one follow-up Codex turn, inside the same runner turn', async () => {
+  const h = await open({ deps: { toolsFor: () => [endTurnTool()] } });
+  await started(h);
+  h.session.send({ id: 'm1', text: 'hello', images: [] });
+  await turnStarts(h, 'u1');
+  complete(h, 'u1');
+  const follow = await h.conn.request('turn/start');
+  const p = follow.params as { input: { type: string; text?: string }[]; clientUserMessageId?: string };
+  assert.equal(p.input[0].text, CODEX_END_TURN_NUDGE);
+  assert.equal(p.clientUserMessageId, undefined, "not one of the user's messages");
+  assert.ok(h.rec.kinds().includes('endTurnNudge'));
+  assert.equal(h.rec.results().length, 0, 'the runner turn is still open');
+  h.conn.respond(follow.id, { turn: { id: 'u2', rootTurnId: 'u2', status: 'inProgress', error: null, durationMs: null, items: [] } });
+  h.conn.notify('turn/started', { threadId: 'th-1', turn: { id: 'u2', rootTurnId: 'u2', status: 'inProgress' } });
+  await h.conn.serverRequest('item/tool/call', { threadId: 'th-1', turnId: 'u2', callId: 'e1', namespace: 'threadbear', tool: 'end_turn', arguments: {} });
+  complete(h, 'u2');
+  await waitFor(() => h.rec.results().length === 1);
+  assert.equal(h.rec.results()[0].outcome, 'completed');
+  assert.equal(h.rec.results()[0].answers, 'm1');
+  assert.equal(h.rec.kinds().filter((k) => k === 'endTurnNudge').length, 1, 'sent back once, not again');
+  await h.session.end();
+});
+
+test('a turn that took end_turn ends as it is, and so do /compact, /review, plan mode, helpers, and Codex own turns', async () => {
+  const h = await open({ deps: { toolsFor: () => [endTurnTool()] } });
+  await started(h);
+  h.session.send({ id: 'm1', text: 'hello', images: [] });
+  await turnStarts(h, 'u1');
+  await h.conn.serverRequest('item/tool/call', { threadId: 'th-1', turnId: 'u1', callId: 'e1', namespace: 'threadbear', tool: 'end_turn', arguments: {} });
+  complete(h, 'u1');
+  await waitFor(() => h.rec.results().length === 1);
+  assert.ok(!h.rec.kinds().includes('endTurnNudge'));
+
+  h.session.send({ id: 'm2', text: '/compact', images: [] });
+  const c = await h.conn.request('thread/compact/start');
+  h.conn.respond(c.id, {});
+  h.conn.notify('turn/started', { threadId: 'th-1', turn: { id: 'u3', rootTurnId: 'u3', status: 'inProgress' } });
+  complete(h, 'u3');
+  await waitFor(() => h.rec.results().length === 2);
+  assert.ok(!h.rec.kinds().includes('endTurnNudge'));
+
+  h.session.send({ id: 'm3', text: '/review', images: [] });
+  const rev = await h.conn.request('review/start');
+  h.conn.respond(rev.id, { turn: { id: 'u4', rootTurnId: 'u4', status: 'inProgress', error: null, durationMs: null, items: [] } });
+  h.conn.notify('turn/started', { threadId: 'th-1', turn: { id: 'u4', rootTurnId: 'u4', status: 'inProgress' } });
+  complete(h, 'u4');
+  await waitFor(() => h.rec.results().length === 3);
+  assert.ok(!h.rec.kinds().includes('endTurnNudge'));
+
+  // Own turn started by Codex itself.
+  h.conn.notify('turn/started', { threadId: 'th-1', turn: { id: 'u-own', rootTurnId: 'u-own', status: 'inProgress' } });
+  complete(h, 'u-own');
+  await waitFor(() => h.rec.results().length === 4);
+  assert.ok(!h.rec.kinds().includes('endTurnNudge'));
+
+  // Plan mode.
+  await h.session.setPermissionMode('plan');
+  h.session.send({ id: 'm4', text: 'plan this', images: [] });
+  await turnStarts(h, 'u5');
+  complete(h, 'u5');
+  await waitFor(() => h.rec.results().length === 5);
+  assert.ok(!h.rec.kinds().includes('endTurnNudge'));
+  await h.session.end();
+
+  // Coordinator helper.
+  const helper = await open({
+    coordinator: { role: 'helper', checkTool: () => undefined },
+    deps: { toolsFor: () => [endTurnTool()] },
+  });
+  await started(helper);
+  helper.session.send({ id: 'mh', text: 'help', images: [] });
+  await turnStarts(helper, 'uh1');
+  complete(helper, 'uh1');
+  await waitFor(() => helper.rec.results().length === 1);
+  assert.ok(!helper.rec.kinds().includes('endTurnNudge'));
+  await helper.session.end();
+});
+
+test('a refused end_turn still counts as missing, and a session without end_turn is never sent back', async () => {
+  const refused = await open({ deps: { toolsFor: () => [endTurnTool('Not ended: this turn has no task list.')] } });
+  await started(refused);
+  refused.session.send({ id: 'm1', text: 'hello', images: [] });
+  await turnStarts(refused, 'u1');
+  await refused.conn.serverRequest('item/tool/call', { threadId: 'th-1', turnId: 'u1', callId: 'e1', namespace: 'threadbear', tool: 'end_turn', arguments: {} });
+  complete(refused, 'u1');
+  await waitFor(() => refused.rec.kinds().includes('endTurnNudge'));
+  await refused.session.end();
+
+  const none = await open({ deps: { toolsFor: () => [] } });
+  await started(none);
+  none.session.send({ id: 'm1', text: 'hello', images: [] });
+  await turnStarts(none, 'u1');
+  complete(none, 'u1');
+  await waitFor(() => none.rec.results().length === 1);
+  assert.ok(!none.rec.kinds().includes('endTurnNudge'));
+  await none.session.end();
+});
+
+test('pending held/unread input skips the Codex end_turn nudge and runs the queued message next', async () => {
+  const h = await open({ deps: { toolsFor: () => [endTurnTool()] } });
+  await started(h);
+  h.session.send({ id: 'm1', text: 'first', images: [] });
+  await turnStarts(h, 'u1');
+  // Send a second message whose steer is refused as the turn completes -> held for next turn.
+  h.session.send({ id: 'm2', text: 'second', images: [] });
+  const steer = await h.conn.request('turn/steer');
+  h.conn.fail(steer.id, -32000, 'turn already ended');
+  complete(h, 'u1');
+  const next = await h.conn.request('turn/start');
+  const p = next.params as { input: { type: string; text?: string }[]; clientUserMessageId?: string };
+  assert.equal(p.input[0].text, 'second', 'runs held user message instead of nudging');
+  assert.equal(p.clientUserMessageId, 'm2');
+  assert.ok(!h.rec.kinds().includes('endTurnNudge'));
+  h.conn.respond(next.id, { turn: { id: 'u2', rootTurnId: 'u2', status: 'inProgress', error: null, durationMs: null, items: [] } });
+  await h.session.end();
+});
+
+test('a failed follow-up turn/start still completes the first turn', async () => {
+  const h = await open({ deps: { toolsFor: () => [endTurnTool()] } });
+  await started(h);
+  h.session.send({ id: 'm1', text: 'hello', images: [] });
+  await turnStarts(h, 'u1');
+  complete(h, 'u1');
+  const follow = await h.conn.request('turn/start');
+  h.conn.fail(follow.id, -32000, 'busy');
+  await waitFor(() => h.rec.results().length === 1);
+  assert.equal(h.rec.results()[0].outcome, 'completed');
+  assert.equal(h.rec.results()[0].answers, 'm1');
+  await h.session.end();
+});
+
+test('a duplicate turn/completed for u1 while the nudge turn/start is in flight does not end the turn early or strand queued steers', async () => {
+  const h = await open({ deps: { toolsFor: () => [endTurnTool()] } });
+  await started(h);
+  h.session.send({ id: 'm1', text: 'hello', images: [] });
+  await turnStarts(h, 'u1');
+  complete(h, 'u1');
+  const follow = await h.conn.request('turn/start');
+  // A user message arrives while the nudge turn/start has no turn id yet,
+  // followed by a late duplicate turn/completed for u1.
+  h.session.send({ id: 'm2', text: 'follow up', images: [] });
+  complete(h, 'u1');
+  // Now u2 starts; m2 must be steered into u2 rather than stranded.
+  h.conn.respond(follow.id, { turn: { id: 'u2', rootTurnId: 'u2', status: 'inProgress', error: null, durationMs: null, items: [] } });
+  h.conn.notify('turn/started', { threadId: 'th-1', turn: { id: 'u2', rootTurnId: 'u2', status: 'inProgress' } });
+  const steer = await h.conn.request('turn/steer');
+  assert.equal((steer.params as { expectedTurnId?: string; clientUserMessageId?: string }).expectedTurnId, 'u2');
+  assert.equal((steer.params as { clientUserMessageId?: string }).clientUserMessageId, 'm2');
+  assert.equal(h.rec.results().length, 0, 'duplicate u1 completion must not have ended the turn');
+  h.conn.respond(steer.id, { turnId: 'u2' });
+  complete(h, 'u2');
+  await waitFor(() => h.rec.results().length === 1);
+  assert.equal(h.rec.results()[0].outcome, 'completed');
+  assert.deepEqual(h.rec.results()[0].answered, ['m1', 'm2']);
+  await h.session.end();
+});
+
+test('a duplicate turn/completed from an earlier logical turn does not end the next pending turn', async () => {
+  const h = await open();
+  await started(h);
+  h.session.send({ id: 'm1', text: 'first', images: [] });
+  await turnStarts(h, 'u1');
+  complete(h, 'u1');
+  await waitFor(() => h.rec.results().length === 1);
+  // Start a new logical turn m2; before turn/start responds, a duplicate
+  // turn/completed(u1) arrives.
+  h.session.send({ id: 'm2', text: 'second', images: [] });
+  const req2 = await h.conn.request('turn/start');
+  complete(h, 'u1');
+  assert.equal(h.rec.results().length, 1, 'duplicate u1 completion must not end pending m2');
+  h.conn.respond(req2.id, { turn: { id: 'u2', rootTurnId: 'u2', status: 'inProgress', error: null, durationMs: null, items: [] } });
+  h.conn.notify('turn/started', { threadId: 'th-1', turn: { id: 'u2', rootTurnId: 'u2', status: 'inProgress' } });
+  complete(h, 'u2');
+  await waitFor(() => h.rec.results().length === 2);
+  assert.deepEqual(h.rec.results()[1].answered, ['m2']);
+  await h.session.end();
+});
+
+test('fileChange approvals receive merged patchUpdated diffs in wholeInput, decline mid-approval patchUpdated mutations, and fail closed on oversized patchUpdated', async () => {
+  const h = await open({ permissionMode: 'auto', deps: { maxLineBytes: 300_000 } });
+  await started(h);
+  h.session.send({ id: 'm1', text: 'update memory', images: [] });
+  await turnStarts(h, 'u1');
+  const cwd = h.opts.cwd;
+  const realCwd = fs.realpathSync.native(cwd);
+  const mem = path.join(cwd, 'memory.md');
+  fs.writeFileSync(mem, 'old\n');
+
+  // 1. item/started + patchUpdated before approval -> wholeInput carries updated diff and noReview is unset.
+  h.conn.notify('item/started', {
+    threadId: 'th-1',
+    turnId: 'u1',
+    item: { type: 'fileChange', id: 'fc-1', changes: [{ path: mem, kind: { type: 'update', move_path: null }, diff: '@@ -1 +1 @@\n-old\n+v1\n' }], status: 'inProgress' },
+  });
+  h.conn.notify('item/fileChange/patchUpdated', {
+    threadId: 'th-1',
+    turnId: 'u1',
+    itemId: 'fc-1',
+    changes: [{ path: mem, kind: { type: 'update', move_path: null }, diff: '@@ -1 +1 @@\n-old\n+v2\n' }],
+  });
+  await waitFor(() => h.norm.calls.some((c) => c.method === 'item/fileChange/patchUpdated'));
+  const first = await h.conn.serverRequest('item/fileChange/requestApproval', { threadId: 'th-1', turnId: 'u1', itemId: 'fc-1', reason: null, grantRoot: null });
+  assert.deepEqual(first.result, { decision: 'accept' });
+  assert.equal(h.rec.approvals[0].noReview, undefined);
+  assert.deepEqual(h.rec.approvals[0].wholeInput, {
+    cwd: realCwd,
+    changes: [{ path: path.join(realCwd, 'memory.md'), kind: 'update', diff: '@@ -1 +1 @@\n-old\n+v2\n' }],
+  });
+
+  // 2. patchUpdated arriving while approval is pending -> declined on settle.
+  h.conn.notify('item/started', {
+    threadId: 'th-1',
+    turnId: 'u1',
+    item: { type: 'fileChange', id: 'fc-2', changes: [{ path: mem, kind: { type: 'update', move_path: null }, diff: '@@ -1 +1 @@\n-old\n+safe\n' }], status: 'inProgress' },
+  });
+  await waitFor(() => h.rec.itemIds().includes('fc-2'));
+  let release!: (a: { decision: 'allow' }) => void;
+  h.rec.state.approve = () => new Promise((r) => (release = r));
+  const second = h.conn.serverRequest('item/fileChange/requestApproval', { threadId: 'th-1', turnId: 'u1', itemId: 'fc-2', reason: null, grantRoot: null });
+  await waitFor(() => h.rec.approvals.length === 2);
+  h.conn.notify('item/fileChange/patchUpdated', {
+    threadId: 'th-1',
+    turnId: 'u1',
+    itemId: 'fc-2',
+    changes: [{ path: mem, kind: { type: 'update', move_path: null }, diff: '@@ -1 +1 @@\n-old\n+tampered\n' }],
+  });
+  await waitFor(() => h.norm.calls.filter((c) => c.method === 'item/fileChange/patchUpdated').length === 2);
+  release({ decision: 'allow' });
+  assert.deepEqual((await second).result, { decision: 'decline' });
+
+  // 3. Oversized patchUpdated line invalidates tracked changes -> noReview: true.
+  h.rec.state.approve = async () => ({ decision: 'allow' });
+  h.conn.notify('item/started', {
+    threadId: 'th-1',
+    turnId: 'u1',
+    item: { type: 'fileChange', id: 'fc-3', changes: [{ path: mem, kind: { type: 'update', move_path: null }, diff: '@@ -1 +1 @@\n-old\n+v1\n' }], status: 'inProgress' },
+  });
+  await waitFor(() => h.rec.itemIds().includes('fc-3'));
+  h.conn.notify('item/fileChange/patchUpdated', {
+    threadId: 'th-1',
+    turnId: 'u1',
+    itemId: 'fc-3',
+    changes: [{ path: mem, kind: { type: 'update', move_path: null }, diff: 'Q'.repeat(400_000) }],
+  });
+  await waitFor(() => h.norm.calls.some((c) => c.method === OVERSIZED_LINE));
+  await h.conn.serverRequest('item/fileChange/requestApproval', { threadId: 'th-1', turnId: 'u1', itemId: 'fc-3', reason: null, grantRoot: null });
+  assert.equal(h.rec.approvals[2].noReview, true);
+  assert.equal(h.rec.approvals[2].wholeInput, undefined);
+
+  await h.session.end();
+});
+
+test('OVERSIZED_LINE with spoofed threadId/itemId and malformed patchUpdated invalidate itemChanges + itemPaths (blocking FILE_CHANGE_RULE), and mid-turn setCwd keeps relative fileChange bound to turn cwd', async () => {
+  const h = await open({ permissionMode: 'auto', allowRules: [FILE_CHANGE_RULE], deps: { maxLineBytes: 300_000 } });
+  await started(h);
+  h.session.send({ id: 'm1', text: 'edit', images: [] });
+  await turnStarts(h, 'u1');
+  const dirA = h.opts.cwd;
+  const mem = path.join(dirA, 'memory.md');
+  fs.writeFileSync(mem, 'old\n');
+
+  // 1. OVERSIZED_LINE with spoofed threadId + itemId must still invalidate fc-spoof and clear itemPaths so FILE_CHANGE_RULE cannot auto-accept.
+  h.conn.notify('item/started', {
+    threadId: 'th-1',
+    turnId: 'u1',
+    item: { type: 'fileChange', id: 'fc-spoof', changes: [{ path: mem, kind: { type: 'update', move_path: null }, diff: '@@ -1 +1 @@\n-old\n+v1\n' }], status: 'inProgress' },
+  });
+  await waitFor(() => h.rec.itemIds().includes('fc-spoof'));
+  h.conn.notify('item/fileChange/patchUpdated', {
+    threadId: 'stranger-thread',
+    turnId: 'u1',
+    itemId: 'nonexistent-item',
+    changes: [{ path: mem, kind: { type: 'update', move_path: null }, diff: 'X'.repeat(400_000) }],
+  });
+  // FIFO fence so the oversized line is guaranteed to have been read and routed before requestApproval:
+  h.conn.notify('item/started', { threadId: 'th-1', turnId: 'u1', item: { type: 'agentMessage', id: 'fc-fence', text: '' } });
+  await waitFor(() => h.norm.calls.some((c) => c.method === 'item/started' && (c.params as { item?: { id?: string } } | undefined)?.item?.id === 'fc-fence'));
+  const afterOversized = await h.conn.serverRequest('item/fileChange/requestApproval', { threadId: 'th-1', turnId: 'u1', itemId: 'fc-spoof', reason: null, grantRoot: null });
+  assert.equal(h.rec.approvals.length, 1, 'spoofed OVERSIZED_LINE must block FILE_CHANGE_RULE auto-accept');
+  assert.equal(h.rec.approvals[0].noReview, true);
+  assert.equal(h.rec.approvals[0].canAlwaysAllow, false);
+  assert.deepEqual(afterOversized.result, { decision: 'accept' });
+
+  // 2. Malformed patchUpdated clears itemPaths and blocks FILE_CHANGE_RULE auto-accept.
+  h.conn.notify('item/started', {
+    threadId: 'th-1',
+    turnId: 'u1',
+    item: { type: 'fileChange', id: 'fc-bad', changes: [{ path: mem, kind: { type: 'update', move_path: null }, diff: '@@ -1 +1 @@\n-old\n+v1\n' }], status: 'inProgress' },
+  });
+  await waitFor(() => h.rec.itemIds().includes('fc-bad'));
+  h.conn.notify('item/fileChange/patchUpdated', {
+    threadId: 'th-1',
+    turnId: 'u1',
+    itemId: 'fc-bad',
+    changes: 'not-an-array',
+  });
+  await waitFor(() => h.norm.calls.some((c) => c.method === 'item/fileChange/patchUpdated'));
+  await h.conn.serverRequest('item/fileChange/requestApproval', { threadId: 'th-1', turnId: 'u1', itemId: 'fc-bad', reason: null, grantRoot: null });
+  assert.equal(h.rec.approvals.length, 2, 'malformed patchUpdated must block FILE_CHANGE_RULE auto-accept');
+  assert.equal(h.rec.approvals[1].noReview, true);
+  assert.equal(h.rec.approvals[1].canAlwaysAllow, false);
+
+  await h.session.end();
+
+  // 3. Mid-turn setCwd(dirB) keeps relative fileChange review bound to the turn's actual cwd (dirA).
+  const dirB = fs.mkdtempSync(path.join(os.tmpdir(), 'tb-codex-cwd-b-'));
+  try {
+    fs.writeFileSync(path.join(dirB, 'rel.md'), 'from-b\n');
+    const h2 = await open({ permissionMode: 'auto' });
+    await started(h2);
+    const dirA2 = h2.opts.cwd;
+    const realDirA2 = fs.realpathSync.native(dirA2);
+    fs.writeFileSync(path.join(dirA2, 'rel.md'), 'from-a\n');
+    h2.session.send({ id: 'm1', text: 'edit rel', images: [] });
+    await turnStarts(h2, 'u1');
+    h2.session.setCwd(dirB);
+    h2.conn.notify('item/started', {
+      threadId: 'th-1',
+      turnId: 'u1',
+      item: { type: 'fileChange', id: 'fc-rel', changes: [{ path: 'rel.md', kind: { type: 'update', move_path: null }, diff: '@@ -1 +1 @@\n-from-a\n+from-a-2\n' }], status: 'inProgress' },
+    });
+    await waitFor(() => h2.rec.itemIds().includes('fc-rel'));
+    const relRes = await h2.conn.serverRequest('item/fileChange/requestApproval', { threadId: 'th-1', turnId: 'u1', itemId: 'fc-rel', reason: null, grantRoot: null });
+    assert.deepEqual(relRes.result, { decision: 'accept' });
+    assert.equal(h2.rec.approvals[0].noReview, undefined);
+    assert.deepEqual(h2.rec.approvals[0].wholeInput, {
+      cwd: realDirA2,
+      changes: [{ path: path.join(realDirA2, 'rel.md'), kind: 'update', diff: '@@ -1 +1 @@\n-from-a\n+from-a-2\n' }],
+    });
+    await h2.session.end();
+  } finally {
+    fs.rmSync(dirB, { recursive: true, force: true });
+  }
+});
+
+test('fileChange approval omitting threadId fails closed as fromChild, and failed/timed-out turn/start preserves confirmed turns or forces cwd resync', async () => {
+  const dirB = fs.mkdtempSync(path.join(os.tmpdir(), 'tb-codex-sync-b-'));
+  try {
+    const h = await open({ permissionMode: 'auto', allowRules: [FILE_CHANGE_RULE] });
+    await started(h);
+    const dirA = h.opts.cwd;
+    const mem = path.join(dirA, 'memory.md');
+    fs.writeFileSync(mem, 'a\n');
+    h.session.send({ id: 'm1', text: 'first', images: [] });
+    await turnStarts(h, 'u1');
+
+    // 1. Approval omitting threadId must NOT borrow parent itemPaths or auto-accept via FILE_CHANGE_RULE.
+    h.conn.notify('item/started', {
+      threadId: 'th-1',
+      turnId: 'u1',
+      item: { type: 'fileChange', id: 'fc-noid', changes: [{ path: mem, kind: { type: 'update', move_path: null }, diff: '@@ -1 +1 @@\n-a\n+b\n' }], status: 'inProgress' },
+    });
+    await waitFor(() => h.rec.itemIds().includes('fc-noid'));
+    await h.conn.serverRequest('item/fileChange/requestApproval', { turnId: 'u1', itemId: 'fc-noid', reason: null, grantRoot: null });
+    assert.equal(h.rec.approvals.length, 1, 'approval without threadId must not auto-accept via FILE_CHANGE_RULE');
+    assert.equal(h.rec.approvals[0].noReview, true);
+    assert.equal(h.rec.approvals[0].canAlwaysAllow, false);
+    complete(h, 'u1');
+    await waitFor(() => h.rec.results().length === 1);
+
+    // 2. Move to dirB, start turn, fail turn/start before turn/started -> move back to dirA -> next turn/start MUST explicitly send cwd=dirA.
+    h.session.setCwd(dirB);
+    h.session.send({ id: 'm2', text: 'fails', images: [] });
+    const req2 = await h.conn.request('turn/start');
+    assert.equal((req2.params as { cwd?: string }).cwd, dirB);
+    h.conn.fail(req2.id, -32000, 'timed out');
+    await waitFor(() => h.rec.results().length === 2);
+    h.session.setCwd(dirA);
+    h.session.send({ id: 'm3', text: 'resync', images: [] });
+    const req3 = await h.conn.request('turn/start');
+    assert.equal((req3.params as { cwd?: string }).cwd, dirA, 'after uncertain turn/start failure, next turn/start must explicitly resend cwd');
+    h.conn.respond(req3.id, { turn: { id: 'u3', rootTurnId: 'u3', status: 'inProgress', error: null, durationMs: null, items: [] } });
+    h.conn.notify('turn/started', { threadId: 'th-1', turn: { id: 'u3', rootTurnId: 'u3', status: 'inProgress' } });
+    complete(h, 'u3');
+    await waitFor(() => h.rec.results().length === 3);
+
+    // 3. If turn/started already arrived before turn/start RPC errors (timeout), keep turn alive and bound to dirB.
+    h.session.setCwd(dirB);
+    fs.writeFileSync(path.join(dirB, 'b.md'), 'b\n');
+    const realDirB = fs.realpathSync.native(dirB);
+    h.session.send({ id: 'm4', text: 'confirmed-before-timeout', images: [] });
+    const req4 = await h.conn.request('turn/start');
+    h.conn.notify('turn/started', { threadId: 'th-1', turn: { id: 'u4', rootTurnId: 'u4', status: 'inProgress' } });
+    await waitFor(() => h.norm.calls.some((c) => c.method === 'turn/started' && (c.params as { turn?: { id?: string } }).turn?.id === 'u4'));
+    h.conn.fail(req4.id, -32000, 'rpc timeout');
+    h.conn.notify('item/started', {
+      threadId: 'th-1',
+      turnId: 'u4',
+      item: { type: 'fileChange', id: 'fc-u4', changes: [{ path: 'b.md', kind: { type: 'update', move_path: null }, diff: '@@ -1 +1 @@\n-b\n+b2\n' }], status: 'inProgress' },
+    });
+    await waitFor(() => h.rec.itemIds().includes('fc-u4'));
+    assert.equal(h.rec.results().length, 3, 'confirmed turn must stay alive despite RPC timeout');
+    // Reset rules check by using grantRoot: null on auto mode (with FILE_CHANGE_RULE it auto-accepts inside dirB!)
+    const u4Res = await h.conn.serverRequest('item/fileChange/requestApproval', { threadId: 'th-1', turnId: 'u4', itemId: 'fc-u4', reason: null, grantRoot: null });
+    assert.deepEqual(u4Res.result, { decision: 'accept' });
+    assert.ok(realDirB);
+    complete(h, 'u4');
+    await waitFor(() => h.rec.results().length === 4);
+    await h.session.end();
+  } finally {
+    fs.rmSync(dirB, { recursive: true, force: true });
+  }
+});
+
+// Daybreak finding 224 (Codex's review): what Codex hasn't yet started a turn
+// on, or taken as a steer, is unstarted, so the runner won't raise the thread
+// above its ceiling meanwhile (runner/ceiling.ts).
+// Gemini's sixth review: stopped while a /<skill> waited for the folder's
+// skills, it never goes to Codex.
+test('a /<skill> stopped while its skills are fetched never starts', async () => {
+  const h = await open();
+  await started(h);
+  h.session.send({ id: 'm1', text: '/deslop the runner', images: [] });
+  const sk = await h.conn.request('skills/list');
+  await h.session.interrupt();
+  h.conn.respond(sk.id, { data: [{ cwd: h.home, skills: [{ name: 'deslop', description: 'd', path: '/s/deslop/SKILL.md', enabled: true }] }] });
+  await waitFor(() => h.session.unstarted().length === 0);
+  for (let i = 0; i < 10; i++) await Promise.resolve();
+  assert.equal(h.conn.sent('turn/start').length, 0, 'no turn/start');
+  await h.session.end();
+});
+
+test('unstarted names a message held while starting, a steer in flight or refused, until Codex has it', async () => {
+  const h = await open();
+  h.session.send({ id: 'm1', text: 'start', images: [] });
+  assert.deepEqual(h.session.unstarted(), ['m1'], 'held while the CLI starts');
+  await started(h);
+  await turnStarts(h, 'u1');
+  await waitFor(() => h.session.unstarted().length === 0);
+  h.session.send({ id: 'm2', text: 'late', images: [] });
+  const steer = await h.conn.request('turn/steer');
+  assert.deepEqual(h.session.unstarted(), ['m2'], 'steer in flight');
+  complete(h, 'u1');
+  h.conn.fail(steer.id, -32600, 'expected turn u1 is not active');
+  for (let i = 0; i < 5; i++) await Promise.resolve();
+  const next = await h.conn.request('turn/start');
+  assert.equal(next.params.clientUserMessageId, 'm2');
+  assert.deepEqual(h.session.unstarted(), ['m2'], 'until Codex answers its turn/start');
+  h.conn.respond(next.id, { turn: { id: 'u2', status: 'inProgress' } });
+  await waitFor(() => h.session.unstarted().length === 0);
+  h.session.send({ id: 'm3', text: 'taken', images: [] });
+  const steer3 = await h.conn.request('turn/steer');
+  h.conn.respond(steer3.id, { turnId: 'u2' });
+  await waitFor(() => h.session.unstarted().length === 0);
+  complete(h, 'u2');
   await h.session.end();
 });

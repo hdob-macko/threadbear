@@ -38,10 +38,11 @@ function byWho(who: Who): string {
 }
 
 // `until`: an ISO time, 'restart' or 'release'.
-export function hibernatedNote(o: { who: Who; until: string; now: number; timeZone: string }): string {
+// `orInboxEmpty`: or until the Inbox empties, if that comes first (inbox-empty.ts).
+export function hibernatedNote(o: { who: Who; until: string; now: number; timeZone: string; orInboxEmpty?: boolean }): string {
   const till = o.until === 'restart' ? 'until the runner next starts'
     : o.until === 'release' ? 'until the runner starts on a new release'
-      : `until ${shortWhen(Date.parse(o.until), o.timeZone)}`;
+      : `until ${shortWhen(Date.parse(o.until), o.timeZone)}${o.orInboxEmpty ? ' or your Inbox empties' : ''}`;
   return `Hibernated ${byWho(o.who)} on ${shortWhen(o.now, o.timeZone)}, ${till}.`;
 }
 
@@ -57,7 +58,7 @@ export function unarchivedNote(o: { who: Who; now: number; timeZone: string; why
   return `Brought back from the archive ${byWho(o.who)} on ${shortWhen(o.now, o.timeZone)}${o.why ? `: ${o.why}` : ''}.`;
 }
 
-// The quiet inbox's own (experiment quietInboxMine, runner/inbox-guess.ts):
+// Quiet inbox's own (Settings.quietInbox, runner/inbox-guess.ts):
 // named, so Mike knows what moved it, with the model's reason. Hovering a
 // line naming Quiet inbox says what it is (the app's QUIET_INBOX_TIP).
 // `model`: who judged, Opus or Codex answering for it (inbox-guess.ts, decides).
