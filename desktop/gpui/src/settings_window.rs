@@ -38,8 +38,8 @@ use threadbear_core::runner_settings::{
 };
 
 pub(crate) mod devices;
-mod keyboard;
 mod folders_icons; // hwt:
+mod keyboard;
 mod plugins;
 mod pools;
 // Pools for the specs: the list as it's drawn, and a drag of one row onto
@@ -74,7 +74,8 @@ pub(crate) enum Tab {
 }
 
 impl Tab {
-    pub(crate) const ALL: [Tab; 13] = [ // hwt: +FoldersIcons
+    pub(crate) const ALL: [Tab; 13] = [
+        // hwt: +FoldersIcons
         Tab::General,
         Tab::Appearance,
         Tab::Notifications,

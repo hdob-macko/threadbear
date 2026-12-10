@@ -73,8 +73,6 @@ mod file_watch;
 mod files;
 mod files_store;
 mod fit_picture;
-mod hwt_task_icons; // hwt: task icons
-mod hwt_tabs_filter; // hwt: project filter and tabs
 mod folders;
 mod fonts;
 #[cfg(feature = "frame-stats")]
@@ -87,6 +85,8 @@ mod highlights;
 mod highlights_project;
 mod highlights_store;
 mod home_page;
+mod hwt_tabs_filter; // hwt: project filter and tabs
+mod hwt_task_icons; // hwt: task icons
 mod icons;
 mod input_probe;
 mod installed;

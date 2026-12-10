@@ -87,8 +87,16 @@ impl Render for SidebarView {
             .on_action(move |_: &BackToInbox, window, cx| {
                 escape.update(cx, |t, cx| t.list_escape(window, cx)).ok();
             })
-            .on_action(move |_: &crate::hwt_tabs_filter::PreviousProjectFilter, _, cx| { hwt_prev.update(cx, |t, cx| t.hwt_step_filter(-1, cx)).ok(); }) // hwt:
-            .on_action(move |_: &crate::hwt_tabs_filter::NextProjectFilter, _, cx| { hwt_next.update(cx, |t, cx| t.hwt_step_filter(1, cx)).ok(); }) // hwt:
+            .on_action(
+                move |_: &crate::hwt_tabs_filter::PreviousProjectFilter, _, cx| {
+                    hwt_prev.update(cx, |t, cx| t.hwt_step_filter(-1, cx)).ok();
+                },
+            ) // hwt:
+            .on_action(
+                move |_: &crate::hwt_tabs_filter::NextProjectFilter, _, cx| {
+                    hwt_next.update(cx, |t, cx| t.hwt_step_filter(1, cx)).ok();
+                },
+            ) // hwt:
             .child(clear_hitboxes)
             .child(content)
             .into_any_element()
@@ -1698,7 +1706,16 @@ impl Threadbear {
                 MenuRow::item("Star", "star", MenuAction::Star(true))
             },
         ];
-        if !self.has_thread_panel(&t.id, cx) { rows.insert(1, MenuRow::item("Open in New Tab", "plus.square.on.square", MenuAction::OpenInNewTab)); } // hwt:
+        if !self.has_thread_panel(&t.id, cx) {
+            rows.insert(
+                1,
+                MenuRow::item(
+                    "Open in New Tab",
+                    "plus.square.on.square",
+                    MenuAction::OpenInNewTab,
+                ),
+            );
+        } // hwt:
         if let Some(c) = coordinator {
             let pause_busy = self
                 .coordinators
@@ -4442,7 +4459,10 @@ impl Threadbear {
                 .child(content)
                 .into_any_element()
         };
-        if let Some(f) = crate::hwt_task_icons::tile_face(t, side, side * 0.3, p.tile, p.secondary) { return f; } // hwt:
+        if let Some(f) = crate::hwt_task_icons::tile_face(t, side, side * 0.3, p.tile, p.secondary)
+        {
+            return f;
+        } // hwt:
         match (rows::tile(t).0, project_icon) {
             (
                 Tile::Letter(letter),
@@ -4554,74 +4574,80 @@ fn render_tile(
             .child(content)
             .into_any_element()
     };
-    let face = if let Some(f) = crate::hwt_task_icons::tile_face(t, tile_size, 7., p.tile, p.secondary) { f } else { match (&tile, project_icon) { // hwt:
-        (Tile::Folder, _) => {
-            let glyph = match &runner_tile {
-                Some((symbol, _)) => icon(symbol, scaled(16.), p.secondary),
-                None => icon("folder", scaled(12.), p.faint),
-            };
-            div()
-                .flex()
-                .items_center()
-                .justify_center()
-                .size(size)
-                .rounded(px(7.))
-                .bg(p.tile_empty)
-                .child(glyph)
-                .into_any_element()
-        }
-        // The project's picture fills the tile; the letter stands in if the
-        // file can't be read (a project on another runner's disk).
-        (
-            Tile::Letter(letter),
-            Some(ProjectIcon {
-                image_path: Some(path),
-                ..
-            }),
-        ) => {
-            let (letter, secondary, fill) = (letter.clone(), p.secondary, p.tile);
-            img(crate::fit_picture::icon_source(path))
-                .size(size)
-                .rounded(px(7.))
-                .object_fit(ObjectFit::Contain)
-                .with_fallback(move || {
+    let face =
+        if let Some(f) = crate::hwt_task_icons::tile_face(t, tile_size, 7., p.tile, p.secondary) {
+            f
+        } else {
+            match (&tile, project_icon) {
+                // hwt:
+                (Tile::Folder, _) => {
+                    let glyph = match &runner_tile {
+                        Some((symbol, _)) => icon(symbol, scaled(16.), p.secondary),
+                        None => icon("folder", scaled(12.), p.faint),
+                    };
                     div()
                         .flex()
                         .items_center()
                         .justify_center()
-                        .size(px(tile_size))
+                        .size(size)
                         .rounded(px(7.))
-                        .bg(fill)
+                        .bg(p.tile_empty)
+                        .child(glyph)
+                        .into_any_element()
+                }
+                // The project's picture fills the tile; the letter stands in if the
+                // file can't be read (a project on another runner's disk).
+                (
+                    Tile::Letter(letter),
+                    Some(ProjectIcon {
+                        image_path: Some(path),
+                        ..
+                    }),
+                ) => {
+                    let (letter, secondary, fill) = (letter.clone(), p.secondary, p.tile);
+                    img(crate::fit_picture::icon_source(path))
+                        .size(size)
+                        .rounded(px(7.))
+                        .object_fit(ObjectFit::Contain)
+                        .with_fallback(move || {
+                            div()
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .size(px(tile_size))
+                                .rounded(px(7.))
+                                .bg(fill)
+                                .text_size(px(scaled(14.)))
+                                .font_semibold()
+                                .text_color(secondary)
+                                .child(letter.clone())
+                                .into_any_element()
+                        })
+                        .into_any_element()
+                }
+                // Its symbol, when the bundled set has one for it.
+                (
+                    Tile::Letter(_),
+                    Some(ProjectIcon {
+                        symbol: Some(symbol),
+                        ..
+                    }),
+                ) if icons::try_symbol(symbol).is_some() => tinted(
+                    icons::symbol(symbol)
+                        .with_size(px(scaled(14.)))
+                        .text_color(p.secondary)
+                        .into_any_element(),
+                ),
+                (Tile::Letter(letter), _) => tinted(
+                    div()
                         .text_size(px(scaled(14.)))
                         .font_semibold()
-                        .text_color(secondary)
+                        .text_color(p.secondary)
                         .child(letter.clone())
-                        .into_any_element()
-                })
-                .into_any_element()
-        }
-        // Its symbol, when the bundled set has one for it.
-        (
-            Tile::Letter(_),
-            Some(ProjectIcon {
-                symbol: Some(symbol),
-                ..
-            }),
-        ) if icons::try_symbol(symbol).is_some() => tinted(
-            icons::symbol(symbol)
-                .with_size(px(scaled(14.)))
-                .text_color(p.secondary)
-                .into_any_element(),
-        ),
-        (Tile::Letter(letter), _) => tinted(
-            div()
-                .text_size(px(scaled(14.)))
-                .font_semibold()
-                .text_color(p.secondary)
-                .child(letter.clone())
-                .into_any_element(),
-        ),
-    } }; // hwt:
+                        .into_any_element(),
+                ),
+            }
+        }; // hwt:
     let mark: Option<AnyElement> = if look.status == rows::RowStatus::Failed {
         // Its last turn failed: a diamond where the dot would be, so it reads
         // apart from needs you by shape, not just by its colour (issue #67).

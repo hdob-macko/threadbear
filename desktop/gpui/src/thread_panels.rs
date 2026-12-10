@@ -154,7 +154,13 @@ impl Threadbear {
         self.open_thread_in_panel_as(id, false, cx); // hwt: as a tab too (hwt_tabs_filter.rs)
     }
 
-    pub(crate) fn open_thread_in_panel_as(&mut self, id: String, as_tab: bool, cx: &mut Context<Self>) { // hwt:
+    pub(crate) fn open_thread_in_panel_as(
+        &mut self,
+        id: String,
+        as_tab: bool,
+        cx: &mut Context<Self>,
+    ) {
+        // hwt:
         let panel = thread_panel(&id);
         if self.has_thread_panel(&id, cx) {
             self.dock.update(cx, |m, cx| {

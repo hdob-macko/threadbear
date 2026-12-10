@@ -102,10 +102,7 @@ impl Threadbear {
     }
 
     /// Leaves only the filtered project's or runner's threads in the list's sections.
-    pub(crate) fn hwt_filter_sections(
-        &self,
-        sections: &mut Rc<Vec<Section<Arc<ThreadSummary>>>>,
-    ) {
+    pub(crate) fn hwt_filter_sections(&self, sections: &mut Rc<Vec<Section<Arc<ThreadSummary>>>>) {
         let Some(key) = self.hwt_filter(&self.hwt_filter_choices()) else {
             return;
         };

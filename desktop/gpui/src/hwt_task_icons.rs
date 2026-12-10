@@ -54,16 +54,40 @@ pub(crate) fn defaults() -> Value {
 /// `fillout`. Written to the data folder once, so the picture loader can read
 /// them as files.
 const BUNDLED: &[(&str, &[u8])] = &[
-    ("fillout", include_bytes!("../../../shared/hwt-icons/fillout.svg")),
+    (
+        "fillout",
+        include_bytes!("../../../shared/hwt-icons/fillout.svg"),
+    ),
     ("make", include_bytes!("../../../shared/hwt-icons/make.svg")),
     ("n8n", include_bytes!("../../../shared/hwt-icons/n8n.svg")),
-    ("airtable", include_bytes!("../../../shared/hwt-icons/airtable.svg")),
-    ("stripe", include_bytes!("../../../shared/hwt-icons/stripe.svg")),
-    ("gmail", include_bytes!("../../../shared/hwt-icons/gmail.svg")),
-    ("slack", include_bytes!("../../../shared/hwt-icons/slack.svg")),
-    ("whatsapp", include_bytes!("../../../shared/hwt-icons/whatsapp.svg")),
-    ("googlecalendar", include_bytes!("../../../shared/hwt-icons/googlecalendar.svg")),
-    ("github", include_bytes!("../../../shared/hwt-icons/github.svg")),
+    (
+        "airtable",
+        include_bytes!("../../../shared/hwt-icons/airtable.svg"),
+    ),
+    (
+        "stripe",
+        include_bytes!("../../../shared/hwt-icons/stripe.svg"),
+    ),
+    (
+        "gmail",
+        include_bytes!("../../../shared/hwt-icons/gmail.svg"),
+    ),
+    (
+        "slack",
+        include_bytes!("../../../shared/hwt-icons/slack.svg"),
+    ),
+    (
+        "whatsapp",
+        include_bytes!("../../../shared/hwt-icons/whatsapp.svg"),
+    ),
+    (
+        "googlecalendar",
+        include_bytes!("../../../shared/hwt-icons/googlecalendar.svg"),
+    ),
+    (
+        "github",
+        include_bytes!("../../../shared/hwt-icons/github.svg"),
+    ),
 ];
 
 /// SF Symbols the bundled set doesn't have yet, drawn as the nearest one it has.
@@ -116,9 +140,7 @@ fn parse(raw: &Value, from_runner: bool) -> Settings {
         .map(|m| {
             m.iter()
                 .map(|(k, e)| {
-                    let opt = |f: &str| {
-                        e[f].as_str().filter(|x| !x.is_empty()).map(str::to_string)
-                    };
+                    let opt = |f: &str| e[f].as_str().filter(|x| !x.is_empty()).map(str::to_string);
                     (
                         k.clone(),
                         Entry {
@@ -178,7 +200,9 @@ fn bundled_dir() -> Option<PathBuf> {
 /// name in the hwt-icons folder (one Harry added himself).
 fn picture_path(name: &str) -> Option<String> {
     if name.starts_with('/') {
-        return std::path::Path::new(name).exists().then(|| name.to_string());
+        return std::path::Path::new(name)
+            .exists()
+            .then(|| name.to_string());
     }
     let dir = bundled_dir()?;
     let stem = name.rsplit_once('.').map_or(name, |(s, _)| s);
@@ -186,7 +210,7 @@ fn picture_path(name: &str) -> Option<String> {
         let path = dir.join(format!("{stem}.svg"));
         if !path.exists() {
             let _ = std::fs::create_dir_all(&dir);
-            let _ = std::fs::write(&path, bytes);
+            let _ = threadbear_core::private_file::write(&path, bytes);
         }
         return Some(path.to_string_lossy().into_owned());
     }
@@ -210,7 +234,9 @@ fn look_of(e: &Entry) -> Option<Look> {
 /// The key a thread carries: `startedBy.icon` = "hwt:<key>".
 pub(crate) fn task_key(t: &ThreadSummary) -> Option<String> {
     let icon = t.started_by.as_ref()?.get("icon")?.as_str()?;
-    icon.strip_prefix("hwt:").filter(|k| !k.is_empty()).map(str::to_string)
+    icon.strip_prefix("hwt:")
+        .filter(|k| !k.is_empty())
+        .map(str::to_string)
 }
 
 fn folder_key(s: &Settings, cwd: &str) -> Option<String> {
@@ -229,7 +255,12 @@ fn folder_key(s: &Settings, cwd: &str) -> Option<String> {
 /// own conversations) keep Threadbear's normal tile.
 pub(crate) fn resolve(t: &ThreadSummary) -> Option<Look> {
     let s = current();
-    let find = |k: &str| s.library.iter().find(|(key, _)| key == k).map(|(_, e)| e.clone());
+    let find = |k: &str| {
+        s.library
+            .iter()
+            .find(|(key, _)| key == k)
+            .map(|(_, e)| e.clone())
+    };
     if s.mode == "task" {
         if let Some(e) = task_key(t).as_deref().and_then(find) {
             if let Some(l) = look_of(&e) {

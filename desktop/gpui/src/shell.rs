@@ -2436,7 +2436,11 @@ impl Threadbear {
             .flex()
             .flex_row()
             .key_context("Threadbear")
-            .on_action(cx.listener(|this, _: &crate::hwt_tabs_filter::NewTab, window, cx| this.hwt_new_tab(window, cx))) // hwt:
+            .on_action(
+                cx.listener(|this, _: &crate::hwt_tabs_filter::NewTab, window, cx| {
+                    this.hwt_new_tab(window, cx)
+                }),
+            ) // hwt:
             .size_full()
             .items_start()
             // Two fingers across the window go back and forward, with a card

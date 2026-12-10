@@ -49,14 +49,22 @@ impl SettingsWindow {
 
         // What rows show.
         let me = cx.entity().downgrade();
-        let mode_button = |id: &'static str, label: &'static str, mode: &'static str, cx: &mut Context<Self>| {
-            let me = me.clone();
-            PushButton::new(id, label, format!("Rows show {label}"))
-                .render(cx, move |_, window, cx| {
-                    me.update(cx, |this, cx| this.hwt_set_mode(mode, window, cx)).ok();
-                })
+        let mode_button =
+            |id: &'static str, label: &'static str, mode: &'static str, cx: &mut Context<Self>| {
+                let me = me.clone();
+                PushButton::new(id, label, format!("Rows show {label}")).render(
+                    cx,
+                    move |_, window, cx| {
+                        me.update(cx, |this, cx| this.hwt_set_mode(mode, window, cx))
+                            .ok();
+                    },
+                )
+            };
+        let current_mode = if now.mode == "folder" {
+            "Folder icons only"
+        } else {
+            "Task icons (folder icon if none)"
         };
-        let current_mode = if now.mode == "folder" { "Folder icons only" } else { "Task icons (folder icon if none)" };
         sections.push(section(
             "settings-hwt-mode",
             "Folders & icons",
@@ -65,7 +73,10 @@ impl SettingsWindow {
             vec![
                 row_with(
                     div().child("Rows show").into_any_element(),
-                    div().text_color(secondary).child(current_mode).into_any_element(),
+                    div()
+                        .text_color(secondary)
+                        .child(current_mode)
+                        .into_any_element(),
                     cx,
                 ),
                 row_with(
@@ -73,7 +84,12 @@ impl SettingsWindow {
                     h_flex()
                         .gap(px(6.))
                         .child(mode_button("hwt-mode-task", "Task icons", "task", cx))
-                        .child(mode_button("hwt-mode-folder", "Folder icons only", "folder", cx))
+                        .child(mode_button(
+                            "hwt-mode-folder",
+                            "Folder icons only",
+                            "folder",
+                            cx,
+                        ))
                         .into_any_element(),
                     cx,
                 ),
@@ -81,7 +97,11 @@ impl SettingsWindow {
                     div().child("Folder fallback").into_any_element(),
                     div()
                         .text_color(secondary)
-                        .child(if now.folder_fallback.is_empty() { "none (normal tile)".to_string() } else { now.folder_fallback.clone() })
+                        .child(if now.folder_fallback.is_empty() {
+                            "none (normal tile)".to_string()
+                        } else {
+                            now.folder_fallback.clone()
+                        })
                         .into_any_element(),
                     cx,
                 ),
@@ -92,25 +112,47 @@ impl SettingsWindow {
         // Folder defaults.
         let mut folder_rows: Vec<AnyElement> = Vec::new();
         for (path, key) in &now.folders {
-            let entry = now.library.iter().find(|(k, _)| k == key).map(|(_, e)| e.clone());
+            let entry = now
+                .library
+                .iter()
+                .find(|(k, _)| k == key)
+                .map(|(_, e)| e.clone());
             let face = entry
                 .as_ref()
                 .and_then(|e| ti::preview(e, 20., p.tile, p.secondary))
                 .unwrap_or_else(|| div().size(px(20.)).into_any_element());
             folder_rows.push(row_with(
-                h_flex().gap(px(8.)).items_center().child(face).child(path.clone()).into_any_element(),
-                div().text_color(secondary).child(key.clone()).into_any_element(),
+                h_flex()
+                    .gap(px(8.))
+                    .items_center()
+                    .child(face)
+                    .child(path.clone())
+                    .into_any_element(),
+                div()
+                    .text_color(secondary)
+                    .child(key.clone())
+                    .into_any_element(),
                 cx,
             ));
         }
         if folder_rows.is_empty() {
             folder_rows.push(row_with(
-                div().text_color(secondary).child("No folder defaults").into_any_element(),
+                div()
+                    .text_color(secondary)
+                    .child("No folder defaults")
+                    .into_any_element(),
                 div().into_any_element(),
                 cx,
             ));
         }
-        sections.push(section("settings-hwt-folders", "Folder icons", "A folder's threads show this when they have no task icon of their own.", "", folder_rows, cx));
+        sections.push(section(
+            "settings-hwt-folders",
+            "Folder icons",
+            "A folder's threads show this when they have no task icon of their own.",
+            "",
+            folder_rows,
+            cx,
+        ));
 
         // The library.
         let mut lib_rows: Vec<AnyElement> = Vec::new();
@@ -118,8 +160,16 @@ impl SettingsWindow {
             let face = ti::preview(e, 20., p.tile, p.secondary)
                 .unwrap_or_else(|| div().size(px(20.)).into_any_element());
             lib_rows.push(row_with(
-                h_flex().gap(px(8.)).items_center().child(face).child(e.title.clone()).into_any_element(),
-                div().text_color(secondary).child(key.clone()).into_any_element(),
+                h_flex()
+                    .gap(px(8.))
+                    .items_center()
+                    .child(face)
+                    .child(e.title.clone())
+                    .into_any_element(),
+                div()
+                    .text_color(secondary)
+                    .child(key.clone())
+                    .into_any_element(),
                 cx,
             ));
         }
@@ -136,17 +186,26 @@ impl SettingsWindow {
         let editor = self.hwt_icons.editor.clone();
         let save = {
             let me = me.clone();
-            PushButton::new("hwt-icons-save", "Save", "Save these icons to the runner".to_string())
-                .render(cx, move |_, _, cx| {
-                    me.update(cx, |this, cx| this.hwt_save(cx)).ok();
-                })
+            PushButton::new(
+                "hwt-icons-save",
+                "Save",
+                "Save these icons to the runner".to_string(),
+            )
+            .render(cx, move |_, _, cx| {
+                me.update(cx, |this, cx| this.hwt_save(cx)).ok();
+            })
         };
         let reset = {
             let me = me.clone();
-            PushButton::new("hwt-icons-reset", "Reset to defaults", "Put the built-in icons back in the box (Save to keep them)".to_string())
-                .render(cx, move |_, window, cx| {
-                    me.update(cx, |this, cx| this.hwt_fill(&ti::defaults(), window, cx)).ok();
-                })
+            PushButton::new(
+                "hwt-icons-reset",
+                "Reset to defaults",
+                "Put the built-in icons back in the box (Save to keep them)".to_string(),
+            )
+            .render(cx, move |_, window, cx| {
+                me.update(cx, |this, cx| this.hwt_fill(&ti::defaults(), window, cx))
+                    .ok();
+            })
         };
         let body = v_flex()
             .p(px(12.))
@@ -167,7 +226,14 @@ impl SettingsWindow {
                 ))
             })
             .into_any_element();
-        sections.push(section_with_body("settings-hwt-edit", "Edit icons", "", "", body, cx));
+        sections.push(section_with_body(
+            "settings-hwt-edit",
+            "Edit icons",
+            "",
+            "",
+            body,
+            cx,
+        ));
         sections
     }
 
@@ -197,7 +263,8 @@ impl SettingsWindow {
         match serde_json::from_str::<Value>(&text) {
             Ok(v) if v.is_object() => self.hwt_send(v, cx),
             _ => {
-                self.hwt_icons.status = Some("That isn't valid JSON (an object), so nothing was saved.".into());
+                self.hwt_icons.status =
+                    Some("That isn't valid JSON (an object), so nothing was saved.".into());
                 cx.notify();
             }
         }
