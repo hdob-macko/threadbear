@@ -289,7 +289,7 @@ pub(crate) fn tile_face(
 
 pub(crate) fn face(look: Look, side: f32, radius: f32, fill: Hsla, tint: Hsla) -> AnyElement {
     let inner: AnyElement = match look {
-        Look::Picture(path) => img(crate::fit_picture::icon_source(&path))
+        Look::Picture(path) => img(crate::fit_picture::icon_source(&path, Some(side * 0.62)))
             .size(px(side * 0.62))
             .object_fit(ObjectFit::Contain)
             .into_any_element(),

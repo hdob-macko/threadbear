@@ -61,7 +61,6 @@ export const GATED_READS: ReadonlySet<string> = new Set([
   'plugins.list',
   'usage.stats',
   'media.import',
-  'hwt.icons.get', // hwt: task icons
 ]);
 
 type ThreadLike = { permissionMode?: PermissionMode; title: string; status?: string; outside?: { source: string } };
@@ -276,6 +275,7 @@ export class CallerGate {
     // other threads ask the user (the Claude adapter's outsideAsks), and a
     // shell command can't hold a card open.
     if (GATED_READS.has(method)) return p;
+    if (method === 'hwt.icons.get') return p; // hwt: task icons are a read open to every thread, kept off Mike's pinned list
     if (this.heldByOutside(threadId)) throw new RpcError(ErrorCode.notAllowed, OUTSIDE_KEY_REFUSED);
     if (known?.mode === 'full') return method === 'threads.send' ? coordinatorInput(p) : p;
     if (method === 'hwt.threadIcon.set' && str(p, 'threadId') === threadId) return p; // hwt: a thread may set its own task icon
