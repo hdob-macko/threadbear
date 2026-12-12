@@ -5,7 +5,8 @@
 // link pasted into Slack, X or iMessage unfurls as the thread rather than
 // as plain "Threadbear". Link-preview bots don't run the page's script, so
 // the tags have to be in the HTML itself.
-import { siteFrames } from './hwt_frame_ancestors'; // hwt: frame allowlist
+// hwt: frame allowlist (own line: the test loader strips only imports that end the line)
+import { siteFrames } from './hwt_frame_ancestors';
 import { httpRouter } from 'convex/server';
 import { registerStaticRoutes } from '@convex-dev/static-hosting';
 import { components, internal } from './_generated/api';
