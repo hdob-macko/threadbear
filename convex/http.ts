@@ -5,6 +5,7 @@
 // link pasted into Slack, X or iMessage unfurls as the thread rather than
 // as plain "Threadbear". Link-preview bots don't run the page's script, so
 // the tags have to be in the HTML itself.
+import { siteFrames } from './hwt_frame_ancestors'; // hwt: frame allowlist
 import { httpRouter } from 'convex/server';
 import { registerStaticRoutes } from '@convex-dev/static-hosting';
 import { components, internal } from './_generated/api';
@@ -471,7 +472,7 @@ registerStaticRoutes(
       // A newer Convex without _handler fails the deploy here, rather than
       // serving pages without the header.
       if (typeof inner !== 'function') throw new Error("static-hosting's handler can't be wrapped: NO_FRAMES needs another way in");
-      http.route({ ...spec, handler: httpAction(async (ctx, request) => noFrames(await inner(ctx, request))) });
+      http.route({ ...spec, handler: httpAction(async (ctx, request) => (process.env.TB_FRAME_ANCESTORS ? siteFrames : noFrames)(await inner(ctx, request))) }); // hwt: frame allowlist, convex/hwt_frame_ancestors.ts
     },
   } as unknown as typeof http,
   components.staticHosting,
