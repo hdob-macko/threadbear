@@ -77,7 +77,8 @@ pub(crate) enum Tab {
 }
 
 impl Tab {
-    pub(crate) const ALL: [Tab; 14] = [ // hwt: +FoldersIcons
+    pub(crate) const ALL: [Tab; 14] = [
+        // hwt: +FoldersIcons
         Tab::General,
         Tab::Appearance,
         Tab::Notifications,

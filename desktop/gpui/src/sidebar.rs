@@ -111,7 +111,6 @@ pub(crate) fn bind_keys(cx: &mut App) {
             KeyBinding::new("down", SelectNextThread, Some(LIST_CONTEXT)),
             KeyBinding::new("escape", BackToInbox, Some(LIST_CONTEXT)),
         ]);
-        crate::hwt_tabs_filter::bind_keys(cx); // hwt:
     });
 }
 
