@@ -1,3 +1,4 @@
+import { WorkerBlockers } from './hwt/worker-blockers.ts';
 import type { SpareWeek } from './spare-week.ts';
 import type { SharedPools } from './shared-pools.ts';
 import { HELD_EXTRA } from './schedule-check.ts';
@@ -1070,6 +1071,7 @@ export class Runner {
   // Bumped by forgetFolders: a look begun before it isn't kept.
   claudeChecksGen = 0;
   threads = new Map<string, ThreadState>();
+  readonly workerBlockers = new WorkerBlockers(); // hwt: shared worker outages
   // Other runners' names by id, for what a move says (main.ts sets it).
   runnerNames?: (runnerId: string) => string | undefined;
   // True on the main Mac (the owner key): a thread moved here from another
@@ -4044,7 +4046,11 @@ export class Runner {
           if (ev.type === 'tool.result' && (ev.itemId === rt.turn.endTurnCall || (wasOwnEndTurn && !ev.ok && endTurnRefusedUnreadNextPrompt(ev)))) {
             const res = this.reply(st, { kind: 'result', itemId: ev.itemId, ok: ev.ok, text: ev.text });
             ended = res?.ok ? res.out : undefined;
-            if (ended?.headline) rec.preview = oneLine(ended.headline, LIMITS.previewChars);
+            if (ended?.headline) {
+              rec.preview = oneLine(ended.headline, LIMITS.previewChars);
+              const needs = turnNeeds(rt.turn);
+              if (needs) try { this.workerBlockers.evaluate(this, st, needs, this.clock.now(), true); } catch { /* fail visible */ }
+            }
           }
           // For hooks and the librarian only, never trust: these include
           // previews (an edit.diff before approval) and edits that were
@@ -4579,7 +4585,13 @@ export class Runner {
     const agentSaid = outcome === 'completed' ? turnNeeds(turn) : undefined;
     // The rules it proposed this turn, as asks the runner writes (rule-cards.ts).
     const rules = outcome === 'completed' && !turn.local ? this.withRuleAsks(st, turn, agentSaid) : undefined;
-    const said = rules?.said ?? agentSaid;
+    // hwt: combine only a confirmed duplicate before publishing the card.
+    let groupedUnder: string | undefined;
+    if (agentSaid && !rules && !this.stopping && !this.activeCoordinator(rec.id)) {
+      try { groupedUnder = this.workerBlockers.evaluate(this, st, agentSaid, this.clock.now()); }
+      catch { this.log.warn('Worker grouping unavailable. Keeping report visible.', { threadId: rec.id }); }
+    }
+    const said: typeof agentSaid = groupedUnder && agentSaid ? { needs: 'nothing', from: agentSaid.from } : rules?.said ?? agentSaid;
     // Ended without a say (no end_turn, nothing asked in its text) while a
     // shell it started still runs: it's waiting on that, not on Mike. A wake
     // turn that reads one result and goes on waiting keeps the rest (Codex
@@ -4722,7 +4734,7 @@ export class Runner {
     // Not when the archive came of another thread's message and would hide a
     // reply to Mike he hasn't read (hidesUnseenAnswer): the card stays.
     const keptForMike = !activeCoordinator && away && archiveFromTool(turn.endTurn) && this.hidesUnseenAnswer(st, turn, ev.seq);
-    const archive = !activeCoordinator && away && archiveFromTool(turn.endTurn) && !keptForMike;
+    const archive = !activeCoordinator && away && (Boolean(groupedUnder) || archiveFromTool(turn.endTurn)) && !keptForMike;
     // Hibernating likewise (end_turn's snooze). Archive wins if it asked for both.
     // Kept for Mike, nothing it asked for alongside puts it away either.
     const snooze = away && !archive && !keptForMike ? snoozeFromTool(turn.endTurn) : undefined;
@@ -4883,7 +4895,7 @@ export class Runner {
     }
     if (keptForMike && !rt.turn) this.emit(st, { type: 'system.note', text: 'Kept in the inbox, not archived: an earlier reply to your message is still unread.' });
     if (archive && !rt.turn && !rec.archivedAt && !this.stopping) {
-      this.emit(st, { type: 'system.note', text: 'Archived, as the agent was asked to once it had finished.' });
+      this.emit(st, { type: 'system.note', text: groupedUnder ? `Same Executor blocker reported in thread ${groupedUnder}. The Event Inbox task is unchanged.` : 'Archived, as the agent was asked to once it had finished.' });
       this.update({ threadId: rec.id, archived: true, archivedBy: 'agent', noted: true });
     }
     let waitingOnProjectWork = false;
