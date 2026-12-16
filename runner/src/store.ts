@@ -203,6 +203,7 @@ export function normaliseRecord(rec: Record<string, unknown>, trackChanged = tru
 }
 
 export type ThreadRecord = {
+  workerGroup?: import('./hwt/worker-blockers.ts').WorkerGroup; // hwt: automatic worker reports only
   id: string;
   title: string;
   cwd: string;

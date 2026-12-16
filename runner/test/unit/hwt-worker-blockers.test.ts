@@ -1,0 +1,68 @@
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { makeHarness } from '../helpers/fakes.ts';
+import { evidence } from '../../src/hwt/worker-blockers.ts';
+
+const failure = 'These MCP servers are connected, but listing their tools failed, so their tools are unavailable for now: claude.ai Executor worker. Treat this as a failure to load their tools.';
+const headline = "Blocked: Executor worker connector won't load its tools";
+const dir = '/home/harry/event-inbox-worker-magpie';
+function fixture(vote: 'GROUP' | 'SEPARATE' | undefined = 'GROUP') {
+  const h = makeHarness();
+  let calls = 0;
+  h.runner.workerBlockers.decide = async () => { calls++; return vote; };
+  async function report(id: string, opt: {manual?: boolean; other?: boolean; approval?: boolean; worked?: boolean; recovered?: boolean; error?: string; title?: string} = {}) {
+    const text = `Event Inbox: synthetic ${id}\n\n[Event Inbox worker run via harry-core router. Backend: Magpie. fireId: ${opt.manual ? 'manual' : 'auto:unclaimed'}:inc_${id}. Incident: inc_${id}.]\n\nEvent Inbox: unclaimed for 6 hours (auto, test). Item inc_${id}: synthetic`;
+    const { thread } = h.runner.create({ text, accountId: 'claude-main' });
+    const st = h.runner.threads.get(thread.id)!;
+    const s = h.adapter.last;
+    s.init();
+    st.rec.cwd = opt.other ? '/home/harry/event-inbox-worker' : dir;
+    const call = (itemId: string, name: string, input: Record<string,unknown> = {}) => s.out({kind:'event',event:{type:'tool.call',itemId,name,kind:'mcp',title:name,input}});
+    const result = (itemId: string, text: string) => s.out({kind:'event',event:{type:'tool.result',itemId,ok:true,text,truncated:false,images:[]}});
+    call('search','ToolSearch'); result('search',opt.error ?? failure);
+    if (opt.worked) call('claim','mcp__claude_ai_Executor_worker__call');
+    if (opt.recovered) { call('again','ToolSearch'); result('again','mcp__claude_ai_Executor_worker__search'); }
+    s.text('words','Blocked.');
+    call('end','mcp__threadbear__end_turn',{needs:'you',headline:opt.title ?? headline,asks:[{action:opt.approval?'Approve this payment for Executor worker':'Executor worker tools unavailable. Retry?'}]});
+    result('end','Noted: this thread needs you.');
+    await Promise.resolve();
+    s.result('completed');
+    return thread.id;
+  }
+  return {h,report,calls:()=>calls};
+}
+
+test('one visible report from ten blocked workers, with all original thread IDs', async () => {
+  const {h,report,calls} = fixture();
+  const head = await report('first');
+  for(let i=1;i<10;i++) {
+    const id = await report(String(i));
+    assert.ok(h.runner.get(id).archivedAt);
+    assert.equal(h.events(id).find(e=>e.type==='turn.completed').needs,'nothing');
+    assert.ok(h.events(head).some(e=>e.type==='system.note' && e.text.includes(id)));
+  }
+  assert.equal(calls(),9);
+  assert.equal(h.runner.list().length,1);
+  assert.match(h.runner.get(head).title,/10 tasks blocked/);
+  assert.equal(h.runner.get(head).needsYou,true);
+});
+test('unrelated work, separate decisions, successful discovery, manual jobs and later incidents remain visible', async () => {
+  const {h,report} = fixture();
+  const head = await report('first');
+  for (const [i,opt] of [{manual:true},{approval:true},{other:true},{worked:true},{recovered:true},{error:'Some servers are still connecting: Executor worker.'},{title:'Executor worker fixed.'}].entries()) {
+    assert.ok(!h.runner.get(await report(String(i),opt)).archivedAt);
+  }
+  h.clock.advance(16*60_000);
+  const later=await report('later');
+  assert.ok(!h.runner.get(later).archivedAt);
+  h.runner.update({threadId:later,archived:true});
+  assert.ok(!h.runner.get(await report('new')).archivedAt);
+  assert.ok(!h.runner.get(head).archivedAt);
+});
+test('model veto keeps the second report visible, exact evidence survives unavailable inference', async () => {
+  const {h,report,calls} = fixture('SEPARATE');
+  await report('a'); assert.ok(!h.runner.get(await report('b')).archivedAt); assert.equal(calls(),1);
+  h.runner.workerBlockers.decide=async()=>{throw Error('offline');};
+  assert.ok(h.runner.get(await report('c')).archivedAt);
+  assert.equal(evidence('Still connecting: Executor worker. MCP servers failed to connect: different.'),undefined);
+});
