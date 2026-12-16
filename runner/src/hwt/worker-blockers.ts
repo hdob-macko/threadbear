@@ -22,7 +22,7 @@ export function evidence(text: string): Cause | undefined {
 
 // Only the router's automatic, untouched first attempt. A later successful
 // discovery, a real tool call or a separate ask disqualifies the report.
-export function candidate(events: PersistedEvent[], headline: string, needs: Needs) {
+function candidate(events: PersistedEvent[], headline: string, needs: Needs) {
   if (events[0]?.type !== 'user.message' || events[0].seq !== 1 || events.filter(e => e.type === 'user.message').length !== 1) return;
   const text = events[0].text;
   const inc = text.match(/\n\[Event Inbox worker run via harry-core router\. [^\n]*?fireId: auto:unclaimed:(inc_\w+)\. Incident: \1\./)?.[1];
@@ -53,7 +53,7 @@ type Hit = NonNullable<ReturnType<typeof candidate>>;
 type Vote = 'GROUP' | 'SEPARATE' | undefined;
 // Inference stays on this runner. Only matched diagnostic phrases reach the
 // model, never worker prompts, task names, account names, IDs or message text.
-export async function classify(a: Hit, b: Hit): Promise<Vote> {
+async function classify(a: Hit, b: Hit): Promise<Vote> {
   const diagnostic = (h: Hit) => `Executor worker, ${h.cause === 'list' ? 'listing tools failed' : 'connection failed'}, ${h.symptom}`;
   const r = await fetch('http://127.0.0.1:10100/inference/v1/chat/completions', {
     method: 'POST', redirect: 'error', signal: AbortSignal.timeout(6000), headers: { 'content-type': 'application/json' },
