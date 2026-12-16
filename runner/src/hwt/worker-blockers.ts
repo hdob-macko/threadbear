@@ -58,15 +58,16 @@ type Vote = 'GROUP' | 'SEPARATE' | undefined;
 const MAGPIE = 'http://127.0.0.1:3425/v1';
 const diagnostic = (h: Hit) => `Executor worker, ${h.cause === 'list' ? 'listing tools failed' : 'connection failed'}, ${h.symptom}`;
 const context = (a: Hit, b: Hit) => `Two blocked worker reports on the same runner and login within 15 minutes.\nA: ${diagnostic(a)}\nB: ${diagnostic(b)}`;
+type Reply = { answers?: { name?: string; probability?: number }[]; choices?: { message?: { content?: string } }[] };
 async function post(path: string, body: unknown, ms: number) {
   const r = await fetch(MAGPIE + path, { method: 'POST', redirect: 'error', signal: AbortSignal.timeout(ms), headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) });
   if (!r.ok) throw new Error(`Magpie ${r.status}`);
-  return r.json() as Promise<any>;
+  return r.json() as Promise<Reply>;
 }
 async function jev(a: Hit, b: Hit): Promise<Vote> {
   const j = await post('/decisions', { model: 'group/decisions', input: context(a, b), questions: [{ type: 'predicate', name: 'shared',
     instructions: 'True if both reports describe one shared infrastructure blocker rather than independent tool errors or distinct causes.' }] }, 4000);
-  const p = j?.answers?.find((x: {name?: string}) => x.name === 'shared')?.probability;
+  const p = j?.answers?.find(x => x.name === 'shared')?.probability;
   if (typeof p !== 'number') throw new Error('no answer');
   return p >= 0.6 ? 'GROUP' : p <= 0.4 ? 'SEPARATE' : undefined;
 }
