@@ -51,20 +51,33 @@ function candidate(events: PersistedEvent[], headline: string, needs: Needs) {
 
 type Hit = NonNullable<ReturnType<typeof candidate>>;
 type Vote = 'GROUP' | 'SEPARATE' | undefined;
-// Inference stays on this runner. Only matched diagnostic phrases reach the
-// model, never worker prompts, task names, account names, IDs or message text.
+// Decision models through the Magpie hub on this server (loopback, no key):
+// group/decisions (Jev on OpenRouter) first, then group/decide (local LFM3,
+// then Swift). Only the matched diagnostic phrases leave this runner, never
+// worker prompts, task names, account names, IDs or message text.
+const MAGPIE = 'http://127.0.0.1:3425/v1';
+const diagnostic = (h: Hit) => `Executor worker, ${h.cause === 'list' ? 'listing tools failed' : 'connection failed'}, ${h.symptom}`;
+const context = (a: Hit, b: Hit) => `Two blocked worker reports on the same runner and login within 15 minutes.\nA: ${diagnostic(a)}\nB: ${diagnostic(b)}`;
+async function post(path: string, body: unknown, ms: number) {
+  const r = await fetch(MAGPIE + path, { method: 'POST', redirect: 'error', signal: AbortSignal.timeout(ms), headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) });
+  if (!r.ok) throw new Error(`Magpie ${r.status}`);
+  return r.json() as Promise<any>;
+}
+async function jev(a: Hit, b: Hit): Promise<Vote> {
+  const j = await post('/decisions', { model: 'group/decisions', input: context(a, b), questions: [{ type: 'predicate', name: 'shared',
+    instructions: 'True if both reports describe one shared infrastructure blocker rather than independent tool errors or distinct causes.' }] }, 4000);
+  const p = j?.answers?.find((x: {name?: string}) => x.name === 'shared')?.probability;
+  if (typeof p !== 'number') throw new Error('no answer');
+  return p >= 0.6 ? 'GROUP' : p <= 0.4 ? 'SEPARATE' : undefined;
+}
+async function local(a: Hit, b: Hit): Promise<Vote> {
+  const j = await post('/chat/completions', { model: 'group/decide', temperature: 0, max_tokens: 8,
+    messages: [{ role: 'system', content: 'Classify two blocked worker reports. GROUP for one shared infrastructure blocker. SEPARATE for independent tool errors or distinct causes. Answer only GROUP or SEPARATE.' },
+      { role: 'user', content: context(a, b) }] }, 6000);
+  return String(j?.choices?.[0]?.message?.content ?? '').trim().match(/^(GROUP|SEPARATE)\b/)?.[1] as Vote;
+}
 async function classify(a: Hit, b: Hit): Promise<Vote> {
-  const diagnostic = (h: Hit) => `Executor worker, ${h.cause === 'list' ? 'listing tools failed' : 'connection failed'}, ${h.symptom}`;
-  const r = await fetch('http://127.0.0.1:10100/inference/v1/chat/completions', {
-    method: 'POST', redirect: 'error', signal: AbortSignal.timeout(6000), headers: { 'content-type': 'application/json' },
-    body: JSON.stringify({ model: 'hf:LiquidAI/LFM3-1.7B-GGUF/LFM3-1.7B-QAD-Q4_0.gguf', reasoning_effort: 'none', temperature: 0, max_tokens: 8,
-      messages: [{ role: 'system', content: 'Classify two blocked worker reports on the same runner and login within 15 minutes. GROUP for one shared infrastructure blocker. SEPARATE for independent tool errors or distinct causes. Answer only GROUP or SEPARATE.' },
-        { role: 'user', content: `A: ${diagnostic(a)}\nB: ${diagnostic(b)}` }] }),
-  });
-  if (!r.ok) return;
-  const word = (await r.json() as {choices?: {message?: {content?: string}}[]})?.choices?.[0]?.message?.content?.trim();
-  if (word === 'GROUP' || word === 'SEPARATE') return word;
-  return;
+  try { return await jev(a, b); } catch { return local(a, b); }
 }
 
 // The leader's normal thread record also persists the incident membership.
