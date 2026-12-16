@@ -402,7 +402,10 @@ with the agent's notes under each. On macOS 14+, HTML pages run live (sealed
 offline); one that freezes the review, or keeps the Mac's processor or memory
 busy, is stopped within a few seconds and shows its picture with a line saying
 why. Clips play in place and sounds have a play bar; once you've clicked in
-the pane, Space plays or pauses the clip or sound you're on. On Windows and
+the pane, Space plays or pauses the clip or sound you're on. Pinch or
+⌘-scroll a picture to zoom in on it, drag or scroll with two fingers to move
+around it once it's zoomed, and double-click for actual size and back; once
+you've clicked it, ⌘=, ⌘- and ⌘0 zoom it too. Another option starts fitted. On Windows and
 Linux, pictures, marks and notes render natively in the pane and clips, sounds
 and pages open in their own apps. A note with a small coloured ring points at
 part of the picture, circled there in the same colour; the pen on the pane's bar
@@ -626,31 +629,39 @@ To paste a picture instead, right-click it in the transcript and choose
 Copy image, or in the side pane and choose Copy Image. Reveal in Finder is
 in the panel's bar.
 
+On the desktop, click a picture in a reply to see it over the window, with
+arrows (or the left and right keys) through that message's other pictures
+and Escape to close. There, and for a picture showing in the side pane, pinch
+or ⌘-scroll to zoom in on the point under your fingers, up to eight times
+the fitted size (or the picture's actual size, if that's bigger). Once it's
+zoomed in, drag or scroll with two fingers to move around it. Double-click
+goes between fitting and actual size, and ⌘=, ⌘- and ⌘0 zoom in, out and
+back to fitting while the picture has the keys (click the side pane's
+picture first; everywhere else they zoom the app's text). A new picture
+starts fitted. Fitted, dragging the side pane's picture still drags out the
+file.
+
 #### Live pages
 
 With the `livePagesList` experiment on ([Experiments](#experiments)), the app
 keeps one list of every HTML page an agent has shown you in a reply or pinned,
 and every one you've opened, so you can find a page again without remembering
 its thread. **Live pages** in the left bar (⌘6) shows it where the threads
-usually are, with the pages under their projects, the newest first, and the
-ones in no project last. Each row says whether the page is **Shared** (anyone
-with the link), **Private** or **Not on the web**, whether it holds data, and
-when it was last opened; hover for where the file is and the threads it came
-from. Type in the search box to narrow the list by title. The icon beside the
-search hides the pages you only opened once, and stays how you left it.
+usually are. The most recently opened, shown or saved page comes first.
+The project name sits below the title when Threadbear knows it. Hover over
+a row for sharing details, its file and the threads it came from. Search by
+title or use the filter beside the search box to hide one-offs.
 
-Click a page and it shows in the main area with the same bar it has in the
-side pane, so **Copy link**, the visibility menu, **Data** and **Open on web**
-are all there. A page whose file isn't on this Mac, or has been moved or
-deleted, opens its web copy in your browser instead, and can have that copy
-removed from there. One with no file and no web copy can only be taken off
-the list. Right-click a row to open it beside the thread you're in, copy its
-link, show its file in Finder, or remove it from the list (only when it has
-no web copy).
+Click a page to use it in Threadbear. If the file is missing or on another
+Mac, Threadbear loads the saved web copy into the same viewer. Use **Open on
+web** to open it in your browser, including when you want to use the page's
+online data. **Copy link** copies the address. For pages linked to a file,
+the visibility menu lets you share the page, make it private or remove the
+web copy. If both copies are gone, you can remove the row from the list.
 
-A thread in a project also gets that project's pages on the right-edge rail,
-when it has any: click one to open it as a tab beside the thread. And Open
-Anything finds a page by its title.
+A project's Live pages panel opens local files beside the thread. A page
+with only a web copy opens in the main area. Open Anything (⌘K) finds a
+page by title too.
 
 Looking at a page from the list doesn't count as opening it, so a page you
 opened once stays hidden by the filter however often you check on it there.
@@ -729,6 +740,23 @@ it's a command built from something only known as it runs, like
 (`node ${join(import.meta.dirname, 'x.mjs')}`), and edits go back to normal.
 URLs, patterns and prompt text in a patch don't count, only what it runs. Even
 once you allow it, a patch from a repo you haven't trusted waits for you in Patches.
+
+On macOS and Linux, shell commands in Ask before edits, Auto and Plan first run
+inside Claude Code's OS sandbox so they can't reach Threadbear's secrets, its
+self-updating checkout or its protected `.threadbear` patch folders (everywhere
+on macOS; the thread's folder, its parents and home on Linux). Claude's sandbox
+also blocks reading `~/.ssh` and other credential stores by default and keeps
+`.git/config` read-only (so `git push -u` fails even when
+`git push origin HEAD` works). To let restricted threads use SSH keys, add
+`"sandbox": { "filesystem": { "allowRead": ["~/.ssh"] } }` to your Claude
+`settings.json` (`~/.claude/settings.json`, or that login's own config folder if
+it isn't linked); setting `"sandbox": { "credentials": { "preset": "none" } }`
+turns off Claude's default read blocks for every credential store (SSH, AWS,
+gcloud, GnuPG and so on), while keeping Threadbear's own secrets locked.
+`sandbox.excludedCommands` isn't allowed below Full access. Separate from the
+sandbox, Auto mode also guards extra folders outside the thread's folder: add
+them to `permissions.additionalDirectories` in Claude's settings, or switch the
+thread to Full access.
 
 The mode belongs to one thread. On the Mac a new thread starts on the
 mode you last picked for one, as it does the model (Plan first aside, which
@@ -822,6 +850,15 @@ thread as leaked and replace it, since the AI provider has seen it too.
 
 Press ⌘N, or click New thread (the pencil beside the search at the top of
 the list), type a message and press Return.
+
+When the pane is narrow, the cards below the box show one pool at a time.
+Click its name to change pools, or **+N** to see the other logins in that
+pool. Clicking a login pins this thread to it.
+
+The activity chart starts collapsed. Click the summary at the bottom to
+open it. In a narrow pane, click the chart type to change it and **…** to
+choose the time interval or breakdown. Threadbear remembers whether you
+left the chart open or clicked **Hide**.
 
 New threads start in the `ThreadbearThreads` folder in your home folder
 (`~/ThreadbearThreads`), which setup makes for you. You can pick another folder for
@@ -1658,6 +1695,30 @@ login in the pool is out of room it waits, and with no pool picked or no
 supported login in it, it doesn't run. Threads in a private folder
 (Settings › Models) are never sent to it.
 
+### Between related threads
+<!-- slug: between-related-threads -->
+
+The librarian also passes news between threads working on the same thing,
+without waking a snoozed or archived one:
+
+- A new thread's first message gets a short list of up to three related
+  recent threads, so its agent can read one instead of redoing its work.
+  This needs no model call.
+- After a look, the small model checks related threads for a concrete
+  overlap (the same bug already fixed elsewhere, two threads editing the
+  same feature, a fix for what a thread is waiting on), and Opus checks each
+  one first. A running thread hears it straight away; an idle one gets a
+  quiet note its agent reads with your next message there, and a line in
+  its transcript. Opus is shown the last update passed between the same
+  two threads, so a repeat is dropped.
+- A few seconds after you write in a thread, the same two models check
+  whether you've just answered a question another waiting thread is
+  asking. If so it's ticked off that thread's card with a line saying
+  which thread handled it, and no turn starts there.
+
+It never crosses into a thread with lower access, a private folder, or
+one an outsider wrote in.
+
 The Librarian view lists what it did and what it will look at next. Click a
 project name in its log to open that project's page. Hover
 a row to see why it filed a thread where it did. Turn
@@ -2042,6 +2103,13 @@ and asks it to continue, with the conversation carried across. It pins the
 thread to that Codex login. Anything you've typed in the message field stays
 there. The switch happens only when you click.
 
+Threadbear checks for a new stable version of its own Codex every five minutes.
+With automatic updates on, it verifies the download and checks that Codex still
+supports the commands Threadbear uses before switching. Running turns finish
+on their current version. Opening the desktop model picker refreshes local Codex
+models in the background, at most once a minute. For another machine the picker
+reads its latest synced list.
+
 Codex models that have **Persistent mode** (GPT-6.3-Astra, when it came out)
 show a Persistent mode switch under the effort levels in the model picker.
 Turn it on and the thread's next turn keeps working on your request for as
@@ -2224,18 +2292,20 @@ gives a reset time. The spending cap can still refuse that attempt: each
 refusal in a row doubles the wait, up to six hours. The wait covers the
 whole login, whichever model the turn ran on, and lasts its full length:
 usage readings measure the plan's windows, not the cap, so one that shows
-room doesn't end it. Another of your machines sharing the login shows the
-spend limit too.
+room doesn't end it. Other machines that get this Mac's readings for the
+same Claude login use the same retry time once they pick up the reading.
+They check every five minutes.
 
-Threadbear learns these numbers from the threads it runs, so a login's bars
-fill in once it has run something. When the newest reading behind a row is
-more than fifteen minutes old, the row says when it was taken ("Numbers from
-11:55 am"). Without Token Stats polling in the background, a reading only
-moves when one of the login's own turns runs, so usage spent in other apps
-shows up here only at the next one. Codex, Grok, Gemini and Cursor logins
-can be read without a turn: opening Usage reads any not read in the last
-minute, and the refresh button beside the settings button at the top reads
-them now, along with the token counts.
+Threadbear checks Claude usage a minute after it starts, then about
+every ten minutes if the numbers need updating. This picks up work in
+other apps without spending tokens. A year-long token needs a regular
+Claude sign-in with the same email on this machine for background checks.
+Without one, its bars still update from turns and shared readings.
+
+Opening Usage checks Claude, Codex, Grok, Gemini and Cursor logins it
+hasn't read in the last minute. The refresh button at the top checks
+again and updates the token counts. When a reading is over fifteen
+minutes old, the row says when it was taken ("Numbers from 11:55 am").
 
 At the top it shows what you've spent: tokens today (and what a usual day
 had spent by this time), in the last hour and over the last 7 days, with a
@@ -2304,8 +2374,7 @@ on a Mac), readable only by you. Threadbear only uses it to read your usage.
 Without one, the Cursor row says "Needs a Cursor API key".
 
 A login with no number yet says why on its row, with a dashed ring: a
-Claude login that hasn't run a turn here yet; a Codex or Grok login
-Threadbear hasn't read yet (it reads one a minute after it starts); Gemini,
+Claude, Codex or Grok login Threadbear hasn't read yet; Gemini,
 before its first reading; Cursor, with no API key; or OpenCode, before any
 spend is recorded. Once
 OpenCode has run turns, its row replaces the dashed ring with today's
@@ -2478,7 +2547,8 @@ not everyone wants.
   instruction or memory that should have caught it.
 - **Weekly step back** (Sundays at 19:00, on a stronger model): looks over
   the whole week for problems that keep coming back, fixes that didn't hold,
-  and things that have stopped being worth having.
+  what is burning the most weekly quota, and things that have stopped being
+  worth having.
 - **Birthday reminders** (Mondays at 8:00): the birthdays coming up, family
   three weeks out with gift ideas, friends that week.
 - **Stay in touch** (Saturdays at 9:00): picks a friend you haven't spoken to
@@ -2490,6 +2560,9 @@ not everyone wants.
 - **Split separate threads** (a habit): when a message mixes two jobs that
   don't depend on each other, the agent offers a button that starts the side
   job in a thread of its own.
+- **Cheaper research subagents** (a habit): uses smaller, faster models for
+  read-only search, exploration, web lookup and log-gathering subagents while
+  keeping your top model on coding, debugging, security and architecture.
 
 None of them send, post or buy anything by themselves. The standup, the
 birthday and stay in touch messages are drafts for you to send.

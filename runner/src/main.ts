@@ -348,7 +348,8 @@ async function main(): Promise<void> {
   // What each login shows over time, and its tokens by the hour, for the
   // Usage panel's charts (docs/protocol/settings.md, "Usage history").
   const usageHistory = new UsageHistory({ dataDir: cfg.home, clock: realClock, log });
-  const usage = new UsageStore({ limitsFile: cfg.tokenStatsLimitsFile, dataDir: cfg.home, clock: realClock, log, history: usageHistory });
+  const sharedScope = cfg.sync.enabled && cfg.sync.url ? crypto.createHash('sha256').update(cfg.sync.url).digest('hex') : undefined;
+  const usage = new UsageStore({ limitsFile: cfg.tokenStatsLimitsFile, dataDir: cfg.home, clock: realClock, log, history: usageHistory, sharedScope });
   usage.start();
   const accounts = new AccountRegistry(cfg, usage);
   // Which Claude logins are signed out or ending soon, from the CLI's own
@@ -708,7 +709,7 @@ async function main(): Promise<void> {
         }),
     }),
     projects,
-    crossThreadOn: () => !box && experimentOn(cfg.home, 'crossThreadSharing'),
+    crossThreadOn: () => !box,
     atMac: () => atMac,
     config: cfg,
     store,
@@ -719,6 +720,7 @@ async function main(): Promise<void> {
     usage: {
       record: (accountId, reading) => (draining ? runner.publish({ method: 'drain.usage', params: { accountId, reading } }) : usage.record(accountId, reading)),
       blockedUntil: (accountId) => usage.blockedUntil(accountId),
+      sharedSpendRetryAt: (accountId) => usage.sharedSpendRetryAt(accountId),
       spendLimitHeld: (accountId) => usage.spendLimitHeld(accountId),
       onChange: (fn) => usage.onChange(fn),
     },
@@ -932,7 +934,7 @@ async function main(): Promise<void> {
     clock: realClock,
     log,
     home: cfg.home,
-    crossThread: { on: () => !box && experimentOn(cfg.home, 'crossThreadSharing') },
+    crossThread: { on: () => !box },
     vault: {
       on: () => experimentOn(cfg.home, VAULT_EXPERIMENT),
       read: (rel) => memoryVault.read(rel),
@@ -1960,6 +1962,10 @@ async function main(): Promise<void> {
     const r = await result;
     if (livePagesOn()) livePages.managed(source, { ...(file !== undefined ? { path: file } : {}), result: r });
     return r;
+  };
+  methods['artifacts.preview'] = (p) => {
+    if (!livePagesOn() || typeof p.url !== 'string') throw new RpcError(ErrorCode.badParams, 'Choose a live page.');
+    return sync.fetchArtifactPreview(p.url);
   };
   methods['artifacts.manage'] = (p) => {
     // A web copy whose file isn't on this Mac (a row of the Live pages list

@@ -266,7 +266,7 @@ export type RunnerUpdates = {
 // and a folder move.
 export type ThreadActivity =
   | { kind: 'turn.start'; threadId: string }
-  // Mike wrote in it (crossThreadSharing: asks his words settle on other
+  // Mike wrote in it (cross-thread sharing: asks his words settle on other
   // threads' cards, cross-thread.ts).
   | { kind: 'owner-message'; threadId: string }
   // A turn its CLI opened by itself (after a background job) completed: it
@@ -287,6 +287,7 @@ export type UsageSink = {
   record(accountId: string, reading: UsageReading): void;
   // When a live timed block expires, if still active (UsageStore.blockedUntil).
   blockedUntil?(accountId: string): number | undefined;
+  sharedSpendRetryAt?(accountId: string): number | undefined;
   // Whether that block is a Claude spend limit's (UsageStore.spendLimitHeld).
   spendLimitHeld?(accountId: string): boolean;
   // Fired when what it knows changes enough to tell clients (UsageStore's
@@ -367,6 +368,8 @@ export type Turn = {
   command?: boolean;
   // A compaction or clear cannot schedule another compaction on this context.
   skipIdleCompaction?: boolean;
+  // Only the runner's own /compact can carry a quiet result forward.
+  idleCompaction?: true;
   // A compaction, review or clear: the CLI can't take words into it, so
   // they wait for the next turn. A skill's turn is an ordinary one.
   noSteer?: boolean;
@@ -938,7 +941,7 @@ export type RunnerDeps = {
   // The runner's own small-model calls (models/index.ts), for titles.
   // Absent in most tests, which then keep the first-line title.
   models?: Pick<Models, 'generate'> & { isPrivateFolder?(cwd: string): boolean };
-  // Cross-thread sharing (cross-thread.ts, crossThreadSharing experiment).
+  // Cross-thread sharing (cross-thread.ts).
   crossThreadOn?: () => boolean;
   // Projects (projects.ts): their folders' patches, the brief a session
   // starts with, and the summary's `projects`. Started by start().
@@ -1414,7 +1417,9 @@ export class Runner {
     this.armPrWatch();
     // Threads hibernating until GitHub workflow runs finish (runner/ci-runs.ts).
     this.resumeRunsWaits();
-    // Waits for room are in thread.json, so they outlive a restart.
+    // Connect the saved spend deadlines to local login ids before the
+    // first check of waits restored from thread.json.
+    this.accountsShown = accountsKey(this.safeAccounts());
     this.armRoomTimer();
     // So are waits for the network.
     this.armNetTimer(true);
@@ -1425,7 +1430,6 @@ export class Runner {
       this.log.warn('could not look over the rule cards', { error: String((e as Error)?.message ?? e) });
     }
     this.log.info('runner loaded threads', { count: this.threads.size });
-    this.accountsShown = accountsKey(this.safeAccounts());
     this.poolsShown = JSON.stringify(this.pools());
     if (!opts.deferBackground) this.startBackground();
   }
@@ -1444,6 +1448,13 @@ export class Runner {
       this.armRoomTimer();
     }));
     this.armRescan();
+  }
+
+  // Keep the current choices available while a picker is open. A new CLI
+  // bypasses the cooldown through clisChanged, even during an older read.
+  refreshPickerModels(): void {
+    const now = this.clock.now();
+    void this.probeModels((a) => a.provider === 'codex' && now - (this.probedAt.get(a.id) ?? -Infinity) >= 60_000);
   }
 
   // Each login has an independent, bounded read. Concurrent callers
@@ -1594,7 +1605,8 @@ export class Runner {
     // Another email signed into the same login folder doesn't inherit the
     // previous email's ran-dry block or room threshold.
     const prevEmail = this.dryEmail?.get(accountId) ?? this.safeAccounts().find((a) => a.id === accountId)?.email;
-    if (reading.email && prevEmail && reading.email.toLowerCase() !== prevEmail.toLowerCase()) {
+    const switched = reading.email && prevEmail && reading.email.toLowerCase() !== prevEmail.toLowerCase();
+    if (switched) {
       this.ranDry.delete(accountId);
       this.dryRoom.delete(accountId);
       this.dryEmail?.delete(accountId);
@@ -1605,6 +1617,12 @@ export class Runner {
     // runs both groups (`agy`), either one coming back lifts a block.
     reading = this.holdAntigravityGroups(accountId, reading);
     reading = { ...reading, windows: this.holdClaudeModelWindows(accountId, reading.windows) };
+    // The plan endpoint cannot measure a separate spend cap. Update the
+    // bars without moving its retry time or waking waiting threads early.
+    if (!switched && usage.spendLimitHeld?.(accountId)) {
+      usage.record(accountId, { ...reading, blocked: undefined });
+      return;
+    }
     const deciding = decidingWindows(reading);
     const account = this.safeAccounts().find((a) => a.id === accountId);
     const bothGroups = account && antigravityRunsBothGroups(account) ? antigravityBestGroupRoom(reading.windows) : undefined;
@@ -3457,7 +3475,9 @@ export class Runner {
     if (msg.outside) rt.turn.outside = msg.outside;
     // Holds switched off: nothing this turn passes on is held (runner/outside.ts).
     if ((msg.outside || rec.outside) && this.outsideHoldOn()) rt.turn.hadOutside = msg.outside ?? rec.outside!.source;
-    rt.turn.skipIdleCompaction = /^\/(compact|clear)(?:\s|$)/i.test(msg.text.trimStart());
+    const maintenance = /^\/(compact|clear)(?:\s|$)/i.exec(msg.text.trimStart());
+    rt.turn.skipIdleCompaction = Boolean(maintenance);
+    if (msg.origin === 'runner' && maintenance?.[1]?.toLowerCase() === 'compact') rt.turn.idleCompaction = true;
     rt.turn.inputs = new Map([[msg.turnId, messageSeq]]);
     if (!isCarryOn(msg)) rt.turn.newWork = true;
     if (fromMike(msg.text, msg)) rt.turn.byMike = true;
@@ -4199,12 +4219,12 @@ export class Runner {
         const was = this.dryRoom.get(id);
         const now = this.clock.now();
         const provider = rt.sessionProvider ?? rec.provider;
-        const noRecheck = !this.adapters[provider]?.readLimits;
+        // Claude's plan read is optional. A year token alone has none.
+        const needsFallbackEnd = provider === 'claude' || !this.adapters[provider]?.readLimits;
         let dry = was !== undefined && (this.ranDry.get(id) ?? 0) > now;
         // A Claude login told by its own CLI that it's allowed again (extra
-        // usage switched on, a limit lifted early): back. Nothing rechecks
-        // it, so nothing else would lift an end markRanDry took, which can be
-        // a reset days off. Not Grok's: its CLI can read room while billing
+        // usage switched on, a limit lifted early): back. Its plan read
+        // may be unavailable for days. Not Grok's: its CLI can read room while billing
         // refuses (a 402), so its block holds until its own end. Nor a
         // spend limit's: the reading is of the plan's windows, which that
         // cap isn't one of, so another session's "allowed" says nothing.
@@ -4216,14 +4236,14 @@ export class Runner {
         }
         // When a block no window explains ends, if the CLI said and it's ahead.
         const ownEnd = o.blocked && o.blockedUntil !== undefined && o.blockedUntil > now ? o.blockedUntil : undefined;
-        // Else, on a login no limit recheck reads (Claude), the documented 30
+        // Else, if a recheck may be unavailable, the documented 30
         // minutes: markRanDry may never come (a pinned thread doesn't mark,
         // a restart or a turn that completes skips it), and nothing else
         // would end it. A window at its limit still wins (UsageStore.record).
         // An end an earlier reading named (days off, say) stands: a later
         // rejection naming none doesn't cut it to those 30 minutes.
-        const named = o.blocked && noRecheck ? this.usage?.blockedUntil?.(id) : undefined;
-        const end = ownEnd ?? (o.blocked && noRecheck ? Math.max(now + UNKNOWN_WAIT_MS, named ?? 0) : undefined);
+        const named = o.blocked && needsFallbackEnd ? this.usage?.blockedUntil?.(id) : undefined;
+        const end = ownEnd ?? (o.blocked && needsFallbackEnd ? Math.max(now + UNKNOWN_WAIT_MS, named ?? 0) : undefined);
         if (dry && was !== undefined) {
           const deciding = decidingWindows(o);
           const least = o.blocked ? 0 : deciding.length ? Math.min(...deciding.map((w) => w.remainingPercent)) : was;
@@ -4713,6 +4733,15 @@ export class Runner {
       if (said.nextPick) body.nextPick = said.nextPick;
       if (said.nextSuggested !== undefined) body.nextSuggested = said.nextSuggested;
       body.needsFrom = said.from;
+    } else if (outcome === 'completed' && turn.idleCompaction && !turn.sawText) {
+      // An empty completion would look like a new reply until the first read.
+      // Use the effective card (a postponed decision can be quiet now), or
+      // the read position for a plain reply. Never mark the conversation read.
+      const { card, cleared } = this.getCardState(rec);
+      if (card ? cleared || card.needs === 'nothing' : rec.lastSeenSeq >= rec.lastTurnCompletedSeq) {
+        body.needs = 'nothing';
+        if (prevNext) Object.assign(body, prevNext);
+      }
     }
     // Here rather than only in end_turn's handler: a refused end_turn
     // leaves the asks in the reply's text, and that thread never heard
@@ -7256,6 +7285,16 @@ export class Runner {
     this.checkInboxEmpty();
   }
 
+  getCardState(rec: ThreadRecord) {
+    const card = rec.needs?.seq === rec.lastTurnCompletedSeq ? rec.needs : undefined;
+    const asks = card?.asks;
+    const active = card && asks && this.coordinators?.activeAsks(rec.id, asks, card.seq);
+    // Every ask settled elsewhere (a coordinator's task board, a rule
+    // approved or dismissed in Librarian): nothing is left on it for him.
+    const cleared = Boolean(asks?.length && (active?.length === 0 || (!this.coordinators?.forThread(rec.id) && asks.every((_, i) => card!.resolved?.includes(i)))));
+    return { card, asks, active, cleared };
+  }
+
   summary(st: ThreadState, opts?: { loadPatches?: boolean }): ThreadSummary {
     const { rec, rt } = st;
     const running = rec.status === 'running' || rec.status === 'starting';
@@ -7264,13 +7303,8 @@ export class Runner {
     // phone push until they're done and the agent has had its say on them.
     // Asks the agent said wait for its shell jobs count them too.
     const afterJobs = this.asksHeld(st);
-    const card = rec.needs?.seq === rec.lastTurnCompletedSeq ? rec.needs : undefined;
+    const { card, asks, active, cleared } = this.getCardState(rec);
     const unfinished = running || this.awaitingShells(st, Boolean(card)) || (this.coordinators?.forThread(rec.id) ? afterJobs : agentsStillWorking(background, afterJobs));
-    const asks = card?.asks;
-    const active = card && asks && this.coordinators?.activeAsks(rec.id, asks, card.seq);
-    // Every ask settled elsewhere (a coordinator's task board, a rule
-    // approved or dismissed in Librarian): nothing is left on it for him.
-    const cleared = Boolean(asks?.length && (active?.length === 0 || (!this.coordinators?.forThread(rec.id) && asks.every((_, i) => card!.resolved?.includes(i)))));
     const pendingReviews = rec.reviews?.filter((review) => review.status === 'pending' && this.coordinators?.reviewAskVisible(rec.id, review.id) !== false);
     // A coordinator can do background work while the same decision is open.
     // Keep that attention signal steady instead of retracting and pushing it again.
@@ -7701,7 +7735,7 @@ export class Runner {
   }
 
   // Delivers an Opus-approved cross-thread relay strictly by the receiver's
-  // live status (cross-thread.ts, crossThreadSharing experiment):
+  // live status (cross-thread.ts):
   // - running (steerable, Full ceiling): steers mid-turn
   // - inbox + settled_elsewhere (idle, Full ceiling): sends a check message so
   //   stale duplicates can auto-archive
@@ -7900,7 +7934,7 @@ export class Runner {
   }
 
   // Related recent threads prepended once to a fresh thread's first message
-  // (cross-thread.ts, crossThreadSharing experiment). Runs locally in O(N)
+  // (cross-thread.ts). Runs locally in O(N)
   // with zero LLM calls and preserves prompt-cache identity on the system prompt.
   takeTurnStartSiblings(st: ThreadState, messageText: string): { text: string; ceiling: PermissionMode } | undefined {
     const { rec } = st;
