@@ -68,12 +68,16 @@ export type JobsOf = (pids: number[]) => Promise<Map<number, string[]>>;
 // reconnecting.
 const LOOKUP_MS = 6000;
 
-// What the one look at the runner's own parents (ownThreadMarks) gets. It is made as
-// the runner starts, with no connection waiting on it, so it can wait far longer than a
-// request's: one that runs out leaves the thread that started a dev runner "foreign" to
-// it for good (4403). On a Mac running a test suite, `ps -ax` alone took past 6 s in 2
-// of 3 tries.
-const OWN_LOOKUP_MS = 30_000;
+// What the one look at the runner's own parents (ownThreadMarks) gets, and how many goes
+// at it. It is made as the runner starts, with no connection waiting on it, so it can
+// wait far longer than a request's: one that gives up leaves the thread that started a
+// dev runner "foreign" to it for good (4403). `ps -ax` reads the whole process table, and
+// on a Mac making and ending processes by the hundred (a test suite) it came back in
+// under a second, or in 17 s, or not in 30. So a go that runs out is let go of for
+// another, each given longer than the last (10, 20, 30 s): the next `ps` is seldom held
+// up the same way.
+const OWN_LOOKUP_MS = 10_000;
+const OWN_LOOKUP_GOES = 3;
 
 // Who is at the far end of a connection, as the lookup found it: under a
 // thread's CLI, or not under any (a terminal, the app, the runner's own
@@ -759,7 +763,7 @@ async function keyedThreads(placed: { pid: number; thread?: string; below: numbe
 // under it may use this runner as the owner, as the thread could have
 // started it. A runner started by launchd, systemd or a terminal has none.
 // Read once, as it starts, while its parents are still there to read; a
-// look that fails (or runs out of OWN_LOOKUP_MS) leaves only its own environment's.
+// look that fails (every one of its OWN_LOOKUP_GOES) leaves only its own environment's.
 export async function ownThreadMarks(deps: { env?: NodeJS.ProcessEnv; platform?: NodeJS.Platform; table?: () => Promise<ProcRow[]>; envOf?: EnvsOf; jobsOf?: JobsOf; self?: number; log?: Logger; lookupMs?: number } = {}): Promise<OwnMarks> {
   const env = deps.env ?? process.env;
   const keys = new Set<string>();
@@ -782,16 +786,21 @@ export async function ownThreadMarks(deps: { env?: NodeJS.ProcessEnv; platform?:
       deps.log?.warn("could not read the runner's own jobs", { error: String(e) });
     }
   }
-  const ms = deps.lookupMs ?? OWN_LOOKUP_MS;
-  const envOf = deps.envOf ?? realEnvsOf(platform, undefined, ms);
-  if (!envOf) return { keys, ids, jobs };
-  try {
-    const table = await deadline((deps.table ?? (platform === 'linux' ? () => procTable() : platform === 'win32' ? async () => parseProcesses(await win32Helper().ask('processes')) : psTable))(), ms);
-    const pids = lookedAtLoosely(deps.self ?? process.pid, table);
-    const envs = await deadline(envOf(pids), ms);
-    for (const text of envs.values()) add(text);
-  } catch (e) {
-    deps.log?.warn("could not read the thread keys of the runner's own parents", { error: String(e) });
+  const lookMs = deps.lookupMs ?? OWN_LOOKUP_MS;
+  const tableOf = deps.table ?? (platform === 'linux' ? () => procTable() : platform === 'win32' ? async () => parseProcesses(await win32Helper().ask('processes')) : psTable);
+  const envsFor = (ms: number) => deps.envOf ?? realEnvsOf(platform, undefined, ms);
+  if (!envsFor(lookMs)) return { keys, ids, jobs };
+  for (let go = 1; go <= OWN_LOOKUP_GOES; go++) {
+    const ms = lookMs * go;
+    try {
+      const table = await deadline(tableOf(), ms);
+      const pids = lookedAtLoosely(deps.self ?? process.pid, table);
+      const envs = await deadline(envsFor(ms)!(pids), ms);
+      for (const text of envs.values()) add(text);
+      break;
+    } catch (e) {
+      if (go === OWN_LOOKUP_GOES) deps.log?.warn("could not read the thread keys of the runner's own parents", { error: String(e), goes: go });
+    }
   }
   return { keys, ids, jobs };
 }

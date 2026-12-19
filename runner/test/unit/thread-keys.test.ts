@@ -938,31 +938,56 @@ test('the process lookup finds a real connection through lsof and ps', async () 
 });
 
 // A runner started from a thread's shell reads that thread's key from its parents as
-// it starts, once. A slow `ps` (past 6 s, on a Mac running a test suite) once left it
-// with none, and the thread was then turned away by its own runner (4403).
-test("a runner's one look at its own parents waits longer than a request's lookup does", async (t) => {
+// it starts, once. On a Mac running a test suite `ps -ax` came back in under a second,
+// or in 17 s, or not in 30 (it reads the whole process table, as hundreds of processes
+// come and go); a look that gave up left the runner with no key, and the thread was then
+// turned away by its own runner (4403).
+test("a runner's one look at its own parents waits longer than a request's lookup does, and goes again when a ps is held up", async (t) => {
   const { ownThreadMarks } = await import('../../src/peer.ts');
   const key = 'e'.repeat(64);
+  const rows = [{ pid: 20, ppid: 10 }, { pid: 10, ppid: 2 }];
   const envOf = async (pids: number[]) => new Map(pids.map((p) => [p, p === 10 ? `\0THREADBEAR_THREAD_KEY=${key}\0THREADBEAR_THREAD_ID=t1\0` : '\0']));
   t.mock.timers.enable({ apis: ['setTimeout'] });
-  // The table takes 10 s: past a request's 6 s, well inside the runner's own look.
-  const slow = new Promise<{ pid: number; ppid: number }[]>((r) => setTimeout(() => r([{ pid: 20, ppid: 10 }, { pid: 10, ppid: 2 }]), 10_000));
-  const found = ownThreadMarks({ env: {}, platform: 'linux', self: 20, table: () => slow, envOf });
-  t.mock.timers.tick(10_000);
-  const own = await found;
+  // Moves the clock on until the look is over, letting what it waits on run between.
+  const over = async <T>(look: Promise<T>) => {
+    let ended = false;
+    look.then(() => { ended = true; }, () => { ended = true; });
+    for (let i = 0; i < 200 && !ended; i++) {
+      t.mock.timers.tick(1000);
+      await new Promise((r) => setImmediate(r));
+    }
+    return look;
+  };
+  // The table takes 8 s: past a request's 6 s, inside the runner's own first go.
+  let asked = 0;
+  const slow = () => {
+    asked++;
+    return new Promise<{ pid: number; ppid: number }[]>((r) => setTimeout(() => r(rows), 8000));
+  };
+  const own = await over(ownThreadMarks({ env: {}, platform: 'linux', self: 20, table: slow, envOf }));
   assert.deepEqual([...own.keys], [key]);
   assert.deepEqual([...own.ids], ['t1']);
-  // A look that never answers still ends, and leaves only the runner's own environment's.
+  assert.equal(asked, 1, 'one go was enough');
+  // The first ps never answers, the next does at once: it is found, not given up on.
+  asked = 0;
+  const held = await over(ownThreadMarks({ env: {}, platform: 'linux', self: 20, table: () => (++asked === 1 ? new Promise(() => {}) : Promise.resolve(rows)), envOf }));
+  assert.deepEqual([...held.keys], [key]);
+  assert.equal(asked, 2);
+  // A look that never answers still ends, after its goes, and leaves only the runner's own
+  // environment's.
+  asked = 0;
   const warned: string[] = [];
-  const never = ownThreadMarks({ env: {}, platform: 'linux', self: 20, table: () => new Promise(() => {}), envOf, log: { ...nullLogger, warn: (m: string) => { warned.push(m); } } });
-  t.mock.timers.tick(30_000);
-  const none = await never;
+  const silent = () => {
+    asked++;
+    return new Promise<{ pid: number; ppid: number }[]>(() => {});
+  };
+  const none = await over(ownThreadMarks({ env: {}, platform: 'linux', self: 20, table: silent, envOf, log: { ...nullLogger, warn: (m: string) => { warned.push(m); } } }));
   assert.deepEqual([...none.keys], []);
-  assert.equal(warned.length, 1, 'it says so');
+  assert.equal(asked, 3, 'it went three times');
+  assert.equal(warned.length, 1, 'it says so, once');
   // And the length is the caller's to give (the real-lookup tests give a loaded machine's).
-  const short = ownThreadMarks({ env: {}, platform: 'linux', self: 20, lookupMs: 100, table: () => new Promise(() => {}), envOf });
-  t.mock.timers.tick(100);
-  assert.deepEqual([...(await short).keys], []);
+  const short = await over(ownThreadMarks({ env: {}, platform: 'linux', self: 20, lookupMs: 100, table: () => new Promise(() => {}), envOf }));
+  assert.deepEqual([...short.keys], []);
 });
 
 // Daybreak finding 137, for real: a Full thread's process talks to
