@@ -7,7 +7,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
 import { convexPoster, forbiddenText } from '../../src/sync.ts';
-import { ACCESS, actsAs, badRunnerStats, BOX_CALLS, BOX_READS, callerFrom, isIsoTime, mayCall, mayClaim, mayFinish, mayTake, mayTouch, mayUseStorage, mayWrite, sameKey, webLinksOnly, wholeIn, type Caller } from '../../../convex/runnerAccess.ts';
+import { ACCESS, actsAs, badRunnerStats, BOX_CALLS, BOX_READS, callerFrom, isIsoTime, mayCall, mayClaim, mayFinish, mayTailnetSend, mayTake, mayTouch, mayUseStorage, mayWrite, sameKey, webLinksOnly, wholeIn, type Caller } from '../../../convex/runnerAccess.ts';
 
 const OWNER_KEY = 'owner-key-of-the-deployment';
 const LAPTOP = 'laptop000001';
@@ -108,6 +108,16 @@ test("Mac mini's key takes only its own commands: never the laptop's or \"any\""
   assert.equal(mayFinish(mini, { runnerId: LAPTOP }), false);
   assert.equal(mayFinish(mini, { runnerId: MINI }), true);
   assert.equal(mayFinish(mini, { runnerId: 'any' }), false);
+});
+
+test('tailnet trust lets a runner key send to another machine, and nothing else', () => {
+  assert.equal(mayTailnetSend(mini, 'send'), true);
+  assert.equal(mayTailnetSend(mini, undefined), false);
+  assert.equal(mayTailnetSend(mini, 'read'), false);
+  assert.equal(mayTailnetSend(owner, undefined), true);
+  assert.equal(mayTailnetSend({ owner: false, runnerId: MINI, box: { id: 'boxes:1', threadId: 'T1', keyHash: 'h' } }, 'send'), false);
+  assert.equal(mayCall(mini, 'runnerSend'), true);
+  assert.equal(mayCall(mini, 'queueCommand'), false);
 });
 
 test("Mac mini's key can't pair a phone, manage keys or read the other runners' threads", () => {
