@@ -581,7 +581,7 @@ const environHelper: EnvsOf = batched(async (pids) => parseEnviron(await win32He
 // The environment reader for this system: a Mac's /bin/ps, Linux's /proc,
 // Windows' helper (which reads each process's environment block from its
 // PEB, as a debugger does; Daybreak finding 177).
-function realEnvsOf(platform: NodeJS.Platform, procRoot: string | undefined, ms: number): EnvsOf | undefined {
+export function realEnvsOf(platform: NodeJS.Platform, procRoot: string | undefined, ms: number): EnvsOf | undefined {
   if (platform === 'win32') return environHelper;
   if (platform === 'linux') return (pids) => procEnvs(pids, procRoot);
   return (pids, left) => psEnvs(pids, left ?? ms);

@@ -6,7 +6,8 @@ import assert from 'node:assert/strict';
 import { PATIENCE_MS, patiently } from '../helpers/patience.ts';
 import path from 'node:path';
 import fs from 'node:fs';
-import { spawn } from 'node:child_process';
+import cp, { spawn } from 'node:child_process';
+import { syncBuiltinESMExports } from 'node:module';
 import { makeHarness } from '../helpers/fakes.ts';
 import { RpcServer } from '../../src/rpc.ts';
 import { RunnerClient } from '../../src/client.ts';
@@ -1016,6 +1017,34 @@ test("a runner's one look at its own parents waits longer than a request's looku
   assert.deepEqual([...short.keys], []);
   assert.deepEqual(asked, [100, 100, 100]);
   assert.ok(spent <= 400, `three goes of 100 ms took ${spent} ms`);
+});
+
+// The ps for a go's environments is what ends a go on time, and it is given its limit at the reader
+// a Mac really uses, which a test with its own reader doesn't reach.
+test("a Mac's reader of environments gives both its ps the limit it is asked for, and its own when it isn't", async (t) => {
+  const { realEnvsOf } = await import('../../src/peer.ts');
+  const limits: unknown[] = [];
+  const real = cp.execFile;
+  const ps = t.mock.method(cp, 'execFile', (_file: string, _args: string[], options: { timeout?: number }, done: (err: Error | null, out: string) => void) => {
+    limits.push(options.timeout);
+    done(null, '');
+    return {};
+  });
+  syncBuiltinESMExports();
+  try {
+    const envOf = realEnvsOf('darwin', undefined, 10_000)!;
+    await envOf([1, 2], 2500);
+    assert.deepEqual(limits, [2500, 2500], 'what the caller had left');
+    limits.length = 0;
+    await envOf([1, 2]);
+    assert.deepEqual(limits, [10_000, 10_000], "the reader's own, when the caller gave none");
+  } finally {
+    ps.mock.restore();
+    syncBuiltinESMExports();
+  }
+  // Nothing after this may be running a pretend ps.
+  assert.equal(cp.execFile, real);
+  assert.equal((await import('node:child_process')).execFile, real);
 });
 
 // Daybreak finding 137, for real: a Full thread's process talks to
