@@ -504,6 +504,8 @@ a.thread-chip:hover { text-decoration: underline; }
 .runner-note-head { font-size: 11px; line-height: 17px; color: var(--faint); }
 .runner-note-body { font-size: 13px; line-height: 19px; color: var(--muted); }
 .worked-body .runner-note { text-align: left; padding: 4px 0; }
+/* hwt: a runner message of more than a line, as a .msg-card with its words as sent (hwt-runner-card-view.tsx). */
+.hwt-runner-card-body { white-space: pre-wrap; overflow-wrap: anywhere; }
 /* A schedule's or another thread's message, folded to one line until it's clicked. */
 .folded-msg { display: flex; align-items: center; min-width: 0; height: 28px; margin: 2px -6px; padding: 0 6px; border-radius: 6px; font-size: 14px; color: var(--muted); white-space: nowrap; cursor: pointer; user-select: none; }
 .folded-msg:hover { background: var(--hover); }

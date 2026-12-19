@@ -14,6 +14,8 @@ import type { LabReviewLedger } from './lab-review';
 import { duration, gapLabel, startsTurn, type Item } from './turns';
 import { mapTurnAnchorIds, mapTurnMeta } from './transcript-meta';
 import * as Icon from './icons';
+import { readsAsCard } from './hwt-runner-card'; // hwt: the runner's long messages as a card
+import { RunnerCard } from './hwt-runner-card-view'; // hwt
 
 export type TranscriptRowsProps = {
   items: Item<PageMessage>[];
@@ -208,6 +210,15 @@ export function TranscriptRows({
     // quiet centred note with full Markdown rendering so links stay clickable.
     if (m.role === 'user' && m.origin === 'runner') {
       const body = m.text.trim();
+      // hwt: more than a line reads as a card, its words as sent; in a fold
+      // the note is on the left already (hwt-runner-card-view.tsx).
+      if (!inWorked && readsAsCard(body)) {
+        return (
+          <RunnerCard key={m.seq} id={anchorId} seq={m.seq} text={body}>
+            <Pictures items={rowPics} />
+          </RunnerCard>
+        );
+      }
       return (
         <div key={m.seq} id={anchorId} className="runner-note" data-seq={m.seq}>
           <div className="runner-note-head">From Threadbear</div>
