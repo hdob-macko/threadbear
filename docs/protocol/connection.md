@@ -152,7 +152,8 @@ treats a connection as the owner only once the lookup has said so (or it has no
 lookup at all, as in tests); an undefined caller is otherwise refused at the gate.
 A process that has lost its parents (a `nohup`, a backgrounded subshell) still
 counts if it, or a parent it still has, is in a process group a thread's tool command ran in, as the
-registry has noted them, or on Linux in the session its CLI leads (the runner
+registry has noted them, while that is still the same group (once everything in a group has gone its
+number is free, and an app opened later can lead a group with it), or on Linux in the session its CLI leads (the runner
 starts each CLI in a session of its own). **Another runner's thread.** A
 runner's registry knows only its own threads, so a connection it finds under
 none of them isn't yet under no thread at all: a thread of another runner on

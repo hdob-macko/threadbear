@@ -544,6 +544,43 @@ test('on Linux a process in a group the registry has not seen is still its CLI\'
   await assert.rejects(threadOfSocket(sock, { ...deps, registry: { threadOfPid: () => undefined, threadOfGroup: () => undefined }, table: async () => [{ pid: 500, ppid: 1, pgid: 500, sid: 300 }] }), (e) => e instanceof UnresolvedPeer);
 });
 
+// The app's Full access pick on a Plan first thread was refused as an agent's
+// (19 Dec 2026): opened from the Dock, it led a group with the number a
+// thread's long-gone tool command had had, so the lookup took it for that thread.
+test("an app with the number of a thread's long-gone tool command group is the owner; a group still the thread's counts", { skip: process.platform === 'win32' ? 'Windows has no process groups' : false }, async () => {
+  const { threadOfSocket } = await import('../../src/peer.ts');
+  const { ProcessRegistry, processInfo, startOf, killGroup } = await import('../../src/proc.ts');
+  const { tmpDir } = await import('../helpers/tmp.ts');
+  const reg = new ProcessRegistry(tmpDir(), nullLogger);
+  reg.add(process.pid, 'claude', 'th1');
+  const cli = (reg as unknown as { entries: Map<number, { groups?: { pgid: number; lstart: string; started?: string }[] }> }).entries.get(process.pid)!;
+  // The app: leads a group numbered after itself.
+  const app = spawn('/bin/bash', ['-c', 'echo ready; exec sleep 3600'], { detached: true, stdio: ['ignore', 'pipe', 'ignore'] });
+  const ready = new Promise((r) => app.stdout!.once('data', r));
+  // A tool command whose shell has gone, a job it started still in its group.
+  const shell = spawn('/bin/bash', ['-c', 'sleep 3600 >/dev/null 2>&1 & echo $!'], { detached: true, stdio: ['ignore', 'pipe', 'ignore'] });
+  const job = new Promise<number>((r) => shell.stdout!.once('data', (d) => r(Number(String(d).trim()))));
+  const shellGone = new Promise((r) => shell.once('exit', r));
+  try {
+    await ready;
+    const sock = { remoteAddress: '127.0.0.1', remotePort: 1234, localAddress: '127.0.0.1', localPort: 8797 };
+    const look = (pid: number, pgid = pid) => threadOfSocket(sock, { registry: reg, known: (id) => id === 'th1', log: nullLogger, lsof: async () => [pid], table: async () => [{ pid, ppid: 1, pgid }], platform: 'darwin' });
+    cli.groups = [{ pgid: app.pid!, lstart: 'Mon Jan  1 00:00:00 2001' }];
+    assert.deepEqual(await look(app.pid!), { kind: 'owner' }, 'noted for a process that started long before the app');
+    cli.groups = [{ pgid: app.pid!, lstart: '' }];
+    assert.deepEqual(await look(app.pid!), { kind: 'owner' }, 'noted after its leader had gone, so a live leader with that number is newer');
+    cli.groups = [{ pgid: app.pid!, ...startOf(processInfo(app.pid!)!) }];
+    assert.deepEqual(await look(app.pid!), { kind: 'thread', threadId: 'th1' }, 'the group really noted');
+    const jobPid = await job;
+    await shellGone;
+    cli.groups = [{ pgid: shell.pid!, lstart: '' }];
+    assert.deepEqual(await look(jobPid, shell.pid!), { kind: 'thread', threadId: 'th1' }, "its shell gone, a job left in it: the number can't be reused while it lasts");
+  } finally {
+    killGroup(app.pid!, 'SIGKILL');
+    killGroup(shell.pid!, 'SIGKILL');
+  }
+});
+
 test('a thread key whose lookup fails closes too, and a lookup that finds the client still works both ways', async () => {
   let fail = true;
   let from: string | undefined;
