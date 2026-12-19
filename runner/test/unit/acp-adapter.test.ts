@@ -2577,7 +2577,10 @@ async function quotaFailure(scenario = 'quota_fail', o: Parameters<typeof agy>[0
   return { r, s, exit };
 }
 
-test('Antigravity: a quota diagnostic sent before the failed tool status still ends an unanswered prompt', { timeout: 5000 }, async (t) => {
+// The 60 s on the Antigravity quota, turn watch and stall watchdog tests: each starts a
+// fake agent process (one of them four), and in a full suite run on a busy Mac the
+// slowest took 5.6 s, past the 5 s they had. The long wait is only for a hang.
+test('Antigravity: a quota diagnostic sent before the failed tool status still ends an unanswered prompt', { timeout: 60_000 }, async (t) => {
   t.mock.timers.enable({ apis: ['setTimeout'] });
   const { r, exit } = await quotaFailure();
   t.mock.timers.tick(ANTIGRAVITY_QUOTA_GRACE_MS);
@@ -2587,7 +2590,7 @@ test('Antigravity: a quota diagnostic sent before the failed tool status still e
   assert.match(err.message, /is out of Gemini usage.*Individual quota reached/i);
 });
 
-test('Antigravity: Stop during an unanswered quota failure exits without a usage error', { timeout: 5000 }, async (t) => {
+test('Antigravity: Stop during an unanswered quota failure exits without a usage error', { timeout: 60_000 }, async (t) => {
   t.mock.timers.enable({ apis: ['setTimeout'] });
   const { r, s, exit } = await quotaFailure();
   await s.interrupt();
@@ -2609,7 +2612,7 @@ test('a turn the agent failed because its API could not be reached ends errorKin
   assert.equal(result?.errorKind, 'network');
 });
 
-test('Antigravity: a specific prompt error takes precedence over a quota-looking tool result', { timeout: 5000 }, async () => {
+test('Antigravity: a specific prompt error takes precedence over a quota-looking tool result', { timeout: 60_000 }, async () => {
   const r = agy({ mode: 'full' });
   await turn(r, r.start(), 'quota_prompt_error');
   const result = results(r.outputs)[0];
@@ -2618,7 +2621,7 @@ test('Antigravity: a specific prompt error takes precedence over a quota-looking
   assert.equal(result?.errorKind, undefined);
 });
 
-test('Antigravity: end_turn without recovery after quota exhaustion still reports a usage limit', { timeout: 5000 }, async () => {
+test('Antigravity: end_turn without recovery after quota exhaustion still reports a usage limit', { timeout: 60_000 }, async () => {
   const r = agy({ mode: 'full' });
   await turn(r, r.start(), 'quota_end_turn');
   const result = results(r.outputs)[0];
@@ -2626,7 +2629,7 @@ test('Antigravity: end_turn without recovery after quota exhaustion still report
   assert.equal(result?.errorKind, 'usageLimit');
 });
 
-test('Antigravity: zero-tool Usage Limit Reached assistant reply fails with usageLimit, while prose and tool turns stay completed', { timeout: 5000 }, async () => {
+test('Antigravity: zero-tool Usage Limit Reached assistant reply fails with usageLimit, while prose and tool turns stay completed', { timeout: 60_000 }, async () => {
   const r1 = agy({ mode: 'full' });
   await turn(r1, r1.start(), 'usage_limit_reply');
   const res1 = results(r1.outputs)[0];
@@ -2659,7 +2662,7 @@ test('Antigravity: zero-tool Usage Limit Reached assistant reply fails with usag
   assert.equal(res5?.errorKind, 'usageLimit');
 });
 
-test('Antigravity: a tool introduced by a permission request after quota can show recovery', { timeout: 5000 }, async () => {
+test('Antigravity: a tool introduced by a permission request after quota can show recovery', { timeout: 60_000 }, async () => {
   const r = agy({ mode: 'ask' });
   await turn(r, r.start(), 'quota_new_permission');
   assert.equal(r.cards.length, 1);
@@ -2674,7 +2677,7 @@ for (const [scenario, description] of [
   ['quota_existing_edit_other', 'first reports a generic tool kind'],
   ['quota_existing_edit_header', 'has a path-like line in its Markdown content'],
 ] as const) {
-  test(`Antigravity: the new wire ID for an earlier approved edit ${description} without clearing quota`, { timeout: 5000 }, async () => {
+  test(`Antigravity: the new wire ID for an earlier approved edit ${description} without clearing quota`, { timeout: 60_000 }, async () => {
     const r = agy({ mode: 'full' });
     await turn(r, r.start(), scenario);
     assert.equal(results(r.outputs)[0]?.errorKind, 'usageLimit');
@@ -2689,27 +2692,27 @@ for (const [scenario, description] of [
   ['quota_existing_edit_relative_again', 'when a relative path repeats after its absolute location'],
   ['quota_existing_edit_patch', 'when patch arguments are the only source of file paths'],
 ] as const) {
-  test(`Antigravity: a distinct edit can recover ${description}`, { timeout: 5000 }, async () => {
+  test(`Antigravity: a distinct edit can recover ${description}`, { timeout: 60_000 }, async () => {
     const r = agy({ mode: 'full' });
     await turn(r, r.start(), scenario);
     assert.equal(results(r.outputs)[0]?.outcome, 'completed');
   });
 }
 
-test('Antigravity: a cancellation from the harness after quota still reports a usage limit', { timeout: 5000 }, async () => {
+test('Antigravity: a cancellation from the harness after quota still reports a usage limit', { timeout: 60_000 }, async () => {
   const r = agy({ mode: 'full' });
   await turn(r, r.start(), 'quota_cancelled');
   assert.equal(results(r.outputs)[0]?.errorKind, 'usageLimit');
 });
 
-test('Antigravity: a spontaneous process exit preserves an unrecovered quota diagnostic', { timeout: 5000 }, async () => {
+test('Antigravity: a spontaneous process exit preserves an unrecovered quota diagnostic', { timeout: 60_000 }, async () => {
   const { r, s, exit } = await quotaFailure('quota_exit');
   s['proc'].notify('_test/finish_prompt', { sessionId: s['sessionId'] });
   await exit;
   assert.match(r.exitError()?.message ?? '', /is out of Gemini usage.*Individual quota reached/i);
 });
 
-test('Antigravity: an executor 429 split across frames still ends the session if it has no retry diagnostic', { timeout: 5000 }, async () => {
+test('Antigravity: an executor 429 split across frames still ends the session if it has no retry diagnostic', { timeout: 60_000 }, async () => {
   const r = agy({ mode: 'full' });
   r.start().send({ id: 'executor-429', text: 'executor_429', images: [] });
   await r.exited();
@@ -2723,7 +2726,7 @@ for (const [scenario, description] of [
   ['message_402', 'sent as an assistant message'],
   ['message_402_split', 'split across assistant message chunks'],
 ] as const) {
-  test(`Antigravity: an executor billing error ${description} retains its HTTP 402 classification`, { timeout: 5000 }, async () => {
+  test(`Antigravity: an executor billing error ${description} retains its HTTP 402 classification`, { timeout: 60_000 }, async () => {
     const r = agy({ mode: 'full' });
     r.start().send({ id: 'executor-402', text: scenario, images: [] });
     await r.exited();
@@ -2733,7 +2736,7 @@ for (const [scenario, description] of [
   });
 }
 
-test('Antigravity: a fatal harness error followed by a separate failed status ends the session', { timeout: 5000 }, async () => {
+test('Antigravity: a fatal harness error followed by a separate failed status ends the session', { timeout: 60_000 }, async () => {
   const r = agy({ mode: 'full' });
   r.start().send({ id: 'split-harness', text: 'split_harness', images: [] });
   await r.exited();
@@ -2763,7 +2766,7 @@ test('Antigravity: coordinator refusals preserve quota diagnostics and restore t
   assert.match(r.exitError()?.message ?? '', /is out of Gemini usage.*Individual quota reached/i);
 });
 
-test('Antigravity: a bare executor banner still ends an unanswered prompt', { timeout: 5000 }, async (t) => {
+test('Antigravity: a bare executor banner still ends an unanswered prompt', { timeout: 60_000 }, async (t) => {
   t.mock.timers.enable({ apis: ['setTimeout'] });
   const banner = Promise.withResolvers<void>();
   const r = agy({ mode: 'full', onOutput: (out) => {
@@ -2779,7 +2782,7 @@ test('Antigravity: a bare executor banner still ends an unanswered prompt', { ti
 });
 
 for (const status of ['success', 'failure', 'retry']) {
-  test(`Antigravity: a parallel tool's ${status} starts a fresh quota deadline`, { timeout: 5000 }, async (t) => {
+  test(`Antigravity: a parallel tool's ${status} starts a fresh quota deadline`, { timeout: 60_000 }, async (t) => {
     t.mock.timers.enable({ apis: ['setTimeout'] });
     const parallelDone = Promise.withResolvers<void>();
     const { r, s, exit } = await quotaFailure(`quota_parallel_${status}`, { onOutput: (out) => {
@@ -2797,7 +2800,7 @@ for (const status of ['success', 'failure', 'retry']) {
   });
 }
 
-test('Antigravity: a tool left open indefinitely cannot hide a quota failure', { timeout: 5000 }, async (t) => {
+test('Antigravity: a tool left open indefinitely cannot hide a quota failure', { timeout: 60_000 }, async (t) => {
   t.mock.timers.enable({ apis: ['setTimeout'] });
   const { r, exit } = await quotaFailure('quota_parallel_tool');
   t.mock.timers.tick(ANTIGRAVITY_QUOTA_TOOL_GRACE_MS - 1);
@@ -2807,7 +2810,7 @@ test('Antigravity: a tool left open indefinitely cannot hide a quota failure', {
   assert.match(r.exitError()?.message ?? '', /is out of Gemini usage/);
 });
 
-test('Antigravity: an answered question starts the quota deadline if the prompt is still open', { timeout: 5000 }, async (t) => {
+test('Antigravity: an answered question starts the quota deadline if the prompt is still open', { timeout: 60_000 }, async (t) => {
   t.mock.timers.enable({ apis: ['setTimeout'] });
   const answered = Promise.withResolvers<void>();
   const answer = Promise.withResolvers<QuestionAnswer>();
@@ -2823,7 +2826,7 @@ test('Antigravity: an answered question starts the quota deadline if the prompt 
   assert.match(r.exitError()?.message ?? '', /is out of Gemini usage/);
 });
 
-test('Antigravity: a tool announced before the quota failure can start later without clearing it', { timeout: 5000 }, async (t) => {
+test('Antigravity: a tool announced before the quota failure can start later without clearing it', { timeout: 60_000 }, async (t) => {
   t.mock.timers.enable({ apis: ['setTimeout'] });
   const started = Promise.withResolvers<void>();
   const finished = Promise.withResolvers<void>();
@@ -2850,7 +2853,7 @@ for (const [scenario, description, resumedTool] of [
   ['rate_limit', 'a temporary per-minute rate limit', false],
   ['retry_delay', 'a 429 with a fractional-second retry hint', false],
 ] as const) {
-  test(`Antigravity: ${description} leaves the session open`, { timeout: 5000 }, async (t) => {
+  test(`Antigravity: ${description} leaves the session open`, { timeout: 60_000 }, async (t) => {
     t.mock.timers.enable({ apis: ['setTimeout'] });
     const paused = Promise.withResolvers<void>();
     const r = agy({ mode: 'full', onOutput: (out) => {
@@ -2871,7 +2874,7 @@ for (const [scenario, description, resumedTool] of [
   });
 }
 
-test('Antigravity: a quota-looking tool failure does not stop a turn waiting for an answer', { timeout: 5000 }, async (t) => {
+test('Antigravity: a quota-looking tool failure does not stop a turn waiting for an answer', { timeout: 60_000 }, async (t) => {
   t.mock.timers.enable({ apis: ['setTimeout'] });
   const asked = Promise.withResolvers<void>();
   const answer = Promise.withResolvers<QuestionAnswer>();
@@ -2891,7 +2894,7 @@ test('Antigravity: a quota-looking tool failure does not stop a turn waiting for
   assert.equal(results(r.outputs)[0]?.outcome, 'completed');
 });
 
-test('Antigravity: answering a question that predates the quota notice does not expose an old deadline', { timeout: 5000 }, async (t) => {
+test('Antigravity: answering a question that predates the quota notice does not expose an old deadline', { timeout: 60_000 }, async (t) => {
   t.mock.timers.enable({ apis: ['setTimeout'] });
   const failedTool = Promise.withResolvers<void>();
   const answered = Promise.withResolvers<void>();
@@ -3891,7 +3894,7 @@ async function startHangingTurn(r: ReturnType<typeof rig>, s: AcpSession): Promi
   await until(() => Boolean((s as unknown as { turn?: { dispatched?: boolean } }).turn?.dispatched));
 }
 
-test('ACP stall watchdog: stuck local read after auto-approved permission fails cleanly and closes tool row', { timeout: 5000 }, async (t) => {
+test('ACP stall watchdog: stuck local read after auto-approved permission fails cleanly and closes tool row', { timeout: 60_000 }, async (t) => {
   const r = rig({ mode: 'full' });
   const s = r.start();
   await startHangingTurn(r, s);
@@ -3927,7 +3930,7 @@ test('ACP stall watchdog: stuck local read after auto-approved permission fails 
   assert.equal(closed.text, 'Timed out');
 });
 
-test('ACP stall watchdog: stuck local search tool fails after ACP_LOCAL_TOOL_STALL_MS', { timeout: 5000 }, async (t) => {
+test('ACP stall watchdog: stuck local search tool fails after ACP_LOCAL_TOOL_STALL_MS', { timeout: 60_000 }, async (t) => {
   const r = rig({ mode: 'full' });
   const s = r.start();
   await startHangingTurn(r, s);
@@ -3942,7 +3945,7 @@ test('ACP stall watchdog: stuck local search tool fails after ACP_LOCAL_TOOL_STA
   assert.match(r.exitError()?.message ?? '', /stopped responding while running grep \(5 minutes with no update\)/);
 });
 
-test('ACP stall watchdog: silent turn with no open tools fails at ACP_TURN_SILENCE_MS and streaming progress resets it', { timeout: 5000 }, async (t) => {
+test('ACP stall watchdog: silent turn with no open tools fails at ACP_TURN_SILENCE_MS and streaming progress resets it', { timeout: 60_000 }, async (t) => {
   const r = rig({ mode: 'full' });
   const s = r.start();
   await startHangingTurn(r, s);
@@ -3971,7 +3974,7 @@ test('ACP stall watchdog: silent turn with no open tools fails at ACP_TURN_SILEN
   assert.match(r.exitError()?.message ?? '', /OpenCode stopped responding \(20 minutes with no update\)/);
 });
 
-test('ACP stall watchdog: does NOT fire during long shell/execute commands, even with a parallel local tool', { timeout: 5000 }, async (t) => {
+test('ACP stall watchdog: does NOT fire during long shell/execute commands, even with a parallel local tool', { timeout: 60_000 }, async (t) => {
   const r = rig({ mode: 'full' });
   const s = r.start();
   await startHangingTurn(r, s);
@@ -3987,7 +3990,7 @@ test('ACP stall watchdog: does NOT fire during long shell/execute commands, even
 // Thread 06566c70 (4 Dec 2026): OpenCode's reply to an auto-allowed shell's
 // permission hit ACPServerUnavailableError; the shell stayed "running" with no
 // process for 26 hours and the open shell kept the watchdog paused.
-test('ACP stall watchdog: a silent shell with no command running fails at ACP_TURN_SILENCE_MS', { timeout: 5000 }, async (t) => {
+test('ACP stall watchdog: a silent shell with no command running fails at ACP_TURN_SILENCE_MS', { timeout: 60_000 }, async (t) => {
   const looks: { pid: number; since: number }[] = [];
   const r = rig({ mode: 'full', processStartedSince: async (pid, since) => (looks.push({ pid, since }), false) });
   const s = r.start();
@@ -4015,7 +4018,7 @@ test('ACP stall watchdog: a silent shell with no command running fails at ACP_TU
   assert.equal(closed.text, 'Timed out');
 });
 
-test('ACP stall watchdog: a silent shell still running a command waits, looks again, and fails once nothing runs', { timeout: 5000 }, async (t) => {
+test('ACP stall watchdog: a silent shell still running a command waits, looks again, and fails once nothing runs', { timeout: 60_000 }, async (t) => {
   const answers: (boolean | undefined)[] = [true, undefined, false];
   let looks = 0;
   const r = rig({ mode: 'full', processStartedSince: async () => answers[looks++] });
@@ -4041,7 +4044,7 @@ test('ACP stall watchdog: a silent shell still running a command waits, looks ag
   assert.match(r.exitError()?.message ?? '', /stopped responding while running bash \(20 minutes with no update and no command running\)/);
 });
 
-test('ACP stall watchdog: the look starts from when the shell opened, even if a fetch beside it held the watchdog', { timeout: 5000 }, async (t) => {
+test('ACP stall watchdog: the look starts from when the shell opened, even if a fetch beside it held the watchdog', { timeout: 60_000 }, async (t) => {
   const looks: number[] = [];
   const r = rig({ mode: 'full', processStartedSince: async (_pid, since) => (looks.push(since), true) });
   const s = r.start();
@@ -4060,7 +4063,7 @@ test('ACP stall watchdog: the look starts from when the shell opened, even if a 
   assert.ok(looks[0]! <= opened - 30_000 + 20, `looked from ${looks[0]! - opened} ms after the shell opened`);
 });
 
-test('ACP stall watchdog: call_mcp_tool with kind execute is not taken for a shell', { timeout: 5000 }, async (t) => {
+test('ACP stall watchdog: call_mcp_tool with kind execute is not taken for a shell', { timeout: 60_000 }, async (t) => {
   let looks = 0;
   const r = rig({ mode: 'full', processStartedSince: async () => (looks++, false) });
   const s = r.start();
@@ -4074,7 +4077,7 @@ test('ACP stall watchdog: call_mcp_tool with kind execute is not taken for a she
   assert.equal(r.exitError(), null);
 });
 
-test('ACP stall watchdog: an unnamed execute tool is not taken for a shell, whatever its title becomes', { timeout: 5000 }, async (t) => {
+test('ACP stall watchdog: an unnamed execute tool is not taken for a shell, whatever its title becomes', { timeout: 60_000 }, async (t) => {
   let looks = 0;
   const r = rig({ mode: 'full', processStartedSince: async () => (looks++, false) });
   const s = r.start();
@@ -4089,7 +4092,7 @@ test('ACP stall watchdog: an unnamed execute tool is not taken for a shell, what
   assert.equal(r.exitError(), null);
 });
 
-test('ACP stall watchdog: output from the shell during the look keeps the turn going', { timeout: 5000 }, async (t) => {
+test('ACP stall watchdog: output from the shell during the look keeps the turn going', { timeout: 60_000 }, async (t) => {
   const pending: ((v: boolean) => void)[] = [];
   const r = rig({ mode: 'full', processStartedSince: () => new Promise<boolean>((res) => pending.push(res)) });
   const s = r.start();
@@ -4105,7 +4108,7 @@ test('ACP stall watchdog: output from the shell during the look keeps the turn g
   assert.equal(r.exitError(), null, 'a stale look must not stop a shell that has spoken since');
 });
 
-test('ACP stall watchdog: does NOT fire while waiting on user approval or user question, then arms once answered', { timeout: 5000 }, async (t) => {
+test('ACP stall watchdog: does NOT fire while waiting on user approval or user question, then arms once answered', { timeout: 60_000 }, async (t) => {
   const approval = Promise.withResolvers<ToolApprovalAnswer>();
   const question = Promise.withResolvers<QuestionAnswer>();
   const r = rig({
@@ -4156,7 +4159,7 @@ test('ACP stall watchdog: does NOT fire while waiting on user approval or user q
 
 // Hole (a), 6 Dec 2026: OpenCode opening a turn by itself with a shell open
 // waited forever; a shell with nothing behind it stops it, as in a prompted turn.
-test('ACP turn watch: a wake whose shell has nothing running stops after the silence window', { timeout: 5000 }, async (t) => {
+test('ACP turn watch: a wake whose shell has nothing running stops after the silence window', { timeout: 60_000 }, async (t) => {
   const r = rig({ mode: 'full', processStartedSince: async () => false });
   const s = r.start();
   await ready(r, s);
@@ -4172,7 +4175,7 @@ test('ACP turn watch: a wake whose shell has nothing running stops after the sil
 
 // Hole (b), 6 Dec 2026: a sub-agent running a shell (or any tool that isn't
 // local) kept the turn waiting forever.
-test('ACP turn watch: a sub-agent\'s shell with nothing running behind it stops the turn', { timeout: 5000 }, async (t) => {
+test('ACP turn watch: a sub-agent\'s shell with nothing running behind it stops the turn', { timeout: 60_000 }, async (t) => {
   const r = rig({
     mode: 'full',
     backgroundShellPollMs: 1000,
@@ -4195,7 +4198,7 @@ test('ACP turn watch: a sub-agent\'s shell with nothing running behind it stops 
   assert.match(r.exitError()?.message ?? '', /stopped responding while running Researcher: bash \(20 minutes with no update and no command running\)/);
 });
 
-test('ACP turn watch: a Stop the agent never answers stops the session after its grace', { timeout: 5000 }, async (t) => {
+test('ACP turn watch: a Stop the agent never answers stops the session after its grace', { timeout: 60_000 }, async (t) => {
   const r = rig({ mode: 'full' });
   const s = r.start();
   await startHangingTurn(r, s);
@@ -4213,7 +4216,7 @@ test('ACP turn watch: a Stop the agent never answers stops the session after its
   assert.deepEqual(r.unreceivedAtExit(), ['typed-2'], 'what Stop dropped is named for the runner to save');
 });
 
-test('ACP turn watch: an agent whose input closed but still runs stops the turn and names the unwritten message', { timeout: 5000 }, async () => {
+test('ACP turn watch: an agent whose input closed but still runs stops the turn and names the unwritten message', { timeout: 60_000 }, async () => {
   const r = rig({ mode: 'full' });
   const s = r.start();
   await ready(r, s);
@@ -4226,7 +4229,7 @@ test('ACP turn watch: an agent whose input closed but still runs stops the turn 
 
 // Hole (c), 6 Dec 2026: a message typed into a turn a stall stop ended was
 // dropped with the held queue; now the exit names it, for the runner to save.
-test('ACP turn watch: a stall stop names the messages it never sent', { timeout: 5000 }, async (t) => {
+test('ACP turn watch: a stall stop names the messages it never sent', { timeout: 60_000 }, async (t) => {
   const r = rig({ mode: 'full' });
   const s = r.start();
   await startHangingTurn(r, s);
@@ -4239,7 +4242,7 @@ test('ACP turn watch: a stall stop names the messages it never sent', { timeout:
   assert.deepEqual(r.unreceivedAtExit(), ['typed-1']);
 });
 
-test('ACP stall watchdog: does NOT fire during external MCP tools (even with kind=read), delegate, fetch, or think/subagent tools', { timeout: 5000 }, async (t) => {
+test('ACP stall watchdog: does NOT fire during external MCP tools (even with kind=read), delegate, fetch, or think/subagent tools', { timeout: 60_000 }, async (t) => {
   for (const [label, call] of [
     ['external MCP with kind=read', { toolCallId: 'mcp-1', name: 'read_archive_thread', kind: 'read', status: 'in_progress', _meta: { mcp: { server: 'agent-archive', tool: 'read_archive_thread' } } }],
     ['delegate tool', { toolCallId: 'del-1', name: 'delegate', kind: 'other', status: 'in_progress', rawInput: { prompt: 'review' } }],
@@ -4258,7 +4261,7 @@ test('ACP stall watchdog: does NOT fire during external MCP tools (even with kin
   }
 });
 
-test('ACP stall watchdog: does NOT fire while a Threadbear HTTP MCP tool (e.g. show_options) is in flight', { timeout: 5000 }, async (t) => {
+test('ACP stall watchdog: does NOT fire while a Threadbear HTTP MCP tool (e.g. show_options) is in flight', { timeout: 60_000 }, async (t) => {
   const started = Promise.withResolvers<void>();
   const release = Promise.withResolvers<void>();
   const slowTool: ToolDefinition = {
@@ -4307,7 +4310,7 @@ test('ACP stall watchdog: does NOT fire while a Threadbear HTTP MCP tool (e.g. s
   assert.match(r.exitError()?.message ?? '', /OpenCode stopped responding/);
 });
 
-test('ACP stall watchdog: does NOT fire while an OpenCode nested sub-agent runs a shell or makes progress, then arms after it finishes', { timeout: 5000 }, async (t) => {
+test('ACP stall watchdog: does NOT fire while an OpenCode nested sub-agent runs a shell or makes progress, then arms after it finishes', { timeout: 60_000 }, async (t) => {
   let subagentDone = false;
   let activeTool: string | undefined = 'bash';
   let toolUses = 1;
@@ -4366,7 +4369,7 @@ test('ACP stall watchdog: does NOT fire while an OpenCode nested sub-agent runs 
   assert.match(r.exitError()?.message ?? '', /OpenCode stopped responding/);
 });
 
-test('ACP stall watchdog: deadlocked OpenCode child on local read after permission reply fails cleanly', { timeout: 5000 }, async (t) => {
+test('ACP stall watchdog: deadlocked OpenCode child on local read after permission reply fails cleanly', { timeout: 60_000 }, async (t) => {
   const approval = Promise.withResolvers<ToolApprovalAnswer>();
   const r = rig({
     mode: 'ask',
@@ -4412,7 +4415,7 @@ test('ACP stall watchdog: deadlocked OpenCode child on local read after permissi
   assert.match(r.exitError()?.message ?? '', /OpenCode stopped responding while running Researcher: read/);
 });
 
-test('ACP stall watchdog: nested child A awaiting deadlocked grandchild B on local read still fails cleanly', { timeout: 5000 }, async (t) => {
+test('ACP stall watchdog: nested child A awaiting deadlocked grandchild B on local read still fails cleanly', { timeout: 60_000 }, async (t) => {
   const r = rig({
     mode: 'full',
     backgroundShellPollMs: 5000,
@@ -4468,7 +4471,7 @@ test('ACP stall watchdog: nested child A awaiting deadlocked grandchild B on loc
   assert.match(r.exitError()?.message ?? '', /OpenCode stopped responding while running Leaf: read/);
 });
 
-test('ACP stall watchdog: tool-history eviction past 500 IDs retains an unfinished execute tool', { timeout: 5000 }, async (t) => {
+test('ACP stall watchdog: tool-history eviction past 500 IDs retains an unfinished execute tool', { timeout: 60_000 }, async (t) => {
   const r = rig({ mode: 'full' });
   const s = r.start();
   await startHangingTurn(r, s);
@@ -4498,7 +4501,7 @@ test('ACP stall watchdog: tool-history eviction past 500 IDs retains an unfinish
   assert.match(r.exitError()?.message ?? '', /OpenCode stopped responding while running read/);
 });
 
-test('ACP stall watchdog: stale unfinished execute tool from first prompt does not exempt a hung end_turn nudge', { timeout: 5000 }, async (t) => {
+test('ACP stall watchdog: stale unfinished execute tool from first prompt does not exempt a hung end_turn nudge', { timeout: 60_000 }, async (t) => {
   const r = rig({ mode: 'full', toolsFor: () => [takenEndTurnTool()] });
   const s = r.start();
   await until(() => s['state'] === 'ready');
@@ -5483,12 +5486,17 @@ test('agy usage ends the groups of its own its helpers made, as the registry not
   made.push(root);
   const registry = new ProcessRegistry(path.join(root, 'run'), nullLogger);
   const kidFile = path.join(root, 'kid');
+  const scanned = path.join(root, 'scanned');
   const script = path.join(root, 'agy');
-  // A helper in a session of its own, quiet, that would outlive it.
-  fs.writeFileSync(script, `#!/bin/sh\nperl -MPOSIX -e 'POSIX::setsid(); open(my $f, ">", $ARGV[0]); print $f $$; close $f; sleep 30' ${JSON.stringify(kidFile)} >/dev/null 2>&1 </dev/null &\nsleep 1\necho '{}'\n`, { mode: 0o755 });
-  const running = runUsageCli(script, ['usage', '--json'], { cwd: root, env: process.env, registry, deadlineMs: 10_000, graceMs: 200 });
-  await until(() => fs.existsSync(kidFile) && fs.readFileSync(kidFile, 'utf8') !== '');
+  // A helper in a session of its own, quiet, that would outlive it. The CLI
+  // stays up until the registry has looked (the helper is its child only
+  // while it runs, so a scan after it ended finds nobody): a fixed `sleep 1`
+  // was over before a loaded machine had started perl, never mind the scan.
+  fs.writeFileSync(script, `#!/bin/sh\nperl -MPOSIX -e 'POSIX::setsid(); open(my $f, ">", $ARGV[0]); print $f $$; close $f; sleep 30' ${JSON.stringify(kidFile)} >/dev/null 2>&1 </dev/null &\nn=0; while [ ! -e ${JSON.stringify(scanned)} ] && [ $n -lt 1200 ]; do sleep 0.1; n=$((n+1)); done\necho '{}'\n`, { mode: 0o755 });
+  const running = runUsageCli(script, ['usage', '--json'], { cwd: root, env: process.env, registry, deadlineMs: 120_000, graceMs: 200 });
+  await until(() => fs.existsSync(kidFile) && fs.readFileSync(kidFile, 'utf8') !== '', 60_000);
   await registry.scan();
+  fs.writeFileSync(scanned, '');
   await running;
   const kid = Number(fs.readFileSync(kidFile, 'utf8'));
   try {
@@ -5499,7 +5507,7 @@ test('agy usage ends the groups of its own its helpers made, as the registry not
       } catch {
         return true;
       }
-    }, 5_000);
+    }, 30_000);
   } finally {
     try {
       process.kill(kid, 'SIGKILL');
