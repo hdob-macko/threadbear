@@ -157,10 +157,10 @@ Feature: The Usage panel and its honey pot
     And in the "Claude" card, "alex@example.com" offers Find work for it
     And in the "Claude" card, "alex+4@example.com" doesn't offer Find work for it
     When I press Find work for it on "claude-main"
-    Then the open thread is "Ideas for alex@example.com's spare week"
+    Then the open thread is "Ideas for claude-main's spare week"
     When I press Find work for it on "claude-main"
-    Then the open thread is "Ideas for alex@example.com's spare week"
-    And there is one thread called "Ideas for alex@example.com's spare week"
+    Then the open thread is "Ideas for claude-main's spare week"
+    And there is one thread called "Ideas for claude-main's spare week"
 
   @settings.general
   Scenario: The spare week nudge can be turned off in Settings

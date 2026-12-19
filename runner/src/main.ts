@@ -38,7 +38,7 @@ import { SwiftChanges } from './swift-changes.ts';
 import { commitBefore, commitOnMain, RemoteUpdateFixer, reportedOnDisk, UpdateFixer, type UpdateFailure } from './fix-update.ts';
 import { followOriginOn } from './follow-origin.ts';
 import { bringInSetting, spareWeekOn } from './settings.ts';
-import { SpareWeek, looksByItself, spareWeekBinding } from './spare-week.ts';
+import { SpareWeek, looksByItself, spareWeekBinding, threadStalled } from './spare-week.ts';
 import { MailWatch, mailWatchSettings, mailWatchStatus, migrateMailWatchSetting, setMailWatchEnabled } from './mail-watch.ts';
 import { handoverResumes, Restarter, restartMethods } from './restart.ts';
 import { AppRestarts, type AppBuild } from './app-restarts.ts';
@@ -1651,6 +1651,14 @@ async function main(): Promise<void> {
     pools: () => runner.pools(),
     history: (since) => usageHistory.rows(since),
     open: openThread,
+    // hwt: its first try failed before it got going (a folder look that timed out, say).
+    stalled: (threadId) => {
+      try {
+        return threadStalled(runner.get(threadId));
+      } catch {
+        return false;
+      }
+    },
     ...spareWeekBinding(runner),
   });
   runner.spareWeek = spareWeek;

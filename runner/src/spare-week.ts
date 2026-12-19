@@ -28,10 +28,11 @@ import fs from 'node:fs';
 import path from 'node:path';
 import type { Clock, TimerHandle } from './clock.ts';
 import type { Logger } from './log.ts';
-import type { Account, Pool, UsageWindow } from './protocol.ts';
+import type { Account, Pool, ThreadSummary, UsageWindow } from './protocol.ts';
 import type { HistoryRow, Sample } from './usage-history.ts';
 import type { Runner } from './runner.ts';
 import { atomicWriteFileSync } from './fsutil.ts';
+import { resetTime } from './usage.ts';
 
 const LOOKAHEAD_H = 24; // starts saying so this long before a reset
 const LAST_CALL_H = 8; // a second nudge this close to it
@@ -45,6 +46,11 @@ const WEEK_MS = 7 * 24 * HOUR_MS;
 // Codex readings have differed by one second. Compare dates, not rounded
 // buckets (which split a reset on the bucket boundary).
 const RESET_JITTER_MS = 60_000;
+// hwt (Harry, 19 Dec 2026): a suggestion thread whose first turn failed before it could do
+// anything (claude-4's did: the folder look timed out after 15 minutes, and nobody was told)
+// is sent the brief again at the next check, this many times at most.
+const STALLED_RETRIES = 2;
+const STALLED_WAKE = 'Its last try stopped with an error';
 
 function sameReset(a: string | undefined, b: string | undefined): boolean {
   return Math.abs(Date.parse(a ?? '') - Date.parse(b ?? '')) <= RESET_JITTER_MS;
@@ -158,11 +164,30 @@ export function dueWindows(accounts: readonly Account[], samples: SamplesFor, do
   return out;
 }
 
+function around(h: number): string {
+  return h < 1 ? 'in under an hour' : h < 48 ? `in about ${Math.round(h)} hours` : `in about ${Math.round(h / 24)} days`;
+}
+
 function when(iso: string | undefined, now: number): string {
   if (!iso) return 'at its reset';
   const h = Math.max(0, (Date.parse(iso) - now) / HOUR_MS);
-  const around = h < 1 ? 'in under an hour' : h < 48 ? `in about ${Math.round(h)} hours` : `in about ${Math.round(h / 24)} days`;
-  return `${iso} (${around})`;
+  return `${iso} (${around(h)})`;
+}
+
+// What the person reads first in the thread, in plain words and their own time
+// ("resets 11 pm (in about 5 hours)"), before the agent's instructions. hwt, 19 Dec 2026:
+// the first message was all agent checklist, with ISO dates and the login's email.
+function summary(o: { account: Account; projections: readonly Projection[]; byHand: boolean; again?: boolean; now: number }): string {
+  const { account: a, now } = o;
+  const lead = o.again ? 'The first try at this stopped with an error before it could start, so Threadbear is asking again. ' : '';
+  const jobs = 'The agent in this thread will suggest 2 to 4 jobs that could use it, and ask before starting any.';
+  if (!o.projections.length) return `${lead}${a.id}'s week may go partly unused. ${jobs}`;
+  const parts = o.projections.map((p) => {
+    const what = p.window.kind === 'weekly' ? 'weekly allowance' : `${p.window.title} allowance`;
+    const resets = p.window.resetsAt ? `resets ${resetTime(p.window.resetsAt, now)} (${around(Math.max(0, p.hoursLeft))})` : 'resets soon';
+    return `about ${Math.round(p.leftAtReset)}% of its ${what} would go unused, as it ${resets}`;
+  });
+  return `${lead}${o.byHand ? `You pressed Find work for it on ${a.id}` : `${a.id}'s week is about to go partly unused`}: ${parts.join('; ')}. ${jobs}`;
 }
 
 function windowWords(p: Projection, now: number): string {
@@ -174,11 +199,13 @@ function windowWords(p: Projection, now: number): string {
 
 // The first message of the suggestion thread. Nothing in it is anyone's own
 // setup: the agent finds the work in this person's projects and threads.
-export function brief(o: { account: Account; pools: readonly Pool[]; projections: readonly Projection[]; stage?: Stage; byHand: boolean; now: number }): string {
+export function brief(o: { account: Account; pools: readonly Pool[]; projections: readonly Projection[]; stage?: Stage; byHand: boolean; again?: boolean; now: number }): string {
   const { account: a, now } = o;
   const pools = o.pools.filter((p) => p.accountIds.includes(a.id)).map((p) => p.title);
-  const name = a.email ?? a.title;
+  // The login's own name, not its email: two logins can share one (hwt, 19 Dec 2026).
+  const name = a.id;
   const lines: string[] = [];
+  lines.push(summary(o), '', 'For the agent:');
   lines.push(
     o.byHand
       ? `I pressed Find work for it on ${name} in Usage. Its week will go partly unused, so suggest worthwhile work to spend it on.`
@@ -217,7 +244,17 @@ type State = {
   windows: Record<string, Stage[]>;
   // The open suggestion thread for each login.
   threads: Record<string, string>;
+  // How many times a stalled suggestion thread has been asked again, by thread id.
+  retries: Record<string, number>;
 };
+
+// hwt: a thread whose first try failed before it got going: its last turn ended in an error,
+// nothing carries it on (a limit or a lost network does by itself) and no session ever started
+// (`modelInUse` is set when one does), so all there is to do is send the brief again. One that
+// got going and failed later has a conversation worth reading first, so it's left alone.
+export function threadStalled(t: Pick<ThreadSummary, 'archivedAt' | 'status' | 'waitingForRoom' | 'waitingForNetwork' | 'modelInUse'>): boolean {
+  return !t.archivedAt && t.status === 'error' && !t.waitingForRoom && !t.waitingForNetwork && !t.modelInUse;
+}
 
 // Whether this runner looks by itself (SpareWeekDeps.looks).
 export function looksByItself(r: { draining: boolean; secondRunner: boolean }): boolean {
@@ -237,13 +274,17 @@ export type SpareWeekDeps = {
   history: (since: number) => HistoryRow[];
   start: (r: { text: string; title: string; accountId: string; cwd?: string; why: string; origin?: 'runner' }) => string;
   open: (threadId: string) => boolean;
-  send: (threadId: string, text: string) => void;
+  // wakeReason: why it's told, when not the last call's.
+  send: (threadId: string, text: string, wakeReason?: string) => void;
+  // hwt: whether an open suggestion thread's first try failed before it got going
+  // (threadStalled), so it's sent the brief again.
+  stalled?: (threadId: string) => boolean;
 };
 
 export function spareWeekBinding(runner: Pick<Runner, 'create' | 'send'>): Pick<SpareWeekDeps, 'start' | 'send'> {
   return {
     start: (r) => runner.create({ text: r.text, title: r.title, cwd: r.cwd, accountId: r.accountId, origin: r.origin, wakeReason: r.origin === 'runner' ? 'Its weekly allowance is about to reset' : undefined, startedBy: { kind: 'runner', label: 'Threadbear', why: r.why } }).thread.id,
-    send: (threadId, text) => void runner.send(threadId, text, [], { queue: true, origin: 'runner', wakeReason: 'Its weekly allowance resets within hours' }),
+    send: (threadId, text, wakeReason) => void runner.send(threadId, text, [], { queue: true, origin: 'runner', wakeReason: wakeReason ?? 'Its weekly allowance resets within hours' }),
   };
 }
 
@@ -261,9 +302,13 @@ export class SpareWeek {
   private read(): State {
     try {
       const s = JSON.parse(fs.readFileSync(this.file(), 'utf8')) as Partial<State>;
-      return { windows: s.windows && typeof s.windows === 'object' ? s.windows : {}, threads: s.threads && typeof s.threads === 'object' ? s.threads : {} };
+      return {
+        windows: s.windows && typeof s.windows === 'object' ? s.windows : {},
+        threads: s.threads && typeof s.threads === 'object' ? s.threads : {},
+        retries: s.retries && typeof s.retries === 'object' ? s.retries : {},
+      };
     } catch {
-      return { windows: {}, threads: {} };
+      return { windows: {}, threads: {}, retries: {} };
     }
   }
 
@@ -316,6 +361,7 @@ export class SpareWeek {
     const due = dueWindows(accounts, this.samples(), s.windows, now);
     const byLogin = new Map<string, SpareWindow[]>();
     for (const w of due) byLogin.set(w.accountId, [...(byLogin.get(w.accountId) ?? []), w]);
+    const told = new Set<string>();
     for (const [accountId, windows] of byLogin) {
       const account = accounts.find((a) => a.id === accountId)!;
       const stage: Stage = windows.some((w) => w.stage === 'last-call') ? 'last-call' : 'early';
@@ -325,6 +371,7 @@ export class SpareWeek {
         // Still being talked about: the last call goes there, not to a
         // second thread.
         this.d.send(open, text);
+        told.add(open);
         this.d.log.info('told the spare week thread again', { accountId, threadId: open, stage });
       } else {
         s.threads[accountId] = this.d.start({ text, title: title(account), accountId, cwd: this.cwdFor(accountId), why: "a login's week going unused", origin: 'runner' });
@@ -335,9 +382,30 @@ export class SpareWeek {
         s.windows[k] = [...(s.windows[k] ?? []), w.stage];
       }
     }
+    this.retryStalled(s, accounts, now, told);
     for (const [id, threadId] of Object.entries(s.threads)) if (!this.d.open(threadId)) delete s.threads[id];
+    for (const id of Object.keys(s.retries)) if (!Object.values(s.threads).includes(id)) delete s.retries[id];
     this.write(s);
     return due;
+  }
+
+  // hwt: a login's suggestion thread whose turn failed before it could do anything (the
+  // settings look at a big folder timed out) just sits there, as nobody is watching one the
+  // runner started. Ask again, with the numbers as they are now, while the week still has
+  // spare to spend, twice at most.
+  private retryStalled(s: State, accounts: Account[], now: number, told: ReadonlySet<string>): void {
+    for (const [accountId, threadId] of Object.entries(s.threads)) {
+      if (told.has(threadId) || !this.d.stalled?.(threadId)) continue;
+      const tries = s.retries[threadId] ?? 0;
+      const account = accounts.find((a) => a.id === accountId);
+      if (tries >= STALLED_RETRIES || !account || !usable(account)) continue;
+      const left = projections(account, this.samples(), now).filter((p) => p.leftAtReset >= MIN_LEFTOVER_LAST);
+      if (!left.length) continue;
+      const stage: Stage = left.some((p) => p.hoursLeft <= LAST_CALL_H) ? 'last-call' : 'early';
+      this.d.send(threadId, brief({ account, pools: this.d.pools(), projections: left, stage, byHand: false, again: true, now }), STALLED_WAKE);
+      s.retries[threadId] = tries + 1;
+      this.d.log.info('asked a stalled spare week thread again', { accountId, threadId, tries: tries + 1 });
+    }
   }
 
   // The Usage panel's Find work for it: the login's open suggestion thread,
@@ -360,6 +428,8 @@ export class SpareWeek {
   }
 }
 
+// By the login's own name (claude-4), never its email: claude-3 and claude-4 are signed in as
+// one email, so both threads were "Ideas for <email>'s spare week" (hwt, 19 Dec 2026).
 function title(a: Account): string {
-  return `Ideas for ${a.email ?? a.title}'s spare week`;
+  return `Ideas for ${a.id}'s spare week`;
 }
