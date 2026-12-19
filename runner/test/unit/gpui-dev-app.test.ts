@@ -196,7 +196,7 @@ test('start, do, dump, stop, and the idle quit, with a stand-in app on the mock'
   fs.mkdirSync(path.join(tmp, 'tmp'));
   fs.chmodSync(path.join(tmp, 'tmp'), 0o700);
   fs.mkdirSync(path.join(tmp, 'home'));
-  const env = { TMPDIR: path.join(tmp, 'tmp'), HOME: path.join(tmp, 'home'), TB_GPUI_BIN: app, THREADBEAR_THREAD_ID: 'thread-one', DEV_APP_IDLE_QUIT_SECONDS: '4' };
+  const env = { TMPDIR: path.join(tmp, 'tmp'), HOME: path.join(tmp, 'home'), TB_GPUI_BIN: app, THREADBEAR_THREAD_ID: 'thread-one', DEV_APP_IDLE_QUIT_SECONDS: '600' };
   const realHome = path.join(tmp, 'home', 'Library', 'Application Support', 'Threadbear');
   fs.mkdirSync(realHome, { recursive: true });
   try {
@@ -244,13 +244,18 @@ test('start, do, dump, stop, and the idle quit, with a stand-in app on the mock'
     assert.match(run(other, 'start', '--mock', '--id', 'mine1').err, /someone else's/);
     assert.match(run(env, 'status').out, /mine1 {2}running {2}mock {2}yours/);
 
-    // Quits by itself once nobody's sent a command for a while, mock and all.
-    const instance = { ...JSON.parse(fs.readFileSync(path.join(dir, 'instance.json'), 'utf8')), ...JSON.parse(fs.readFileSync(path.join(dir, 'app.json'), 'utf8')) } as Instance;
+    // Quits by itself once nobody's sent a command for a while, mock and all. An instance of its own
+    // with the short time: any other idled out between this test's commands on a loaded machine
+    // (each takes seconds to start there), and the `status` above then found none.
+    assert.equal(run(env, 'stop', '--id', 'mine1').out, 'stopped mine1');
+    assert.equal(run({ ...env, DEV_APP_IDLE_QUIT_SECONDS: '4' }, 'start', '--mock', '--id', 'idle1').status, 0);
+    const idleDir = path.join(fs.realpathSync(env.TMPDIR), 'threadbear-gpui-dev-app', 'idle1');
+    const instance = { ...JSON.parse(fs.readFileSync(path.join(idleDir, 'instance.json'), 'utf8')), ...JSON.parse(fs.readFileSync(path.join(idleDir, 'app.json'), 'utf8')) } as Instance;
     assert.ok(instance.supervisorSince && instance.appSince, 'start times recorded');
-    const until = Date.now() + 20_000;
+    const until = Date.now() + 120_000;
     while ((alive(instance.supervisor, instance.supervisorSince) || alive(instance.app, instance.appSince)) && Date.now() < until) await new Promise((r) => setTimeout(r, 200));
     assert.ok(!alive(instance.supervisor, instance.supervisorSince) && !alive(instance.app, instance.appSince), 'quit after the idle time');
-    assert.match(fs.readFileSync(path.join(dir, 'supervisor.log'), 'utf8'), /no command for 4 s/);
+    assert.match(fs.readFileSync(path.join(idleDir, 'supervisor.log'), 'utf8'), /no command for 4 s/);
 
     // An id a start has taken can't be taken again while it builds.
     const busy = path.join(fs.realpathSync(env.TMPDIR), 'threadbear-gpui-dev-app', 'busy');
