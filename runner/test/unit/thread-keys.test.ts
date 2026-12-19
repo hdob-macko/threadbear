@@ -1312,16 +1312,16 @@ test("tb runner's check: can't tell is refused, a thread needs its own runner to
   }
 });
 
-test("tb runner from a limited thread's CLI, its key wiped, no ps on PATH and THREADBEAR_URL at nothing, is refused before any key is read", async (t) => {
-  if (process.platform === 'win32') return t.skip("Windows can't read a parent's environment: tb runner there is always refused, as above");
+// What `tb runner` does with a limited thread's key wiped, whatever `ps` is on its PATH: a fake
+// one that says nothing (exit 0) or fails (exit 1), or none. Each of the three is a test of its
+// own, its five tb runs together: the fifteen in one test (each starts the tb CLI twice) took 190
+// to 300 s on a loaded Mac, and went past the 300 s cap in 3 of 5 full suite runs.
+async function refusedWithNoPs(ps: number | undefined) {
   let from: string | undefined;
   const { h, server, token, port } = await serve({ callerOf: async () => peerOf(from) });
   const me = thread(h, 'auto');
-  // A fake ps that says nothing, and one that fails, on PATH.
-  const bin = fs.mkdtempSync(path.join(process.env.TMPDIR ?? '/tmp', 'tb-fakeps-'));
-  fs.writeFileSync(path.join(bin, 'ps'), '#!/bin/sh\nexit 0\n', { mode: 0o755 });
-  const failing = fs.mkdtempSync(path.join(process.env.TMPDIR ?? '/tmp', 'tb-fakeps-'));
-  fs.writeFileSync(path.join(failing, 'ps'), '#!/bin/sh\nexit 1\n', { mode: 0o755 });
+  const bin = ps === undefined ? '' : fs.mkdtempSync(path.join(process.env.TMPDIR ?? '/tmp', 'tb-fakeps-'));
+  if (bin) fs.writeFileSync(path.join(bin, 'ps'), `#!/bin/sh\nexit ${ps}\n`, { mode: 0o755 });
   // The backend tb runner would use, which must hear nothing.
   const http = await import('node:http');
   let heard = 0;
@@ -1334,30 +1334,31 @@ test("tb runner from a limited thread's CLI, its key wiped, no ps on PATH and TH
   writeRunnerJson(h.home, { ...readRunnerJson(h.home), port });
   try {
     from = me.id;
-    for (const pathDir of ['', bin, failing]) {
-      for (const sub of [['list'], ['revoke', 'x', '--purge'], ['add', 'x'], ['rotate-owner'], ['logins']]) {
-        // The "CLI": a process with the thread's key, which starts tb with it wiped.
-        const script = `const {spawn}=require('child_process');const p=spawn(process.execPath,${JSON.stringify([TB, 'runner', ...sub])},{env:{...process.env,THREADBEAR_THREAD_KEY:'',THREADBEAR_THREAD_ID:'',PATH:${JSON.stringify(pathDir)},THREADBEAR_URL:'ws://127.0.0.1:1/rpc'},stdio:'inherit'});p.on('exit',(c)=>process.exit(c??9));`;
-        let out = '';
-        const cli = spawn(process.execPath, ['-e', script], {
-          env: { ...process.env, THREADBEAR_HOME: h.home, THREADBEAR_RUNNER_HOME: h.home, THREADBEAR_PORT: '1', THREADBEAR_THREAD_ID: me.id, THREADBEAR_THREAD_KEY: threadKey(token, me.id), THREADBEAR_SYNC_URL: `http://127.0.0.1:${(backend.address() as { port: number }).port}` },
-          stdio: ['ignore', 'pipe', 'pipe'],
-        });
-        cli.stdout.on('data', (d) => (out += d));
-        cli.stderr.on('data', (d) => (out += d));
-        const code = await new Promise<number | null>((r) => cli.once('exit', r));
-        assert.equal(code, 1, `${pathDir || 'no PATH'} ${sub.join(' ')}: ${out}`);
-        assert.match(out, /on auto|Full access|isn't pointed|couldn't tell|own data folder/, out);
-      }
-    }
+    await Promise.all([['list'], ['revoke', 'x', '--purge'], ['add', 'x'], ['rotate-owner'], ['logins']].map(async (sub) => {
+      // The "CLI": a process with the thread's key, which starts tb with it wiped.
+      const script = `const {spawn}=require('child_process');const p=spawn(process.execPath,${JSON.stringify([TB, 'runner', ...sub])},{env:{...process.env,THREADBEAR_THREAD_KEY:'',THREADBEAR_THREAD_ID:'',PATH:${JSON.stringify(bin)},THREADBEAR_URL:'ws://127.0.0.1:1/rpc'},stdio:'inherit'});p.on('exit',(c)=>process.exit(c??9));`;
+      let out = '';
+      const cli = spawn(process.execPath, ['-e', script], {
+        env: { ...process.env, THREADBEAR_HOME: h.home, THREADBEAR_RUNNER_HOME: h.home, THREADBEAR_PORT: '1', THREADBEAR_THREAD_ID: me.id, THREADBEAR_THREAD_KEY: threadKey(token, me.id), THREADBEAR_SYNC_URL: `http://127.0.0.1:${(backend.address() as { port: number }).port}` },
+        stdio: ['ignore', 'pipe', 'pipe'],
+      });
+      cli.stdout.on('data', (d) => (out += d));
+      cli.stderr.on('data', (d) => (out += d));
+      const code = await new Promise<number | null>((r) => cli.once('exit', r));
+      assert.equal(code, 1, `${sub.join(' ')}: ${out}`);
+      assert.match(out, /on auto|Full access|isn't pointed|couldn't tell|own data folder/, out);
+    }));
     assert.equal(heard, 0, 'the backend heard nothing');
   } finally {
     await server.close();
     backend.close();
-    fs.rmSync(bin, { recursive: true, force: true });
-    fs.rmSync(failing, { recursive: true, force: true });
+    if (bin) fs.rmSync(bin, { recursive: true, force: true });
   }
-});
+}
+
+for (const [label, ps] of [['no ps', undefined], ['a ps that says nothing', 0], ['a ps that fails', 1]] as const) {
+  test(`tb runner from a limited thread's CLI, its key wiped, ${label} on PATH and THREADBEAR_URL at nothing, is refused before any key is read`, { skip: process.platform === 'win32' ? "Windows can't read a parent's environment: tb runner there is always refused, as above" : false }, () => refusedWithNoPs(ps));
+}
 
 test('a draining server takes the same care with a thread as the main one', async () => {
   let from: string | undefined;
