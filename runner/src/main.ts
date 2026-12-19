@@ -137,6 +137,7 @@ import { FAILED_SHOWN_MS, MovePreviews, Moves, moveInfoFrom, movingPacked, previ
 import type { RemoteThreads } from './thread-index.ts';
 import { elsewhereInInbox } from './inbox-empty.ts';
 import { FarReports, ROWS as FAR_ROWS, TICK_MS as FAR_TICK_MS, type FarRow } from './far-reports.ts';
+import { hwtSayNotHeld } from './hwt/not-held.ts'; // hwt: far-reports holds
 import { ceilingMode, higherMode, lowerMode } from './runner/ceiling.ts';
 import { EFFORT_LEVELS, ErrorCode, RpcError, isPermissionMode, type EffortLevel, type PermissionMode } from './protocol.ts';
 import { ArtifactWatches } from './artifact-watch.ts';
@@ -1335,7 +1336,7 @@ async function main(): Promise<void> {
     // The phone's commands, through the same methods the app's RPCs use,
     // on whichever runner has the thread.
     commands: {
-      ...phoneCommands(runner, peers),
+      ...hwtSayNotHeld(runner, phoneCommands(runner, peers)), // hwt: far-reports holds
       // A schedule's own runner gets its command, so the scheduler here is its.
       // Mike's, from his phone: resuming lifts a schedule's ceiling, as from the
       // app (schedules.ts, "Ceilings").
