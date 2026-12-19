@@ -895,7 +895,9 @@ test('tb land fails fast inside a macOS Seatbelt sandbox without running checks'
     cwd: wt.path,
     env: { ...process.env, THREADBEAR_HOME: path.join(root, 'no-runner'), THREADBEAR_THREAD_ID: undefined, THREADBEAR_THREAD_KEY: undefined },
     encoding: 'utf8',
-    timeout: 20_000,
+    // It fails at once, but starting node inside the sandbox took over the 20 s this had at the
+    // load of a full suite run, and a killed run's status (null) read as a refusal that never came.
+    timeout: 120_000,
   });
   assert.equal(r.status, 1, `stdout=${r.stdout}\nstderr=${r.stderr}`);
   assert.match(r.stderr, /macOS sandbox/i);
