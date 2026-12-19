@@ -16,7 +16,7 @@ import { internalMutation, mutation, query, type MutationCtx, type QueryCtx } fr
 import type { DataModel, Doc, Id } from './_generated/dataModel';
 import { internal } from './_generated/api';
 import { checkRunnerId, forbidden, isSeq, MAX_SEQ, ownerFenced, pageLimit, runnerAuth, sha256, withoutCredentials } from './lib';
-import { docBytes, isThreadId, mayTailnetSend, mayTouch, ownThreadOnly } from './runnerAccess';
+import { docBytes, isThreadId, mayTailnetSend, mayTouch, ownThreadOnly, tailnetSendLimits } from './runnerAccess';
 import { queued, request as requestMachine } from './machines';
 import { requestStateFrom } from './requestStates';
 import { steppingFor } from './stepping';
@@ -609,13 +609,16 @@ export const runnerSend = mutation({
     if (!caller.owner && t.runnerId === caller.runnerId) throw forbidden('message its own thread this way');
     const runner = await ctx.db.query('runners').withIndex('by_runnerId', (q) => q.eq('runnerId', t.runnerId)).unique();
     if (!runner) throw new ConvexError({ kind: 'notFound', message: 'no such runner' });
-    const checked = commandArgs('send', { text, by: 'agent', ...(ceiling !== undefined ? { ceiling } : {}), ...(outside ? { outside } : {}) });
+    // The backend sets the reach, never the sender (tailnetSendLimits).
+    const limits = tailnetSendLimits(caller, ceiling, outside);
+    const checked = commandArgs('send', { text, by: 'agent', ...limits });
     if (docBytes(checked) > ARGS_MAX_BYTES) throw new ConvexError({ kind: 'badArgs', message: 'too long' });
     return await queued(ctx, {
       runnerId: t.runnerId,
       threadId,
       kind: 'send',
-      args: { ...checked, from: 'mac' },
+      // Only the owner's commands say they came from the main Mac.
+      args: { ...checked, ...(caller.owner ? { from: 'mac' } : {}) },
       createdAt: Date.now(),
     });
   },

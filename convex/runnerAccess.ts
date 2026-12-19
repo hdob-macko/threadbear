@@ -663,6 +663,16 @@ export function mayTailnetSend(c: Caller, trust: string | undefined): boolean {
   return trust === 'send' && c.runnerId.length > 0;
 }
 
+// hwt: how far a runner key's message may reach. The backend decides, not the
+// sender: no more than Ask (plan stays plan), and always held back as outside
+// content, so the receiving thread's agent asks before it sends or posts. A
+// key that left the ceiling off would otherwise reach at full access
+// (runner/ceiling.ts: none means unrestricted).
+export function tailnetSendLimits(c: Caller, ceiling: string | undefined, outside: string | undefined): { ceiling?: string; outside?: string } {
+  if (c.owner) return { ...(ceiling !== undefined ? { ceiling } : {}), ...(outside ? { outside: outside.slice(0, 40) } : {}) };
+  return { ceiling: ceiling === 'plan' ? 'plan' : 'ask', outside: (outside || 'other-runner').slice(0, 40) };
+}
+
 // What a runner key gets back from something that isn't its own. The kind
 // is what the runner looks for (runner/src/sync.ts forbiddenText) to turn
 // the feature off quietly rather than retrying. Never names another
