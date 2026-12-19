@@ -574,29 +574,37 @@ test('tb restart leaves the live runner alone: refused from its own threads, and
   }
 });
 
-test('tb restart and tb rpc against the live runner from one of its threads', async () => {
-  // tb takes the real data dir from HOME (APPDATA on Windows), so a temp
-  // home makes this runner look like the live one without going near it.
+// A temp home that makes a runner look like the live one without going near it: tb takes the
+// real data dir from HOME (APPDATA on Windows).
+function liveHome() {
   const fakeHome = tmpDir();
   const appData = path.join(fakeHome, 'AppData', 'Roaming');
   const real = dataDirFor({ home: fakeHome, env: { APPDATA: appData } });
   fs.mkdirSync(real, { recursive: true });
-  const env = { HOME: fakeHome, USERPROFILE: fakeHome, APPDATA: appData };
-  {
-    // (This test process is the runner's stand-in and tb's parent, so tb
-    // sees itself as running under it.)
-    const { h, server, url } = await serve({ statusHome: real, version: '0.1.0+source' });
-    try {
-      for (const args of [['restart'], ['restart', '--force'], ['restart', '--now', '--force']]) {
-        const r = await run(h.home, url, args, env);
-        assert.equal(r.code, 1, r.out);
-        assert.match(r.out, /The runner your thread runs on runs from a checkout/);
-      }
-      assert.equal(fs.existsSync(restartPath(real)), false, 'nothing was asked for');
-    } finally {
-      await server.close();
+  return { real, env: { HOME: fakeHome, USERPROFILE: fakeHome, APPDATA: appData } };
+}
+
+// Two tests, each running tb a few times: together they ran seven tb CLIs one after another,
+// 107 to 194 s on a loaded Mac, and past the 300 s cap in one of five full suite runs.
+test('tb restart from one of the live runner\'s threads is refused on a runner run from a checkout, even with --force and --now', async () => {
+  const { real, env } = liveHome();
+  // (This test process is the runner's stand-in and tb's parent, so tb
+  // sees itself as running under it.)
+  const { h, server, url } = await serve({ statusHome: real, version: '0.1.0+source' });
+  try {
+    for (const args of [['restart'], ['restart', '--force'], ['restart', '--now', '--force']]) {
+      const r = await run(h.home, url, args, env);
+      assert.equal(r.code, 1, r.out);
+      assert.match(r.out, /The runner your thread runs on runs from a checkout/);
     }
+    assert.equal(fs.existsSync(restartPath(real)), false, 'nothing was asked for');
+  } finally {
+    await server.close();
   }
+});
+
+test('tb restart and tb rpc against the live runner from one of its threads', async () => {
+  const { real, env } = liveHome();
   const { h, state, server, url } = await serve({ statusHome: real, release: 'R1', version: '0.1.0+R1' });
   try {
     let r = await run(h.home, url, ['restart'], env);
