@@ -193,7 +193,12 @@ not a ref name a later fetch could move.
   or a badge, the runner starts the Bring Them In thread itself every 5 days
   when there's a release waiting (`runner/src/bring-in.ts`). It merges and
   runs the checks before it asks, so it reaches the inbox as one decision.
-  Never more than one: a newer release goes to the open thread. A commit of
+  One thread for all of them (Harry, 19 Dec): it's called "Mike's updates",
+  and each newer release goes to it as a message on top of the last, even
+  once it's archived (it comes back to the inbox); only deleting it starts a
+  new one. Work a release needs room for (a clash, a failing check) goes in
+  side threads it starts with `create_thread`, which nest under it with the
+  `nestedThreads` experiment on. A commit of
   Mike's with an `Important: <why>` trailer (a security or data fix) starts
   one straight away. Settings › General › Updates from Mike changes how
   often (a number of days, only important ones, or never).
