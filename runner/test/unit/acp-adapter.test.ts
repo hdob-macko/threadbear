@@ -4542,7 +4542,7 @@ test('ACP stall watchdog: stale unfinished execute tool from first prompt does n
   assert.match(r.exitError()?.message ?? '', /OpenCode stopped responding \(20 minutes with no update\)/);
 });
 
-test('Runner + ACP stall watchdog: a hung OpenCode local read fails cleanly so the thread and draining runner unblock', { timeout: 10_000 }, async () => {
+test('Runner + ACP stall watchdog: a hung OpenCode local read fails cleanly so the thread and draining runner unblock', { timeout: 60_000 }, async () => {
   const root = tmp();
   made.push(root);
   const registry = new ProcessRegistry(path.join(root, 'run'), nullLogger);

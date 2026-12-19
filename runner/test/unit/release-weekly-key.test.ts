@@ -234,7 +234,9 @@ test("Mike's runner signs with the weekly key, and a fork takes it", async () =>
   assert.equal((await upstreamFor(w.theirs, w.home, clock).check()).release?.tag, tag);
 });
 
-test("the release key signs instead until forks have the check, when the weekly key's run out, is revoked, isn't its key's, or doesn't vouch for the key files", { timeout: 240_000 }, async () => {
+// Each of these makes keys and tags with ssh-keygen and git, a process at a time: 50 to 170 s
+// in a full suite run on a busy Mac, the slowest at 72% of the 240 s they had.
+test("the release key signs instead until forks have the check, when the weekly key's run out, is revoked, isn't its key's, or doesn't vouch for the key files", { timeout: 600_000 }, async () => {
   for (const how of ['no check yet', 'ran out', 'revoked', 'mismatched', 'key change'] as const) {
     const w = world();
     if (how === 'no check yet') {
@@ -288,7 +290,7 @@ test("Mike's runner signs with the weekly key while its local day isn't UTC's, n
 
 // Codex's and Gemini's reviews: tags that will never verify mustn't hold
 // every check's places, or a release revoking a key stays out of sight.
-test("a flood of tags that never verify doesn't hide a revocation, not even for a check", { timeout: 240_000 }, async () => {
+test("a flood of tags that never verify doesn't hide a revocation, not even for a check", { timeout: 600_000 }, async () => {
   const w = world();
   const up = forkAt(w);
   assert.equal((await up.check()).release?.tag, 'release/2026-10-01', 'what the fork had');
@@ -379,7 +381,7 @@ test('revokedPath is where a fork keeps revoked keys', () => {
 
 // Codex's reviews: a weekly key's release is taken only in its week, so
 // however the tags are arranged, a leaked one is good for that long.
-test("a weekly key's release isn't taken once its week is over, fresh copy or not", { timeout: 240_000 }, async () => {
+test("a weekly key's release isn't taken once its week is over, fresh copy or not", { timeout: 600_000 }, async () => {
   const w = world();
   const leaked = weekly(w, 'leaked', '20261102Z:20261110Z');
   commit(w.mike, 'b.txt', 'Something bad');
@@ -391,7 +393,7 @@ test("a weekly key's release isn't taken once its week is over, fresh copy or no
 });
 
 // Twenty-five signed tags: git on Windows CI takes over a minute for them.
-test('a copy away for weeks catches up', { timeout: 240_000 }, async () => {
+test('a copy away for weeks catches up', { timeout: 600_000 }, async () => {
   const w = world();
   const up = upstreamFor(w.theirs, w.home);
   assert.equal((await up.check()).release?.tag, 'release/2026-10-01');
@@ -422,7 +424,7 @@ test("an older release read for revocations doesn't let a waiting key in", () =>
 });
 
 // Twenty-two signed tags: git on Windows CI takes over a minute for them.
-test("a run of weekly keys' releases whose week is over doesn't keep a fork from older ones", { timeout: 240_000 }, async () => {
+test("a run of weekly keys' releases whose week is over doesn't keep a fork from older ones", { timeout: 600_000 }, async () => {
   const w = world();
   const real = release(w, 'release/2026-10-05', w.mikeKey.priv);
   const k = weekly(w, 'week', '20261006Z:20261014Z');
@@ -468,7 +470,7 @@ test("Mike's runner puts a quiet main out again before its weekly key's release 
 
 // Gemini's tenth look: weekly releases whose week is over still have their
 // revocations read, even when none of them can be taken.
-test("a revocation in weekly releases whose week is over still counts", { timeout: 240_000 }, async () => {
+test("a revocation in weekly releases whose week is over still counts", { timeout: 600_000 }, async () => {
   const w = world();
   const next = key(w.root, 'next');
   fs.appendFileSync(signersPath(w.home), fs.readFileSync(next.signers, 'utf8'));
