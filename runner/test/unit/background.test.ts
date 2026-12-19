@@ -223,9 +223,14 @@ function agentRig(): { root: string; out: string; registry: ProcessRegistry } {
   return { root, out: path.join(root, 'pri.txt'), registry: new ProcessRegistry(path.join(root, 'run'), nullLogger) };
 }
 
+// What an agent started in the background gets to answer in: with the suite's own workers
+// running in front of it, a shell and a ps took over 90 s to run (a load of 200), and start()
+// gave up before they had, so there was no file to read.
+const STARVED = { requestMs: 120_000, sessionMs: 240_000 };
+
 async function acpPri(lowered: boolean): Promise<string> {
   const { root, out, registry } = agentRig();
-  const p = new AcpProcess({ binary: '/bin/sh', args: ['-c', `${PRI} > '${out}'`], env: { PATH: '/usr/bin:/bin' }, cwd: root, registry, log: nullLogger, label: 'pri', lowered });
+  const p = new AcpProcess({ binary: '/bin/sh', args: ['-c', `${PRI} > '${out}'`], env: { PATH: '/usr/bin:/bin' }, cwd: root, registry, log: nullLogger, label: 'pri', lowered, timings: STARVED });
   await p.start().catch(() => undefined);
   return fs.readFileSync(out, 'utf8').trim();
 }
@@ -271,7 +276,7 @@ rl.on('line', (line) => {
 `,
     { mode: 0o755 },
   );
-  const p = new AcpProcess({ binary: bin, args: [], env: { PATH: '/usr/bin:/bin' }, cwd: root, registry, log: nullLogger, label: 'defer-pri', lowered: true, lowerAfterInit: true });
+  const p = new AcpProcess({ binary: bin, args: [], env: { PATH: '/usr/bin:/bin' }, cwd: root, registry, log: nullLogger, label: 'defer-pri', lowered: true, lowerAfterInit: true, timings: STARVED });
   try {
     const init = (await p.start()) as { _meta?: { initPri?: string } };
     assert.notEqual(init._meta?.initPri, '4', 'must not be in darwin background during initialize');
