@@ -267,13 +267,22 @@ test("the release key signs instead until forks have the check, when the weekly 
 
 // From 29 Nov to 1 Dec 2026 no release went out: named by Perth's day, the
 // weekly key waited for UTC's to match, and main only settled after that.
-test("Mike's runner signs with the weekly key while its local day isn't UTC's, naming it UTC's", async () => {
+test("Mike's runner signs with the weekly key while its local day isn't UTC's, naming it UTC's", async (t) => {
   const w = world();
   readyToDelegate(w);
-  // A moment whose local day isn't UTC's, if this machine has one: 23:30
-  // UTC east of Greenwich, 00:30 UTC west, a day or two back.
+  // In Perth's zone, whatever this machine's: in Greenwich's (this Mac's, in
+  // winter) no moment has a local day other than UTC's, and the test used to
+  // end here having tested nothing.
+  const zone = process.env.TZ;
+  process.env.TZ = 'Australia/Perth';
+  t.after(() => {
+    if (zone === undefined) delete process.env.TZ;
+    else process.env.TZ = zone;
+  });
+  // A moment whose local day isn't UTC's: 23:30 UTC east of Greenwich, 00:30
+  // UTC west, a day or two back.
   const off = new Date().getTimezoneOffset();
-  if (off === 0) return;
+  assert.ok(off < 0, `Perth is east of Greenwich, got ${off}`);
   const d = new Date(Date.now() - 2 * 24 * 60 * 60_000);
   const at = Date.UTC(d.getUTCFullYear(), d.getUTCMonth(), d.getUTCDate(), off < 0 ? 23 : 0, 30);
   // Committed a couple of hours before, so main has settled by then.
