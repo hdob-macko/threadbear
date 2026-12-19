@@ -14,6 +14,8 @@ function rig(setting: BringInSetting = 5) {
   const started: { text: string; title: string; why: string }[] = [];
   const sent: { threadId: string; text: string }[] = [];
   const archived = new Set<string>();
+  const deleted = new Set<string>();
+  const reopened: string[] = [];
   const s = { setting };
   const b = new BringIn({
     home: tmpDir('tb-bring-in-'),
@@ -24,10 +26,15 @@ function rig(setting: BringInSetting = 5) {
       started.push(r);
       return `t${started.length}`;
     },
-    open: (id) => !archived.has(id),
+    open: (id) => !archived.has(id) && !deleted.has(id),
+    exists: (id) => !deleted.has(id),
+    reopen: (id) => {
+      reopened.push(id);
+      archived.delete(id);
+    },
     send: (threadId, text) => sent.push({ threadId, text }),
   });
-  return { b, clock, started, sent, archived, s };
+  return { b, clock, started, sent, archived, deleted, reopened, s };
 }
 
 function release(tag: string, changes = 3, important?: { commit: string; why: string }[]): UpstreamStatus {
@@ -42,8 +49,12 @@ test('waits out the timer from the first look, then starts one thread', () => {
   clock.advance(1 * DAY);
   assert.equal(b.consider(release('release/2026-11-06')), 'started');
   assert.equal(started.length, 1);
-  assert.equal(started[0].title, "Bring in Mike's release of 6 Nov");
+  assert.equal(started[0].title, "Mike's updates");
+  assert.match(started[0].text, /release\/2026-11-06 \(6 Nov\)/);
   assert.match(started[0].text, /docs\/bringing-in-updates\.md/);
+  // One thread for all of them, side threads for work that needs room.
+  assert.match(started[0].text, /one thread for Mike's updates/);
+  assert.match(started[0].text, /side thread for it from here with create_thread/);
   assert.match(started[0].text, /every 5 days/);
   // The verified commit, not a ref name a later fetch could move (F31).
   assert.match(started[0].text, /merge of its commit c /);
@@ -68,7 +79,7 @@ test('nothing waiting starts nothing, however long it has been', () => {
 });
 
 test('never a second thread while the first is open: a newer release goes to it, on the same timer', () => {
-  const { b, clock, started, sent, archived } = rig(5);
+  const { b, clock, started, sent } = rig(5);
   b.consider(release('release/2026-11-01'));
   clock.advance(5 * DAY);
   assert.equal(b.consider(release('release/2026-11-06')), 'started');
@@ -84,10 +95,49 @@ test('never a second thread while the first is open: a newer release goes to it,
   // Already told it about this one: nothing more, however long.
   clock.advance(10 * DAY);
   assert.equal(b.consider(release('release/2026-11-11')), 'waiting');
-  // Archived: the next one is a new thread.
+});
+
+test('archived, the one thread comes back with the next release on top; only deleted starts another', () => {
+  const { b, clock, started, sent, archived, deleted, reopened } = rig(5);
+  b.consider(release('release/2026-11-01'));
+  clock.advance(5 * DAY);
+  assert.equal(b.consider(release('release/2026-11-06')), 'started');
   archived.add('t1');
   clock.advance(5 * DAY);
-  assert.equal(b.consider(release('release/2026-11-13')), 'started');
+  assert.equal(b.consider(release('release/2026-11-11')), 'sent');
+  assert.deepEqual(reopened, ['t1']);
+  assert.deepEqual(sent.map((x) => x.threadId), ['t1']);
+  assert.match(sent[0].text, /release\/2026-11-11 \(11 Nov,/);
+  assert.match(sent[0].text, /side thread from here \(create_thread\)/);
+  // Open: sent without bringing anything back.
+  clock.advance(5 * DAY);
+  assert.equal(b.consider(release('release/2026-11-16')), 'sent');
+  assert.deepEqual(reopened, ['t1']);
+  assert.equal(started.length, 1);
+  // Deleted: a new one.
+  deleted.add('t1');
+  clock.advance(5 * DAY);
+  assert.equal(b.consider(release('release/2026-11-21')), 'started');
+  assert.equal(started.length, 2);
+  assert.equal(started[1].title, "Mike's updates");
+});
+
+test('without exists, an archived thread still means a new one (older wiring)', () => {
+  const clock = new FakeClock();
+  const started: string[] = [];
+  const archived = new Set<string>();
+  const b = new BringIn({
+    home: tmpDir('tb-bring-in-'), clock, log: nullLogger, setting: () => 5,
+    start: () => { started.push('x'); return `t${started.length}`; },
+    open: (id) => !archived.has(id),
+    send: () => {},
+  });
+  b.consider(release('release/2026-11-01'));
+  clock.advance(5 * DAY);
+  assert.equal(b.consider(release('release/2026-11-06')), 'started');
+  archived.add('t1');
+  clock.advance(5 * DAY);
+  assert.equal(b.consider(release('release/2026-11-11')), 'started');
   assert.equal(started.length, 2);
 });
 
@@ -95,7 +145,8 @@ test('an important release goes straight away, once, unless it is off', () => {
   const { b, started, s } = rig(5);
   const imp = [{ commit: 'abc', why: 'keeps API keys out of Convex' }];
   assert.equal(b.consider(release('release/2026-11-06', 3, imp)), 'started');
-  assert.equal(started[0].title, 'Important update from Mike (6 Nov)');
+  assert.equal(started[0].title, "Mike's updates");
+  assert.match(started[0].text, /Mike marked part of it important/);
   assert.match(started[0].text, /keeps API keys out of Convex/);
   // Seen: the same important commit doesn't go again, even in a newer release.
   assert.equal(b.consider(release('release/2026-11-07', 4, imp)), 'waiting');
@@ -151,7 +202,8 @@ test("a release's day is this Mac's, from when it was tagged, not Mike's", () =>
     b.consider(dated);
     clock.advance(5 * DAY);
     assert.equal(b.consider(dated), 'started');
-    assert.equal(started[0]!.title, "Bring in Mike's release of 14 Nov");
+    // The day goes in the message now: the title is the one thread's.
+    assert.match(started[0]!.text, /release\/2026-11-15 \(14 Nov\)/);
   } finally {
     if (tz === undefined) delete process.env.TZ;
     else process.env.TZ = tz;
