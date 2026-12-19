@@ -448,6 +448,8 @@ async function main(): Promise<void> {
   // Once a wait has run out (the backend not answering), the next minute's
   // calls use what's there rather than each waiting again.
   let remoteWaitSpentAt = 0;
+  // hwt: set once far-reports is made below; the agent tools read it per call.
+  let farReportsRef: FarReports | undefined;
   let drainRemote: RemoteControl | undefined;
   const remoteControl = (): RemoteControl | undefined => {
     // A draining runner has stopped its sync, so its kept turns reach
@@ -480,6 +482,8 @@ async function main(): Promise<void> {
         await move({ threadId, runnerId: to.id, ...(cwd ? { cwd } : {}), ...(accountId ? { accountId } : {}) });
         return `Moving it to ${to.name}. It goes once its turn ends, with its whole conversation and its worktree's git work, and carries on there from its next message. If it can't, it stays here and says why.`;
       },
+      // hwt: replies from a thread an agent here messaged (far-reports.ts addMessaged).
+      watchReply: async (p) => (farReportsRef ? farReportsRef.addMessaged(p) : undefined),
     };
   };
   const gatewayHealth = async () => {
@@ -2305,7 +2309,7 @@ async function main(): Promise<void> {
   };
   // Replies from threads started on other runners for threads here, passed
   // back to them (far-reports.ts).
-  const farReports = new FarReports({
+  const farReports = (farReportsRef = new FarReports({
     file: path.join(cfg.home, 'far-reports.json'),
     // Straight from the backend: the relay knows a thread only once the
     // sidebar's list has it, which after a restart needs an app connected.
@@ -2338,7 +2342,7 @@ async function main(): Promise<void> {
     active: () => !draining && !stopping && !runner.draining && Boolean(sync.relaySource()),
     log,
     now: () => Date.now(),
-  });
+  }));
   setInterval(() => void farReports.tick(), FAR_TICK_MS).unref();
   const cross = new CrossRunner({
     self: () => ({ id: syncRunnerId, name: cfg.sync.name ?? defaultRunnerName() }),

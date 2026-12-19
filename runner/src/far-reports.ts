@@ -60,6 +60,11 @@ type Rec = {
   pending?: string;
   // When replies were passed on lately, to cap them.
   sends?: number[];
+  // hwt: watched because an agent here messaged it, not because this Mac
+  // started it. Only a turn with a row after afterSeq (the thread's newest
+  // row as the message went) counts, and the watch ends with that one reply.
+  messaged?: true;
+  afterSeq?: number;
 };
 
 // A message row as the backend keeps it (relay.ts RelayRow).
@@ -118,13 +123,13 @@ const plain = (s: string, max: number) => s.replace(/[\s"[\]()]+/g, ' ').trim().
 
 // How one of these reads, for telling it from another thread's message
 // (Runner.noteFromThread).
-export const FAR_REPORT = /^[^\n]*\n\nFrom [^\n]*?, where this thread started it\. /;
-export function farReportText(p: { title: string; threadId: string; runnerName: string; reply: string; again?: boolean }): string {
+export const FAR_REPORT = /^[^\n]*\n\nFrom [^\n]*?, where this thread (?:started|messaged) it\. /;
+export function farReportText(p: { title: string; threadId: string; runnerName: string; reply: string; again?: boolean; messaged?: boolean }): string {
   const title = plain(p.title, 80) || 'Untitled';
   const runner = plain(p.runnerName, 40) || 'another runner';
   const reply = p.reply.length > MAX_REPLY ? `${p.reply.slice(0, MAX_REPLY)}\n\n[cut: read_thread ${p.threadId} has the rest]` : p.reply;
   const what = p.again ? 'Its reply as its turn ended, again: more of it reached the backend after the first was passed on.' : 'Its reply as its turn ended,';
-  return `${AGENT_MESSAGE_PREFIX}"${title}" (${p.threadId.slice(0, 8)})]\n\nFrom ${runner}, where this thread started it. ${what} passed on by this Mac's runner (thread ${p.threadId}):\n\n${reply}`;
+  return `${AGENT_MESSAGE_PREFIX}"${title}" (${p.threadId.slice(0, 8)})]\n\nFrom ${runner}, where this thread ${p.messaged ? 'messaged' : 'started'} it. ${what} passed on by this Mac's runner (thread ${p.threadId}):\n\n${reply}`;
 }
 
 // A turn's reply from its rows: its last words, past the MCP tool calls
@@ -195,6 +200,27 @@ export class FarReports {
     if (this.read().has(p.threadId)) return;
     // Its notes are read from its first row (readHolds).
     this.write({ ...p, notesSeq: 0, at: this.deps.now() });
+  }
+
+  /**
+   * hwt: an agent here is about to message another runner's thread, which
+   * can't message back (a runner key). Watches it for the one reply that
+   * follows: its newest row now is the line, read before the message goes.
+   * Answers an undo for a send that fails, or undefined when it's already
+   * watched (that watch keeps its starter, as add's does).
+   */
+  async addMessaged(p: { threadId: string; runnerId?: string; runnerName: string; starter: string; by: PermissionMode; outside?: string }): Promise<(() => void) | undefined> {
+    if (this.read().has(p.threadId)) return undefined;
+    const rows = await this.deps.rows(p.threadId);
+    const afterSeq = rows.reduce((m, r) => Math.max(m, r.seq), 0);
+    if (this.read().has(p.threadId)) return undefined;
+    // Holds are read from its first row, as add's: an email that held it
+    // back before the message still holds back what it says now.
+    this.write({ ...p, notesSeq: 0, at: this.deps.now(), messaged: true, afterSeq });
+    return () => {
+      const now = this.read().get(p.threadId);
+      if (now?.messaged && now.starter === p.starter && !now.sentTurn) this.write(undefined, p.threadId);
+    };
   }
 
   watching(): string[] {
@@ -323,7 +349,9 @@ export class FarReports {
     if (this.deps.has(rec.starter)) rec.starterAt = now;
     else return now - (rec.starterAt ?? rec.at) <= STARTER_GONE_MS;
     const rows = await this.deps.rows(rec.threadId);
-    const turns = turnsOf(rows);
+    // A messaged thread's turns from before the message aren't this Mac's business.
+    const after = rec.messaged ? (rec.afterSeq ?? 0) : undefined;
+    const turns = turnsOf(rows).filter((t) => after === undefined || rows.some((r) => r.turn === t && r.seq > after));
     // While it runs, its newest turn isn't done.
     const done = running ? turns.slice(0, -1) : turns;
     const from = rec.sentTurn ? turns.indexOf(rec.sentTurn) : -1;
@@ -363,8 +391,10 @@ export class FarReports {
         allRead ??= await this.readHolds(rec);
         const seqs = rows.filter((r) => r.turn === turn).map((r) => r.seq);
         const outside = (typeof rec.outside === 'string' && rec.outside ? rec.outside : undefined) ?? this.heldFor(rec, turn, Math.min(...seqs), Math.max(...seqs), allRead);
-        this.deps.deliver(rec.starter, farReportText({ title: row.title ?? 'a thread', threadId: rec.threadId, runnerName: rec.runnerName, reply, again: hashes[turn] !== undefined }), ceilingMode(rec.by), outside);
+        this.deps.deliver(rec.starter, farReportText({ title: row.title ?? 'a thread', threadId: rec.threadId, runnerName: rec.runnerName, reply, again: hashes[turn] !== undefined, messaged: rec.messaged }), ceilingMode(rec.by), outside);
         rec.sends.push(now);
+        // One reply to one message: that's all a messaged thread owes.
+        if (rec.messaged) return false;
       }
       if (turns.indexOf(turn) > turns.indexOf(rec.sentTurn ?? '')) rec.sentTurn = turn;
       hashes[turn] = hash(reply);

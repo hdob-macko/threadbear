@@ -440,3 +440,44 @@ test("a turn's reply is its words before end_turn, not narration or what Mike ch
   // Mike wrote into the running turn: only what came after.
   assert.equal(replyOf(rows(['user', 'go'], ['assistant', 'Doing A.'], ['user', 'No, B.'], ['assistant', 'Did B.']), t), 'Did B.');
 });
+
+// hwt, 19 Dec 2026: a thread on harry-core (a runner key) messaged from the
+// Mac couldn't send its answer back ("No thread with id"). The Mac watches
+// it for the one reply that follows the message, and only that one.
+test('a thread messaged from here passes back only the reply after the message, once', async () => {
+  const f = fake();
+  const fr = f.make();
+  // Two turns ended there before the message.
+  f.set('idle', '2026-11-20T10:00:00Z', [...turn(1, ['Old one.']), ...turn(2, ['Old two.'])]);
+  const undo = await fr.addMessaged({ threadId: 'fa05eeee-0000', runnerId: 'cloud', runnerName: 'Cloud box', starter: 'starter1', by: 'auto' });
+  assert.ok(undo, 'watched');
+  await f.tick(fr);
+  await f.tick(fr);
+  assert.equal(f.sent.length, 0, "turns from before the message aren't passed back");
+  // The message starts a turn there, which ends.
+  f.set('running', '2026-11-20T10:02:00Z', [...f.s.rows, ...turn(3, [])]);
+  await f.tick(fr);
+  f.set('idle', '2026-11-20T10:03:00Z', [...turn(1, ['Old one.']), ...turn(2, ['Old two.']), ...turn(3, ['harry-main is not a runner yet.'])]);
+  await f.tick(fr);
+  await f.tick(fr);
+  assert.equal(f.sent.length, 1);
+  assert.match(f.sent[0]!.text, /where this thread messaged it/);
+  assert.match(f.sent[0]!.text, /harry-main is not a runner yet\.$/);
+  assert.deepEqual(fr.watching(), [], 'one reply, then the watch ends');
+  // A later turn there goes nowhere.
+  f.set('idle', '2026-11-20T10:09:00Z', [...f.s.rows, ...turn(4, ['Unrelated.'])]);
+  await f.tick(fr);
+  await f.tick(fr);
+  assert.equal(f.sent.length, 1);
+});
+
+test("a messaged watch is undone when the send fails, and never takes over another thread's watch", async () => {
+  const f = fake();
+  const fr = f.make();
+  f.set('idle', '2026-11-20T10:00:00Z', turn(1, ['Old.']));
+  const undo = await fr.addMessaged({ threadId: 'fa06ffff-0000', runnerName: 'Cloud box', starter: 'starter1', by: 'full' });
+  undo!();
+  assert.deepEqual(fr.watching(), []);
+  fr.add({ threadId: 'fa07aaaa-0000', runnerName: 'Pixel', starter: 'starter1', by: 'full' });
+  assert.equal(await fr.addMessaged({ threadId: 'fa07aaaa-0000', runnerName: 'Pixel', starter: 'other', by: 'full' }), undefined);
+});

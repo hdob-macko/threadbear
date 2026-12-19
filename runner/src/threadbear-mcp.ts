@@ -139,6 +139,10 @@ export type RemoteControl = {
   // tell the agent.
   runners?: () => Promise<{ id: string; name: string }[]>;
   move?: (p: { threadId: string; runnerId: string; runnerName: string; cwd?: string; accountId?: string }) => Promise<string>;
+  // hwt: before a message to another runner's thread, watch it for the
+  // reply (far-reports.ts addMessaged), as that runner's key can't message
+  // back. Answers an undo for a send that fails; undefined if not watched.
+  watchReply?: (p: { threadId: string; runnerId: string; runnerName: string; starter: string; by: PermissionMode; outside?: string }) => Promise<(() => void) | undefined>;
 };
 
 export type ScheduleControl = Async<Scheduler, 'create' | 'list' | 'find' | 'update' | 'delete'>;
@@ -2987,6 +2991,8 @@ export function buildThreadbearTools(
           const starter = await firstMessage().then(starterIn, () => undefined);
           if (starter?.startsWith(asked))
             throw new Error(`Not sent: thread ${starter} started this one from another Mac, which this runner can't message. The reply you end this turn with goes back to it, so put your report in your reply.`);
+          // hwt: a whole id it can't see may be on another machine this key can't reach.
+          if (asked.length >= 36) throw new Error(`No thread with id ${asked} here. If it's on another machine, this runner may not be able to reach it: when that thread messaged this one, the main Mac passes the reply you end this turn with back to it, so put your answer in your reply.`);
           throw e;
         });
         const id = hit.id;
@@ -3011,11 +3017,26 @@ export function buildThreadbearTools(
         await sameCaller(sender);
         const remote = opts.remote?.();
         if (hit.other && remote) {
+          // hwt: its reply comes back here by itself, at no more than this
+          // thread has now, since that runner may not be able to message back.
+          let undo: (() => void) | undefined;
+          try {
+            undo = await remote.watchReply?.({ threadId: id, runnerId: hit.other.t.runnerId, runnerName: hit.other.runner, starter: selfId, by: sender?.mode ?? 'full', ...(mark ? { outside: mark } : {}) });
+          } catch {
+            undo = undefined;
+          }
+          const back = undo ? `\n\n[Your reply as this turn ends is passed back to that thread by the main Mac, so put your answer in your reply.]` : '';
           // A send command for that runner, as the Mac app's (relay.ts),
           // said to be an agent's, with its ceiling and what holds this
           // thread back, as the send below says them here: this call
           // doesn't pass the RPC gate, which marks a thread's own send.
-          const r = (await remote.call(id, 'threads.send', { threadId: id, text: head + text, notOwner: true, ceiling, ...(mark ? { outside: mark } : {}), sender: { threadId: selfId, mode: sender?.mode ?? 'full' } })) as { queued?: boolean } | undefined;
+          let r: { queued?: boolean } | undefined;
+          try {
+            r = (await remote.call(id, 'threads.send', { threadId: id, text: head + text + back, notOwner: true, ceiling, ...(mark ? { outside: mark } : {}), sender: { threadId: selfId, mode: sender?.mode ?? 'full' } })) as { queued?: boolean } | undefined;
+          } catch (e) {
+            undo?.();
+            throw e;
+          }
           if (r?.queued) return `Queued for ${id.slice(0, 8)} "${hit.other.t.title}" on ${hit.other.runner}, which hasn't picked it up yet (it may be busy restarting or asleep). It gets it when it next checks in.`;
           return `Sent to ${id.slice(0, 8)} "${hit.other.t.title}" on ${hit.other.runner}.`;
         }
