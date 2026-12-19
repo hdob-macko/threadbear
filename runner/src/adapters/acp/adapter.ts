@@ -617,7 +617,9 @@ const USAGE_PROMPT_MS = 30_000;
 // _x.ai/billing under a second.
 const LIMITS_DEADLINE_MS = 50_000;
 // A short-lived models() read (OpenCode 2 probes ~100 models in ~400 ms).
-const MODELS_DEADLINE_MS = 20_000;
+// hwt: 45 s, not 20: OpenCode on a busy Mac, started with every other login's
+// model list at once, took longer than 20 s (19 Dec 2026).
+const MODELS_DEADLINE_MS = 45_000;
 const MODEL_PROBE_MS = 5_000;
 // A short-lived session's session/close: it's closed anyway after.
 const CLOSE_SESSION_MS = 5_000;

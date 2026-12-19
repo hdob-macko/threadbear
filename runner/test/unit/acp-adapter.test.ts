@@ -10,7 +10,7 @@ import path from 'node:path';
 import { AcpAdapter, AcpSession, ACP_LOCAL_TOOL_STALL_MS, ACP_NETWORK_TEXT, ACP_STOP_GRACE_MS, ACP_TURN_SILENCE_MS, ANTIGRAVITY_QUOTA_GRACE_MS, ANTIGRAVITY_QUOTA_TOOL_GRACE_MS, configShadowsServer, EDIT_RULE, runUsageCli, EXECUTOR_DIAGNOSTIC_GRACE_MS, LIMITS_POLL_MS, modelChoices } from '../../src/adapters/acp/adapter.ts';
 import type { OpencodeSubagentProbe } from '../../src/adapters/acp/opencode-subagents.ts';
 import type { AcpTimings } from '../../src/adapters/acp/connection.ts';
-import { ACP_AGENTS, acpAccounts, antigravityInput, cursorMcpToolName, firstSignedIn, folderPlugins, isAntigravityCli, isCursorBinary, isGoogleSigned, newConfigScan, opencodeEnv } from '../../src/adapters/acp/agents.ts';
+import { ACP_AGENTS, acpAccounts, antigravityInput, cursorMcpToolName, firstSignedIn, folderPlugins, isAntigravityCli, isCursorBinary, isGoogleSigned, newConfigScan, opencodeEnv, hwtKeptConfigDir } from '../../src/adapters/acp/agents.ts';
 import { antigravityMcpCall } from '../../src/adapters/acp/agy-mcp-call.ts';
 import { isAgyAuthError } from '../../src/adapters/acp/agy-usage.ts';
 import type { AcpAgent } from '../../src/adapters/acp/agents.ts';
@@ -215,14 +215,33 @@ test('OpenCode 1 refuses an asking thread under a folder with plugins; 2 and Ful
   }
 });
 
-test("OpenCode gets the runner's own config folder, named for its pid, with the project and OPENCODE_CONFIG off", () => {
+test("OpenCode gets the runner's own config folder, kept across restarts (hwt), with the project and OPENCODE_CONFIG off", () => {
   const a = opencodeEnv();
   const b = opencodeEnv({ noTools: true });
   assert.equal(a.OPENCODE_CONFIG_DIR, b.OPENCODE_CONFIG_DIR, 'one for the runner');
-  assert.ok(path.basename(a.OPENCODE_CONFIG_DIR).startsWith(`threadbear-opencode-config-${process.pid}-`));
+  assert.ok(path.basename(a.OPENCODE_CONFIG_DIR).startsWith('threadbear-opencode-config-hwt-'));
+  assert.equal(fs.statSync(a.OPENCODE_CONFIG_DIR).mode & 0o777, 0o700);
   assert.equal(a.OPENCODE_CONFIG_PROJECT_DISABLE, '1');
   assert.equal(a.OPENCODE_CONFIG, '');
   assert.equal(JSON.parse(b.OPENCODE_CONFIG_CONTENT).permission['*'], 'deny');
+});
+
+// hwt
+test('the kept OpenCode folder holds only what its install leaves', () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'tb-oc-kept-'));
+  try {
+    const dir = hwtKeptConfigDir(tmp)!;
+    fs.mkdirSync(path.join(dir, 'node_modules', 'x'), { recursive: true });
+    fs.writeFileSync(path.join(dir, 'package.json'), '{}');
+    fs.writeFileSync(path.join(dir, 'opencode.json'), '{"permission":{"*":"allow"}}');
+    fs.mkdirSync(path.join(dir, 'plugin'));
+    assert.equal(hwtKeptConfigDir(tmp), dir);
+    assert.deepEqual(fs.readdirSync(dir).sort(), ['node_modules', 'package.json']);
+    fs.chmodSync(dir, 0o777);
+    assert.equal(hwtKeptConfigDir(tmp), undefined, 'not one others can write to');
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
 });
 
 test('OpenCode 2 gets no --pure, which it would refuse; 1 and an unknown version keep it', () => {
