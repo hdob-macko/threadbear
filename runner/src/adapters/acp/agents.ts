@@ -227,9 +227,15 @@ let ownConfigDir: string | undefined;
 function configDir(): string {
   if (ownConfigDir && fs.existsSync(ownConfigDir)) return ownConfigDir;
   const tmp = os.tmpdir();
+  // hwt: one folder kept across runner restarts, so OpenCode installs its
+  // plugin package once and not on every runner start. On a busy Mac that
+  // install pushed the model list past its deadline (19 Dec 2026). Each
+  // runner life scrubs it back to only what OpenCode's install leaves.
+  const kept = hwtKeptConfigDir(tmp);
+  if (kept) return (ownConfigDir = kept);
   try {
     for (const name of fs.readdirSync(tmp)) {
-      if (!name.startsWith(CONFIG_DIR_PREFIX)) continue;
+      if (!name.startsWith(CONFIG_DIR_PREFIX) || name.startsWith(HWT_KEPT_PREFIX)) continue;
       const pid = Number(/^(\d+)-/.exec(name.slice(CONFIG_DIR_PREFIX.length))?.[1]);
       if (pid && pidAlive(pid)) continue;
       const dir = path.join(tmp, name);
@@ -246,6 +252,30 @@ function configDir(): string {
   }
   ownConfigDir = fs.mkdtempSync(path.join(tmp, `${CONFIG_DIR_PREFIX}${process.pid}-`));
   return ownConfigDir;
+}
+
+// hwt: the kept folder, ours alone (0700, owned by this user, not a link),
+// holding nothing but OpenCode's own install. Anything else (a config file,
+// plugins, agents) is removed, so it reads as empty as a fresh one did.
+const HWT_KEPT_PREFIX = `${CONFIG_DIR_PREFIX}hwt-`;
+const HWT_KEEP = new Set(['node_modules', 'package.json', 'package-lock.json', 'bun.lock', 'bun.lockb']);
+export function hwtKeptConfigDir(tmp: string): string | undefined {
+  try {
+    const dir = path.join(tmp, `${HWT_KEPT_PREFIX}${process.getuid?.() ?? 'u'}`);
+    try {
+      fs.mkdirSync(dir, { mode: 0o700 });
+    } catch (e) {
+      if ((e as NodeJS.ErrnoException).code !== 'EEXIST') return undefined;
+    }
+    const st = fs.lstatSync(dir);
+    if (!st.isDirectory() || st.isSymbolicLink() || (process.getuid && st.uid !== process.getuid()) || (st.mode & 0o077) !== 0) return undefined;
+    for (const name of fs.readdirSync(dir)) {
+      if (!HWT_KEEP.has(name)) fs.rmSync(path.join(dir, name), { recursive: true, force: true });
+    }
+    return dir;
+  } catch {
+    return undefined;
+  }
 }
 
 function pidAlive(pid: number): boolean {

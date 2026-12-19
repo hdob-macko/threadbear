@@ -400,7 +400,8 @@ export class RewindRefusedError extends Error {
 export type UseResetOutcome = 'reset' | 'nothingToReset' | 'noCredit' | 'alreadyRedeemed';
 export type UseResetResult = { outcome: UseResetOutcome; limits?: Extract<AdapterOutput, { kind: 'limits' }> };
 
-export const MODEL_LIST_TIMEOUT_MS = 25_000;
+// hwt: above the ACP models deadline (45 s), so that one answers first.
+export const MODEL_LIST_TIMEOUT_MS = 50_000;
 // After a model list that couldn't be read, how long before it's tried
 // again (Runner.rescanAccounts).
 export const MODEL_LIST_RETRY_MS = 5 * 60_000;
