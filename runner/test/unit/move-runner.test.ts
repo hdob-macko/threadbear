@@ -206,8 +206,17 @@ test('the plan says why a thread has nowhere to go, and finds its repo by origin
   const t = machine([{ id: 'claude-1', provider: 'claude', title: 'T', configDir: tmpDir() }]);
   const base = { title: 'x', home: '/Users/alex', accountId: 'a', permissionMode: 'full', worktree: false, schedules: 0 };
   const plan = (info: Record<string, unknown>, extra: Partial<MoveRow> = {}) => t.runner.planMove(row('t', { info: { ...base, ...info } as never, ...extra }));
+  // No default folder of its own to fall back to.
+  const was = t.runner.cfg.defaults.cwd;
+  t.runner.cfg.defaults.cwd = '';
   assert.deepEqual(await plan({ cwd: '/Users/alex/nowhere-at-all', provider: 'claude' }), { problem: "There's no folder " + path.join(process.env.HOME!, 'nowhere-at-all') + ' on T1. Pick one to move it into.' });
   assert.deepEqual(await plan({ cwd: '/x', provider: 'codex' }), { problem: 'T1 has no Codex login.' });
+  // With a default folder of its own, T takes it there rather than asking.
+  const dflt = tmpDir('tb-move-default-');
+  t.runner.cfg.defaults.cwd = dflt;
+  assert.deepEqual(await plan({ cwd: '/Users/alex/nowhere-at-all', provider: 'claude' }), { cwd: dflt, accountId: 'claude-1', within: dflt, leftBehind: [] });
+  assert.deepEqual(await plan({ cwd: '/srv/elsewhere', provider: 'claude' }), { cwd: dflt, accountId: 'claude-1', within: dflt, leftBehind: [] });
+  t.runner.cfg.defaults.cwd = was;
   assert.deepEqual(await plan({ cwd: '/x', provider: 'claude' }, { accountId: 'nope' }), { problem: 'T1 has no login nope.' });
 
   // A repo T has a thread in, under a different path from S's.
@@ -450,6 +459,7 @@ test("the thread's folder in a repo found here can't lead out of it through a li
 
 test("a folder that's no repo goes only to the same place under this home", async () => {
   const t = tMachine();
+  t.runner.cfg.defaults.cwd = '';
   const home = realpath(process.env.HOME!);
   const ask = (cwd: string, home = '/Users/alex') => t.runner.planMove(row('t', { info: { ...BASE, home, cwd } as never }));
   assert.ok('problem' in (await ask('/etc')), 'outside its home');
@@ -504,6 +514,7 @@ test("a repo directly in this home doesn't make the home a place to clone to", a
 
 test('the home itself, a hidden folder or ~/Library is never a folder picked on the old runner\'s word', async () => {
   const t = tMachine();
+  t.runner.cfg.defaults.cwd = '';
   const home = realpath(process.env.HOME!);
   const ask = (cwd: string, extra: Record<string, unknown> = {}) => t.runner.planMove(row('t', { info: { ...BASE, cwd, ...extra } as never }));
   fs.mkdirSync(path.join(home, '.ssh'), { recursive: true });

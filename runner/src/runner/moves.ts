@@ -1086,6 +1086,15 @@ export const movesPart = {
       return { cwd, accountId: account.id, within: repo, leftBehind };
     }
     const cwd = swapHome(info.cwd, info.home);
+    // A plain folder this runner has no match for goes to its own default
+    // folder (this runner's setting, not the old runner's word), so a move
+    // from a cloud box's scratch folder doesn't stop to ask (hwt, 19 Dec 2026).
+    const fallback = this.cfg.defaults.cwd;
+    if ((!cwd || !isDirectory(cwd)) && fallback && isDirectory(fallback)) {
+      // No leftBehind line here: one would open the move window, which is
+      // what this is for skipping. placeMove tells the thread instead.
+      return { cwd: fallback, accountId: account.id, within: fallback, leftBehind };
+    }
     if (!cwd) return { problem: `${here} has no place for ${info.cwd}, as it isn't in the home folder there. Pick a folder to move it into.` };
     if (!isDirectory(cwd)) return { problem: `There's no folder ${cwd} on ${here}. Pick one to move it into.` };
     if (!inside(cwd, home)) return { problem: `${cwd} on ${here} leads out of the home folder, so the thread can't go there. Pick a folder to move it into.` };
@@ -1116,6 +1125,11 @@ export const movesPart = {
     await this.discardMove(row);
     fs.mkdirSync(stage, { recursive: true, mode: 0o700 });
     const placed: Placed = { cwd: plan.cwd, transcript: [], leftBehind: [...plan.leftBehind], fromName: this.moveRunnerName(row.from) };
+    // Landed in this runner's default folder for want of its own (planMove).
+    const cameFrom = moveInfoFrom(row.info);
+    if (!row.cwd && cameFrom && !cameFrom.origin && plan.cwd === this.cfg.defaults.cwd && swapHome(cameFrom.cwd, cameFrom.home) !== plan.cwd) {
+      placed.leftBehind.push(`Its folder ${cameFrom.cwd} isn't on this machine, so it runs in the default folder, ${plan.cwd}. Move it with move_thread if the work belongs in another folder.`);
+    }
     // Whole or not at all: a write cut short would lose the only record of
     // what to undo (Codex's review, 23 Nov 2026).
     const save = () => atomicWriteFileSync(path.join(stage, 'placed.json'), JSON.stringify(placed));

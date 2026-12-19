@@ -2035,7 +2035,9 @@ to where), a small window shows the folder and login with why; change
 either and press Return to check again (pressing **Move** after a change
 checks it too, and shows what it found), then press **Move**. The machine it
 goes to picks the folder: its own copy of the repo, a new clone beside one
-of its repos, or the same folder in its home, never anywhere else, and
+of its repos, or the same folder in its home (or, when a plain folder
+that's no repo isn't there, that machine's own default folder, and the
+thread is told so), never anywhere else, and
 never its home itself, a hidden folder or one tools load from, such as
 `~/Library` or a `node_modules`, unless you type it in. A machine whose
 Threadbear is from before moves were checked this way says so and takes no
