@@ -4,7 +4,8 @@
 // rows, and asks that runner to act on it with a `commands` row, as the
 // phone does. The Mac app talks only to its own runner; runners never talk
 // to each other. All owner only (runnerAccess.ts ACCESS): a runner key
-// can't read another runner's threads or queue work for it.
+// can't read another runner's threads or queue work for it, except
+// runnerSend when this deployment set HWT_TAILNET_TRUST=send (hwt).
 //
 // Read rules (docs/convex-backend.md, "Read rules"): the live tail is a few rows, older pages
 // are read once and kept on the runner, a thread's row is one document, and
@@ -15,7 +16,7 @@ import { internalMutation, mutation, query, type MutationCtx, type QueryCtx } fr
 import type { DataModel, Doc, Id } from './_generated/dataModel';
 import { internal } from './_generated/api';
 import { checkRunnerId, forbidden, isSeq, MAX_SEQ, ownerFenced, pageLimit, runnerAuth, sha256, withoutCredentials } from './lib';
-import { docBytes, isThreadId, mayTouch, ownThreadOnly } from './runnerAccess';
+import { docBytes, isThreadId, mayTailnetSend, mayTouch, ownThreadOnly, tailnetSendLimits } from './runnerAccess';
 import { queued, request as requestMachine } from './machines';
 import { requestStateFrom } from './requestStates';
 import { steppingFor } from './stepping';
@@ -583,6 +584,43 @@ export const queueCommand = mutation({
     // them; sync:finishCommand deletes them once it has (as a phone's photos).
     for (const image of images) await ctx.db.insert('commandFiles', { storageId: image.storageId, commandId });
     return commandId;
+  },
+});
+
+// hwt: a runner key sends one agent message to a thread it cannot list.
+// Off unless HWT_TAILNET_TRUST=send. No reads of that thread's messages,
+// no new keys, no phone tokens. The receiving runner already treats
+// by:agent plus from:mac as another agent's words, not the owner's.
+export const runnerSend = mutation({
+  args: {
+    key: v.string(),
+    threadId: v.string(),
+    text: v.string(),
+    ceiling: v.optional(v.string()),
+    outside: v.optional(v.string()),
+  },
+  returns: v.id('commands'),
+  handler: async (ctx, { key, threadId, text, ceiling, outside }) => {
+    const caller = await runnerAuth(ctx, key, 'runnerSend');
+    if (!mayTailnetSend(caller, process.env.HWT_TAILNET_TRUST)) throw forbidden("message another machine's thread");
+    if (!isThreadId(threadId)) throw new ConvexError({ kind: 'badArgs', message: 'threadId must be a thread id' });
+    const t = await ctx.db.query('threads').withIndex('by_threadId', (q) => q.eq('threadId', threadId)).unique();
+    if (!t?.runnerId) throw new ConvexError({ kind: 'notFound', message: 'no such thread' });
+    if (!caller.owner && t.runnerId === caller.runnerId) throw forbidden('message its own thread this way');
+    const runner = await ctx.db.query('runners').withIndex('by_runnerId', (q) => q.eq('runnerId', t.runnerId)).unique();
+    if (!runner) throw new ConvexError({ kind: 'notFound', message: 'no such runner' });
+    // The backend sets the reach, never the sender (tailnetSendLimits).
+    const limits = tailnetSendLimits(caller, ceiling, outside);
+    const checked = commandArgs('send', { text, by: 'agent', ...limits });
+    if (docBytes(checked) > ARGS_MAX_BYTES) throw new ConvexError({ kind: 'badArgs', message: 'too long' });
+    return await queued(ctx, {
+      runnerId: t.runnerId,
+      threadId,
+      kind: 'send',
+      // Only the owner's commands say they came from the main Mac.
+      args: { ...checked, ...(caller.owner ? { from: 'mac' } : {}) },
+      createdAt: Date.now(),
+    });
   },
 });
 

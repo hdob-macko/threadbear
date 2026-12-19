@@ -1248,3 +1248,7 @@ it ran `tb land` next.
 - Showing the branch in the app beyond the summary field.
 - Projects (docs/archive/projects-design.md): when patches load from project
   folders, `worktree` still only counts from the thread's own folder chain.
+
+## hwt: worktrees by default (fork only)
+
+A code repo (a build manifest at its top, main checked out) that hasn't opted in still gets worktrees, by runner.json `hwtWorktreeDefault`: `"busy"` (default) gives a new thread one only when another open thread on this runner is working in the same main checkout (running, or active in the last 2 hours); `"always"` gives every new thread one; `"off"` is upstream's patches-only behaviour. `hwtWorktreeExclude` lists folders to leave out. The made-up patch (`hwt-default`) has no setup, check or teardown and keeps `node_modules`, `target`, `.build` and `.venv` in reusable `<repo>-threads/slot-N` folders. A repo's own patch always wins. See runner/src/hwt/worktree-default.ts.

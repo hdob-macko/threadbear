@@ -143,6 +143,9 @@ export type RemoteControl = {
   // reply (far-reports.ts addMessaged), as that runner's key can't message
   // back. Answers an undo for a send that fails; undefined if not watched.
   watchReply?: (p: { threadId: string; runnerId: string; runnerName: string; starter: string; by: PermissionMode; outside?: string }) => Promise<(() => void) | undefined>;
+  // hwt: send to a full thread id this runner cannot list. The backend
+  // allows it only when HWT_TAILNET_TRUST=send.
+  trustSend?: (p: { threadId: string; text: string; ceiling?: PermissionMode; outside?: string; senderThreadId: string }) => Promise<{ queued?: boolean }>;
 };
 
 export type ScheduleControl = Async<Scheduler, 'create' | 'list' | 'find' | 'update' | 'delete'>;
@@ -2991,6 +2994,10 @@ export function buildThreadbearTools(
           const starter = await firstMessage().then(starterIn, () => undefined);
           if (starter?.startsWith(asked))
             throw new Error(`Not sent: thread ${starter} started this one from another Mac, which this runner can't message. The reply you end this turn with goes back to it, so put your report in your reply.`);
+          // hwt: a full id this key cannot list. Tailnet trust sends it as
+          // an agent's message if the backend allows; otherwise the refusal
+          // is said as itself, not as a missing id.
+          if (opts.remote?.()?.trustSend && asked.length >= 36) return { id: asked, unlisted: true as const };
           // hwt: a whole id it can't see may be on another machine this key can't reach.
           if (asked.length >= 36) throw new Error(`No thread with id ${asked} here. If it's on another machine, this runner may not be able to reach it: when that thread messaged this one, the main Mac passes the reply you end this turn with back to it, so put your answer in your reply.`);
           throw e;
@@ -3015,13 +3022,22 @@ export function buildThreadbearTools(
         // sent, as the message would go at the access it had. A raise keeps
         // the ceiling worked out above.
         await sameCaller(sender);
+        if ('unlisted' in hit && hit.unlisted) {
+          const send = opts.remote?.()?.trustSend;
+          if (!send) throw new Error(`No thread with id ${id}. list_threads shows them.`);
+          const r = await send({ threadId: id, text: head + text, ceiling, ...(mark ? { outside: mark } : {}), senderThreadId: selfId });
+          return r?.queued
+            ? `Queued for ${id.slice(0, 8)} on another machine, which hasn't picked it up yet. It gets it when it next checks in.`
+            : `Sent to ${id.slice(0, 8)} on another machine.`;
+        }
         const remote = opts.remote?.();
-        if (hit.other && remote) {
+        const far = 'other' in hit ? hit.other : undefined;
+        if (far && remote) {
           // hwt: its reply comes back here by itself, at no more than this
           // thread has now, since that runner may not be able to message back.
           let undo: (() => void) | undefined;
           try {
-            undo = await remote.watchReply?.({ threadId: id, runnerId: hit.other.t.runnerId, runnerName: hit.other.runner, starter: selfId, by: sender?.mode ?? 'full', ...(mark ? { outside: mark } : {}) });
+            undo = await remote.watchReply?.({ threadId: id, runnerId: far.t.runnerId, runnerName: far.runner, starter: selfId, by: sender?.mode ?? 'full', ...(mark ? { outside: mark } : {}) });
           } catch {
             undo = undefined;
           }
@@ -3037,8 +3053,8 @@ export function buildThreadbearTools(
             undo?.();
             throw e;
           }
-          if (r?.queued) return `Queued for ${id.slice(0, 8)} "${hit.other.t.title}" on ${hit.other.runner}, which hasn't picked it up yet (it may be busy restarting or asleep). It gets it when it next checks in.`;
-          return `Sent to ${id.slice(0, 8)} "${hit.other.t.title}" on ${hit.other.runner}.`;
+          if (r?.queued) return `Queued for ${id.slice(0, 8)} "${far.t.title}" on ${far.runner}, which hasn't picked it up yet (it may be busy restarting or asleep). It gets it when it next checks in.`;
+          return `Sent to ${id.slice(0, 8)} "${far.t.title}" on ${far.runner}.`;
         }
         const sent = (await control.send(id, head + text, [], { ceiling, sender: { threadId: selfId, mode: sender?.mode ?? 'full' }, ...(mark ? { outside: mark } : {}) })) as { turnId: string; held?: boolean };
         // A report to the thread that started this one, kept until its

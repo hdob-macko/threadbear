@@ -139,6 +139,13 @@ schedule on it, and mint phone tokens. Now there are two kinds of key, and
   own threads), a heartbeat refused (a key for another runner id) is one
   warning, and pairing a phone or a
   schedule on another runner fail with the backend's words.
+- **Tailnet trust (hwt).** On a deployment that set `HWT_TAILNET_TRUST=send`,
+  a runner key may call `relay:runnerSend` to queue one agent message to a
+  thread id it cannot list. The backend, not the sender, sets its reach: no
+  more than Ask, and always held back as outside content, so the receiving
+  agent asks before it sends or posts. It still cannot read that thread, add
+  a machine, or mint a phone token. Off, the call is refused like any other
+  owner-only action. The owner key does not need the flag.
 - **Thread ids.** A runner key reaches only thread ids whose row is its
   runner's. For an id with no row its messages and pictures are dropped
   (its reads are empty), since they'd show in whatever thread the owner
@@ -503,6 +510,7 @@ anyone's); "any runner" is any good key. Anything not sorted is owner only.
 | `remoteMessages` | owner only | the same, a page at a time |
 | `remoteThread` | owner only | another runner's thread row, its open approval and card |
 | `queueCommand` | owner only | work for another runner: a thread's command goes to the runner the backend says has it |
+| `runnerSend` | its own | hwt: one agent message to a thread this runner cannot list, only when the deployment set `HWT_TAILNET_TRUST=send`; refused otherwise. No message reads, no new keys, no phone tokens |
 | `commandState` | owner only | |
 | `pictureUploadUrl` | owner only | a one-use `/relay/upload` URL for a picture going to another runner's thread, recorded in `relayUploads` |
 | `discardPictures` | owner only | deletes pictures uploaded through `pictureUploadUrl` for a command that wasn't queued, only ones nothing names |

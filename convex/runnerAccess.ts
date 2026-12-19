@@ -284,6 +284,9 @@ export const ACCESS: Record<string, Access> = {
   remoteMessages: 'owner',
   remoteThread: 'owner',
   queueCommand: 'owner',
+  // hwt: a runner key messages another machine's thread by id. The function
+  // still refuses unless this deployment set HWT_TAILNET_TRUST=send.
+  runnerSend: 'own',
   commandState: 'owner',
   // Pictures for another runner's thread (API 63): an upload URL, and
   // deleting ones uploaded for a command that wasn't queued.
@@ -649,6 +652,25 @@ export function mayCall(c: Caller, fn: string): boolean {
   if (c.owner) return true;
   if (c.box && !BOX_CALLS.has(fn)) return false;
   return ACCESS[fn] === 'own' || ACCESS[fn] === 'shared';
+}
+
+// hwt: messaging a thread this runner doesn't have. Off unless the deployment
+// opts in. Never a box, and never a way to mint keys or read another
+// machine's messages. The owner key can already queue a send.
+export function mayTailnetSend(c: Caller, trust: string | undefined): boolean {
+  if (c.box) return false;
+  if (c.owner) return true;
+  return trust === 'send' && c.runnerId.length > 0;
+}
+
+// hwt: how far a runner key's message may reach. The backend decides, not the
+// sender: no more than Ask (plan stays plan), and always held back as outside
+// content, so the receiving thread's agent asks before it sends or posts. A
+// key that left the ceiling off would otherwise reach at full access
+// (runner/ceiling.ts: none means unrestricted).
+export function tailnetSendLimits(c: Caller, ceiling: string | undefined, outside: string | undefined): { ceiling?: string; outside?: string } {
+  if (c.owner) return { ...(ceiling !== undefined ? { ceiling } : {}), ...(outside ? { outside: outside.slice(0, 40) } : {}) };
+  return { ceiling: ceiling === 'plan' ? 'plan' : 'ask', outside: (outside || 'other-runner').slice(0, 40) };
 }
 
 // What a runner key gets back from something that isn't its own. The kind

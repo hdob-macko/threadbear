@@ -484,6 +484,28 @@ async function main(): Promise<void> {
       },
       // hwt: replies from a thread an agent here messaged (far-reports.ts addMessaged).
       watchReply: async (p) => (farReportsRef ? farReportsRef.addMessaged(p) : undefined),
+      // hwt: a thread id this runner's key cannot list. The backend refuses
+      // unless HWT_TAILNET_TRUST=send. The words arrive as an agent's, not the owner's.
+      trustSend: async ({ threadId, text, ceiling, outside, senderThreadId }) => {
+        const src = sync.relaySource();
+        if (!src) throw new Error('Sync is off, so this machine cannot message a thread it does not have.');
+        const name = cfg.sync.name ?? 'this machine';
+        const lead = `[Sent by the agent in the thread ${senderThreadId} on ${name}]\n\n`;
+        try {
+          await src.post('mutation', 'relay:runnerSend', {
+            key: src.key,
+            threadId,
+            text: lead + text,
+            ...(ceiling ? { ceiling } : {}),
+            ...(outside ? { outside } : {}),
+          });
+        } catch (e) {
+          const data = (e as { data?: { message?: unknown } } | null)?.data;
+          const msg = typeof data?.message === 'string' ? data.message : e instanceof Error ? e.message : String(e);
+          throw new Error(msg);
+        }
+        return { queued: true };
+      },
     };
   };
   const gatewayHealth = async () => {
