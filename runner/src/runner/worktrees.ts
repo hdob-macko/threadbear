@@ -23,6 +23,7 @@ import { automaticTrust, findWorktreePatch, isInside, readWorktreePatch, runComm
 import { repoTop } from '../module-scan.ts';
 import { trustBoundEnv } from '../script-trust.ts';
 import { plainShell } from '../system-tools.ts';
+import { defaultWorktreePatch, mayWantDefault } from '../hwt/worktree-default.ts'; // hwt
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -36,7 +37,7 @@ export const worktreesPart = {
   // one patch file in its own folder chain to read.
   mayWantWorktree(this: Runner, cwd: string): boolean {
     try {
-      return worktreePatchFiles(cwd, this.panelsRoot).length > 0;
+      return worktreePatchFiles(cwd, this.panelsRoot).length > 0 || mayWantDefault(this.cfg.home, cwd); // hwt: or by default (hwt/worktree-default.ts)
     } catch {
       return false;
     }
@@ -130,6 +131,15 @@ export const worktreesPart = {
     } catch (e) {
       this.log.warn('could not read patches for a worktree', { threadId: rec.id, error: String(e) });
       return;
+    }
+    // hwt: no patch of the repo's own: a worktree by default when asked for (hwt/worktree-default.ts).
+    if (!patch && !rt.deleted) {
+      const others = [...this.threads.values()].map((s) => s.rec);
+      const made = defaultWorktreePatch(this.cfg.home, rec.cwd, rec.id, others, this.clock.now());
+      if (made) {
+        patch = made.patch;
+        this.emit(st, { type: 'system.note', text: made.why }, turnId);
+      }
     }
     if (!patch || rt.deleted) return;
     const asked = rec.cwd;
