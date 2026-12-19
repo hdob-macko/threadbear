@@ -2091,8 +2091,8 @@ export function buildThreadbearTools(
   // A description belongs to each answer. Validate both tool forms before
   // the once-per-turn nudges so retrying an incomplete card never accepts it.
   const answerOptions = z.array(z.object({
-    label: z.string().trim().min(1).describe('Answer in 1 to 4 words.'),
-    does: z.string({ error: ANSWER_DESCRIPTION_REQUIRED }).trim().min(1, ANSWER_DESCRIPTION_REQUIRED).describe('What picking it does, up to 90 characters.'),
+    label: z.string().trim().min(1).describe('The action itself, named in full so it makes sense on its own, up to about 8 words: what it does, to what, for whom ("Send booking note to Nicole and Sofia", not "Send it now" or "Yes").'),
+    does: z.string({ error: ANSWER_DESCRIPTION_REQUIRED }).trim().min(1, ANSWER_DESCRIPTION_REQUIRED).describe('Why pick it: the reason for it or what it leads to, up to 90 characters. Don\'t repeat the label.'),
   }, { error: ANSWER_DESCRIPTION_REQUIRED })).max(6).optional().describe('Give 2 to 4 options per decision, even yes/no or with a link.');
 
   // end_turn with one reply (docs/protocol/needs-you.md, "One reply"): the card and
@@ -3327,7 +3327,7 @@ const SHOT_MAX_SIDE = 16384;
 // reviewPage experiment); on 21 Nov he went back to the window, with the
 // words under the picture. In the tool's answer, not its description, so it
 // costs nothing until used.
-const REVIEW_NOTE = " The user reads each option's note under its pictures in the review window, so don't list or describe the options again in your reply. For up to six choices, put each pickable option on the end_turn ask alongside the review link, with a short label and what picking it does. Leave out references.";
+const REVIEW_NOTE = " The user reads each option's note under its pictures in the review window, so don't list or describe the options again in your reply. For up to six choices, put each pickable option on the end_turn ask alongside the review link, with a label naming that option's action in full and why you'd pick it. Leave out references.";
 
 // A line for show_options' answer naming the shots over SHOT_MAX_SIDE.
 function oversizeShotsNote(review: { options: { id: string; image: ImageRef; shots?: { image: ImageRef }[] }[] }): string {
