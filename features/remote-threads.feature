@@ -235,6 +235,20 @@ Feature: Other runners' threads
     Then no move has started
     And the box isn't locked
 
+  # The likely way Harry got "That thread isn't moving." (19 Dec): the look
+  # ended in the sheet while the menu was still up, offering Cancel Move.
+  @sidebar.move @remote-threads
+  Scenario: Cancel Move in a menu left open after the sheet came up asks nothing
+    Given the runner is slow to say where a thread would go
+    When I open the thread "Tidy the media drive"
+    And I pick "Move to laptop" from the box's machine menu
+    Then the box is locked, saying "Moving to laptop…"
+    When the runner says where it would go
+    Then the move sheet says "Move “Tidy the media drive” to laptop"
+    When I click Cancel Move in the box's machine menu opened before that
+    Then nothing asked the runner to cancel a move
+    And the box isn't locked
+
   @sidebar.move @remote-threads
   Scenario: The sheet opens when something won't come with it
     When I ask to move the thread "Morning brief" to "mac-mini"

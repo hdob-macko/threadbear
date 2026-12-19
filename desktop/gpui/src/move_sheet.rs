@@ -29,6 +29,7 @@ use serde_json::Value;
 use std::sync::Arc;
 use threadbear_client::runner::Client;
 use threadbear_core::remote::{MovePreview, RunnerInfo};
+use threadbear_core::starting_moves::Cancel;
 
 /// `AppModel.MoveRequest`: which thread, to which runner.
 #[derive(Clone)]
@@ -228,7 +229,7 @@ impl Threadbear {
                             let move_id =
                                 v.get("moveId").and_then(|m| m.as_str()).map(str::to_owned);
                             if move_id.is_some() {
-                                this.cancel_on_runner(thread_id.clone(), move_id, cx);
+                                this.cancel_on_runner(thread_id.clone(), move_id, true, cx);
                             }
                             false
                         }
@@ -302,26 +303,30 @@ impl Threadbear {
     /// The banner says so until the runner answers, as the click came from
     /// a menu, and a second Cancel meanwhile does nothing (`whileBusy(note:)`).
     pub(crate) fn cancel_move(&mut self, thread_id: String, cx: &mut Context<Self>) {
-        // Still being worked out (the look, or threads.move on its way): the
-        // runner has no move to cancel yet, so the app drops the pick, and
-        // send_move cancels it on the runner if one starts after all.
-        if self.starting_moves.cancel_pending(&thread_id) {
-            self.put_move_back(&thread_id, None);
-            cx.notify();
-            return;
+        let row = self.threads.get(&thread_id).and_then(|t| t.moving.clone());
+        match self.starting_moves.cancel(&thread_id, row.as_ref()) {
+            // Still being worked out (the look, or threads.move on its way):
+            // the runner has no move to cancel yet, so the app drops the
+            // pick, and send_move cancels it on the runner if one starts
+            // after all. Or over since the menu was opened: nothing to ask.
+            Cancel::Dropped | Cancel::Nothing => {
+                self.put_move_back(&thread_id, None);
+                cx.notify();
+            }
+            // Started: the runner speaks for it from here.
+            Cancel::OnRunner(move_id) => self.cancel_on_runner(thread_id, move_id, false, cx),
         }
-        // Started: the runner speaks for it from here.
-        self.starting_moves.forget(&thread_id);
-        self.cancel_on_runner(thread_id, None, cx);
     }
 
     /// `threads.moveCancel`, with "Cancelling the move…" in the banner until
     /// it answers.
-    /// `move_id`: only that move (one cancelled before its answer came).
+    /// `move_id`: only that move. `late`: it was cancelled before its answer
+    /// came, so a refusal means it's already over and isn't shown.
     fn cancel_on_runner(
         &mut self,
         thread_id: String,
         move_id: Option<String>,
+        late: bool,
         cx: &mut Context<Self>,
     ) {
         let key = format!("moveThread/{thread_id}");
@@ -330,7 +335,6 @@ impl Threadbear {
         }
         let client = self.client.clone();
         cx.spawn(async move |this, cx| {
-            let named = move_id.is_some();
             let mut params = json!({ "threadId": thread_id });
             if let Some(move_id) = move_id {
                 params["moveId"] = json!(move_id);
@@ -338,9 +342,9 @@ impl Threadbear {
             let res = call(client, "threads.moveCancel", params).await;
             this.update(cx, |this, cx| {
                 this.end_note(&key, cx);
-                // A named move refused is one already over (it failed, or
-                // ended, before the late cancel came): nothing to say.
-                if let (Err(e), false) = (res, named) {
+                // A late one refused is a move already over (it failed, or
+                // ended, before the cancel came): nothing to say.
+                if let (Err(e), false) = (res, late) {
                     this.show_error(e.message, cx);
                 }
                 cx.notify();

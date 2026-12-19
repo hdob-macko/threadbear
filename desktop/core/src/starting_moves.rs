@@ -80,7 +80,40 @@ pub fn is_guess(moving: &Value) -> bool {
     move_id(moving) == Some("")
 }
 
+/// What Cancel Move has to do (`StartingMoves::cancel`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Cancel {
+    /// The pick hadn't started: the app dropped it, and no runner is asked.
+    Dropped,
+    /// Ask the runner, naming the move when its id is known.
+    OnRunner(Option<String>),
+    /// Nothing is moving: the click came from a menu opened before the move
+    /// ended or the sheet came up instead.
+    Nothing,
+}
+
 impl StartingMoves {
+    /// Cancel Move on a thread whose row shows `row` now. The menu may have
+    /// been opened a while ago: the look at another runner can end in the
+    /// sheet with the menu still up, and a click on it then asked the runner
+    /// to cancel a move nobody had ("That thread isn't moving.", 19 Dec 2026).
+    pub fn cancel(&mut self, thread_id: &str, row: Option<&Value>) -> Cancel {
+        if self.cancel_pending(thread_id) {
+            return Cancel::Dropped;
+        }
+        if let Some(Guess {
+            phase: MovePhase::Started { move_id, .. },
+            ..
+        }) = self.by_thread.remove(thread_id)
+        {
+            return Cancel::OnRunner(move_id);
+        }
+        match row {
+            Some(m) if !ended(m) && !is_guess(m) => Cancel::OnRunner(move_id(m).map(str::to_owned)),
+            _ => Cancel::Nothing,
+        }
+    }
+
     /// Mike picked a machine: the row says it's going to `to_name`. The
     /// token names this pick for the calls it makes.
     pub fn start(&mut self, thread_id: &str, to: &str, to_name: &str) -> (Value, u64) {
@@ -412,6 +445,45 @@ mod tests {
             !s.cancel_pending("t1"),
             "started: the runner's move is the one to cancel"
         );
+    }
+
+    #[test]
+    fn cancel_from_a_menu_left_open_past_the_look_asks_nobody() {
+        let mut s = StartingMoves::default();
+        let (guess, _) = s.start("t1", "r-m5", "M5");
+        // The look ended in the sheet, so the guess went; the menu is still up.
+        s.forget("t1");
+        assert_eq!(s.cancel("t1", None), Cancel::Nothing);
+        assert_eq!(s.cancel("t1", Some(&guess)), Cancel::Nothing);
+        let failed = json!({ "moveId": "m1", "state": "failed" });
+        assert_eq!(s.cancel("t1", Some(&failed)), Cancel::Nothing);
+    }
+
+    #[test]
+    fn cancel_names_the_move_it_means() {
+        let mut s = StartingMoves::default();
+        // The runner's own word on the row.
+        let going = json!({ "moveId": "m1", "state": "ready" });
+        assert_eq!(
+            s.cancel("t1", Some(&going)),
+            Cancel::OnRunner(Some("m1".into()))
+        );
+        // Still looking: the app's to drop, and the pick hears of it.
+        let (guess, tok) = s.start("t1", "r-m5", "M5");
+        assert_eq!(s.cancel("t1", Some(&guess)), Cancel::Dropped);
+        assert!(s.take_cancelled(tok));
+        // Started, the runner not having shown it yet.
+        let (guess, tok) = s.start("t1", "r-m5", "M5");
+        s.started("t1", tok, Some("m2"), 1_000);
+        assert_eq!(
+            s.cancel("t1", Some(&guess)),
+            Cancel::OnRunner(Some("m2".into()))
+        );
+        assert!(!s.is_starting("t1"));
+        // An older runner, which gave no id.
+        let (guess, tok) = s.start("t1", "r-m5", "M5");
+        s.started("t1", tok, None, 1_000);
+        assert_eq!(s.cancel("t1", Some(&guess)), Cancel::OnRunner(None));
     }
 
     #[test]
