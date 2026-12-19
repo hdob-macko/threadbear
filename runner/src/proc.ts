@@ -884,9 +884,11 @@ function linuxStart(pid: number): string | undefined {
   }
 }
 
-export function psTable(): Promise<{ pid: number; ppid: number; pgid: number }[]> {
+// `timeoutMs`: how long its ps may run before it is stopped (a caller that gives up on it
+// would otherwise leave it running, and a Mac it is slow on is a busy one).
+export function psTable(timeoutMs?: number): Promise<{ pid: number; ppid: number; pgid: number }[]> {
   return new Promise((resolve, reject) => {
-    execFile('/bin/ps', ['-axo', 'pid=,ppid=,pgid='], { encoding: 'utf8', maxBuffer: 16 * 1024 * 1024 }, (err, stdout) => {
+    execFile('/bin/ps', ['-axo', 'pid=,ppid=,pgid='], { encoding: 'utf8', maxBuffer: 16 * 1024 * 1024, timeout: timeoutMs }, (err, stdout) => {
       if (err) return reject(err);
       const rows: { pid: number; ppid: number; pgid: number }[] = [];
       for (const line of stdout.split('\n')) {

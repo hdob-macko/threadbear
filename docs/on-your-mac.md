@@ -552,7 +552,8 @@ same checks as waiting for a thread. The first match stops the remaining checks.
   eww` and `/bin/ps -ww`, to leave the arguments out, or
   `/proc/<pid>/environ` on Linux), for another runner's thread, and reads
   its own parents' the same way once as it starts (again, up to three
-  times, when a `ps` is held up on a busy Mac). It looks only for
+  times of ten seconds each, stopping the `ps` that is held up, on a busy
+  Mac). It looks only for
   `THREADBEAR_THREAD_KEY` and `THREADBEAR_THREAD_ID` (and their old
   `THREADBARE_` names), keeps nothing from a connection's, and keeps the
   ones its own parents had (a dev runner's starting thread) in memory while

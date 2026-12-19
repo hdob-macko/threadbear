@@ -941,53 +941,71 @@ test('the process lookup finds a real connection through lsof and ps', async () 
 // it starts, once. On a Mac running a test suite `ps -ax` came back in under a second,
 // or in 17 s, or not in 30 (it reads the whole process table, as hundreds of processes
 // come and go); a look that gave up left the runner with no key, and the thread was then
-// turned away by its own runner (4403).
-test("a runner's one look at its own parents waits longer than a request's lookup does, and goes again when a ps is held up", async (t) => {
+// turned away by its own runner (4403). It is made before the runner listens and
+// launch.mjs stops a start that isn't listening in 90 s, so it goes again when held up,
+// but is over in 30 s whatever it meets.
+test("a runner's one look at its own parents waits longer than a request's lookup does, goes again when a ps is held up, and is over in 30 s", async (t) => {
   const { ownThreadMarks } = await import('../../src/peer.ts');
   const key = 'e'.repeat(64);
   const rows = [{ pid: 20, ppid: 10 }, { pid: 10, ppid: 2 }];
   const envOf = async (pids: number[]) => new Map(pids.map((p) => [p, p === 10 ? `\0THREADBEAR_THREAD_KEY=${key}\0THREADBEAR_THREAD_ID=t1\0` : '\0']));
   t.mock.timers.enable({ apis: ['setTimeout'] });
-  // Moves the clock on until the look is over, letting what it waits on run between.
+  // Moves the clock on until the look is over, letting what it waits on run between, and
+  // keeps how long that took.
+  let spent = 0;
   const over = async <T>(look: Promise<T>) => {
     let ended = false;
     look.then(() => { ended = true; }, () => { ended = true; });
-    for (let i = 0; i < 200 && !ended; i++) {
-      t.mock.timers.tick(1000);
+    spent = 0;
+    while (!ended && spent < 300_000) {
+      t.mock.timers.tick(100);
+      spent += 100;
       await new Promise((r) => setImmediate(r));
     }
     return look;
   };
-  // The table takes 8 s: past a request's 6 s, inside the runner's own first go.
-  let asked = 0;
-  const slow = () => {
-    asked++;
-    return new Promise<{ pid: number; ppid: number }[]>((r) => setTimeout(() => r(rows), 8000));
+  // The limit each ps was given, one for each time the table was asked for.
+  const asked: number[] = [];
+  type Rows = { pid: number; ppid: number }[];
+  const table = (answer: (n: number) => Promise<Rows>) => (ms: number) => {
+    asked.push(ms);
+    return answer(asked.length);
   };
-  const own = await over(ownThreadMarks({ env: {}, platform: 'linux', self: 20, table: slow, envOf }));
+  const never = () => new Promise<Rows>(() => {});
+  const after = (ms: number) => new Promise<Rows>((r) => setTimeout(() => r(rows), ms));
+  // The table takes 8 s: past a request's 6 s, inside the runner's own first go.
+  const own = await over(ownThreadMarks({ env: {}, platform: 'linux', self: 20, table: table(() => after(8000)), envOf }));
   assert.deepEqual([...own.keys], [key]);
   assert.deepEqual([...own.ids], ['t1']);
-  assert.equal(asked, 1, 'one go was enough');
+  assert.equal(asked.length, 1, 'one go was enough');
   // The first ps never answers, the next does at once: it is found, not given up on.
-  asked = 0;
-  const held = await over(ownThreadMarks({ env: {}, platform: 'linux', self: 20, table: () => (++asked === 1 ? new Promise(() => {}) : Promise.resolve(rows)), envOf }));
+  asked.length = 0;
+  const held = await over(ownThreadMarks({ env: {}, platform: 'linux', self: 20, table: table((n) => (n === 1 ? never() : Promise.resolve(rows))), envOf }));
   assert.deepEqual([...held.keys], [key]);
-  assert.equal(asked, 2);
+  assert.equal(asked.length, 2);
+  // A go's limit is for the table and the environments together: a table that comes back
+  // at 9 s and environments that never do end the go at 10 s, not 10 s after the 9.
+  asked.length = 0;
+  const stalled = await over(ownThreadMarks({ env: {}, platform: 'linux', self: 20, table: table(() => after(9000)), envOf: () => new Promise(() => {}) }));
+  assert.deepEqual([...stalled.keys], []);
+  assert.equal(asked.length, 3);
+  assert.ok(spent <= 30_100, `three goes of 10 s took ${spent} ms`);
   // A look that never answers still ends, after its goes, and leaves only the runner's own
-  // environment's.
-  asked = 0;
+  // environment's. Each ps is given its go's limit, to be stopped at: none is left running
+  // beside the next.
+  asked.length = 0;
   const warned: string[] = [];
-  const silent = () => {
-    asked++;
-    return new Promise<{ pid: number; ppid: number }[]>(() => {});
-  };
-  const none = await over(ownThreadMarks({ env: {}, platform: 'linux', self: 20, table: silent, envOf, log: { ...nullLogger, warn: (m: string) => { warned.push(m); } } }));
+  const none = await over(ownThreadMarks({ env: {}, platform: 'linux', self: 20, table: table(never), envOf, log: { ...nullLogger, warn: (m: string) => { warned.push(m); } } }));
   assert.deepEqual([...none.keys], []);
-  assert.equal(asked, 3, 'it went three times');
+  assert.deepEqual(asked, [10_000, 10_000, 10_000], 'it went three times');
   assert.equal(warned.length, 1, 'it says so, once');
+  assert.ok(spent <= 30_100, `three goes of 10 s took ${spent} ms`);
   // And the length is the caller's to give (the real-lookup tests give a loaded machine's).
-  const short = await over(ownThreadMarks({ env: {}, platform: 'linux', self: 20, lookupMs: 100, table: () => new Promise(() => {}), envOf }));
+  asked.length = 0;
+  const short = await over(ownThreadMarks({ env: {}, platform: 'linux', self: 20, lookupMs: 100, table: table(never), envOf }));
   assert.deepEqual([...short.keys], []);
+  assert.deepEqual(asked, [100, 100, 100]);
+  assert.ok(spent <= 400, `three goes of 100 ms took ${spent} ms`);
 });
 
 // Daybreak finding 137, for real: a Full thread's process talks to

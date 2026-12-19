@@ -68,14 +68,15 @@ export type JobsOf = (pids: number[]) => Promise<Map<number, string[]>>;
 // reconnecting.
 const LOOKUP_MS = 6000;
 
-// What the one look at the runner's own parents (ownThreadMarks) gets, and how many goes
-// at it. It is made as the runner starts, with no connection waiting on it, so it can
-// wait far longer than a request's: one that gives up leaves the thread that started a
-// dev runner "foreign" to it for good (4403). `ps -ax` reads the whole process table, and
-// on a Mac making and ending processes by the hundred (a test suite) it came back in
-// under a second, or in 17 s, or not in 30. So a go that runs out is let go of for
-// another, each given longer than the last (10, 20, 30 s): the next `ps` is seldom held
-// up the same way.
+// What each go at the one look at the runner's own parents (ownThreadMarks) gets, the
+// process table and the environments together, and how many goes there are. The look is
+// made as the runner starts, with no connection waiting on it, so it can wait longer than
+// a request's: one that gives up leaves the thread that started a dev runner "foreign" to
+// it for good (4403). `ps -ax` reads the whole process table, and on a Mac making and
+// ending processes by the hundred (a test suite) it came back in under a second, or in
+// 17 s, or not in 30. So a go that runs out has its `ps` stopped and is made again: the
+// next is seldom held up the same way. The goes are 30 s at most, a third of what a start
+// gets to be listening before launch.mjs stops it (START_TIMEOUT_MS, 90 s).
 const OWN_LOOKUP_MS = 10_000;
 const OWN_LOOKUP_GOES = 3;
 
@@ -764,7 +765,7 @@ async function keyedThreads(placed: { pid: number; thread?: string; below: numbe
 // started it. A runner started by launchd, systemd or a terminal has none.
 // Read once, as it starts, while its parents are still there to read; a
 // look that fails (every one of its OWN_LOOKUP_GOES) leaves only its own environment's.
-export async function ownThreadMarks(deps: { env?: NodeJS.ProcessEnv; platform?: NodeJS.Platform; table?: () => Promise<ProcRow[]>; envOf?: EnvsOf; jobsOf?: JobsOf; self?: number; log?: Logger; lookupMs?: number } = {}): Promise<OwnMarks> {
+export async function ownThreadMarks(deps: { env?: NodeJS.ProcessEnv; platform?: NodeJS.Platform; table?: (ms: number) => Promise<ProcRow[]>; envOf?: EnvsOf; jobsOf?: JobsOf; self?: number; log?: Logger; lookupMs?: number } = {}): Promise<OwnMarks> {
   const env = deps.env ?? process.env;
   const keys = new Set<string>();
   const ids = new Set<string>();
@@ -787,16 +788,16 @@ export async function ownThreadMarks(deps: { env?: NodeJS.ProcessEnv; platform?:
     }
   }
   const lookMs = deps.lookupMs ?? OWN_LOOKUP_MS;
+  const envOf = deps.envOf ?? realEnvsOf(platform, undefined, lookMs);
+  if (!envOf) return { keys, ids, jobs };
   const tableOf = deps.table ?? (platform === 'linux' ? () => procTable() : platform === 'win32' ? async () => parseProcesses(await win32Helper().ask('processes')) : psTable);
-  const envsFor = (ms: number) => deps.envOf ?? realEnvsOf(platform, undefined, ms);
-  if (!envsFor(lookMs)) return { keys, ids, jobs };
+  // One go: the table, then the environments of the processes in it. Its limit covers both,
+  // and the `ps` of the table is given it to stop at (psTable), so a go that runs out leaves
+  // none running beside the next.
+  const look = async () => envOf(lookedAtLoosely(deps.self ?? process.pid, await tableOf(lookMs)));
   for (let go = 1; go <= OWN_LOOKUP_GOES; go++) {
-    const ms = lookMs * go;
     try {
-      const table = await deadline(tableOf(), ms);
-      const pids = lookedAtLoosely(deps.self ?? process.pid, table);
-      const envs = await deadline(envsFor(ms)!(pids), ms);
-      for (const text of envs.values()) add(text);
+      for (const text of (await deadline(look(), lookMs)).values()) add(text);
       break;
     } catch (e) {
       if (go === OWN_LOOKUP_GOES) deps.log?.warn("could not read the thread keys of the runner's own parents", { error: String(e), goes: go });
