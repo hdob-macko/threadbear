@@ -7,8 +7,9 @@
 // paragraphs run together: the opening message of an "Ideas for <login>'s
 // spare week" thread (Harry, 19 Dec 2026), and as much a coordinator's
 // hand-off, an email passed on or the carry-on after a restart. Those read as
-// a card instead, as a schedule's message does: on the left, the "Sent by the
-// runner" line on top and the words as markdown under it
+// a card instead, shaped as a schedule's message is: on the left, the "Sent
+// by the runner" line on top and the words under it as they were sent, line
+// breaks kept, never as markdown, as they can carry an email's words
 // (desktop/gpui/src/rows/hwt_runner_card.rs). A short one stays the note.
 use crate::reducer::UserMessage;
 

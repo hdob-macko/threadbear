@@ -1,12 +1,21 @@
 // hwt (Harry's fork): the runner's own message of more than a line as a card,
-// as a schedule's message is (rows.rs `message_card`): on the left, the
-// "Sent by the runner" line on top and its words as markdown under it, so a
-// brief's paragraphs, numbered list and code read as they were written.
-// Upstream's centred note (`runner_note_row`) ran them centred line by line
-// (Harry, 19 Dec 2026). Which messages: threadbear_core::hwt_runner_card.
-use crate::style::{self, size};
+// shaped as a schedule's message is (rows.rs `message_card`): on the left,
+// the "Sent by the runner" line on top and its words under it, so a brief's
+// paragraphs and numbered list read as they were written. Upstream's centred
+// note (`runner_note_row`) ran them centred line by line (Harry, 19 Dec
+// 2026). Which messages: threadbear_core::hwt_runner_card.
+//
+// The words are drawn as they were sent, as Mike's bubble draws his, not as
+// markdown: a runner message can carry an email or other words from outside,
+// and markdown would hide some of them (an HTML comment), dress a link up as
+// another address or offer a shell block to the Terminal, and join the
+// runner's single line breaks into one paragraph. As written, the card shows
+// everything the agent was told, and find in thread (thread_find.rs, which
+// reads a runner message as plain text) finds what the card shows.
+use super::metrics::{user_bottom, user_top, BUBBLE_RADIUS, CARD_PAD};
+use crate::style::{self, size, MAX_CONTENT_WIDTH, SIDE_INSET};
 use crate::thread::ThreadPane;
-use gpui_kit::component::h_flex;
+use gpui_kit::component::{h_flex, v_flex};
 use gpui_kit::prelude::*;
 use gpui_kit::*;
 // The zoom-aware px (style.rs), in place of GPUI's.
@@ -52,6 +61,42 @@ impl ThreadPane {
             )
             .child(div().flex_1().min_w_0().child(message.runner_header()))
             .into_any_element();
-        Some(self.message_card(ix, row, title, &message.text, cx))
+        // Selectable, its web addresses links as written (`bubble_words`).
+        let words = self.bubble_words(
+            ("runner-text", ix),
+            message.text.trim().to_owned(),
+            &row.id,
+            cx,
+        );
+        let card = v_flex()
+            .p(px(CARD_PAD))
+            .rounded(px(BUBBLE_RADIUS))
+            .bg(style::card_background(cx))
+            .border_1()
+            .border_color(style::card_border(cx))
+            .child(div().mb(px(8.)).child(title))
+            .child(
+                div()
+                    .w_full()
+                    .text_size(px(size::BODY))
+                    .line_height(px(size::BODY_LINE))
+                    .text_color(style::label_text(cx))
+                    .child(words),
+            );
+        Some(
+            h_flex()
+                .w_full()
+                .px(px(SIDE_INSET))
+                .justify_center()
+                .child(
+                    div()
+                        .w_full()
+                        .max_w(px(MAX_CONTENT_WIDTH))
+                        .pt(px(user_top()))
+                        .pb(px(user_bottom()))
+                        .child(card),
+                )
+                .into_any_element(),
+        )
     }
 }
