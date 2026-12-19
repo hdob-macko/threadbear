@@ -910,7 +910,7 @@ test('the process lookup finds a real connection through lsof and ps', async () 
     // alone took longer, so this real lookup gets the suite's patience.
     const lookupMs = PATIENCE_MS;
     const { ownThreadMarks: inheritedMarks } = await import('../../src/peer.ts');
-    assert.equal(who(await threadOfSocket(sock, { registry, known: () => true, log: nullLogger, lookupMs, own: await inheritedMarks() })), 'th9');
+    assert.equal(who(await threadOfSocket(sock, { registry, known: () => true, log: nullLogger, lookupMs, own: await inheritedMarks({ lookupMs }) })), 'th9');
     // Under another process: its parent (this test) is the CLI.
     const up = { threadOfPid: (p: number) => (p === process.pid ? 'th8' : undefined) };
     assert.equal(who(await threadOfSocket(sock, { registry: up, known: () => true, log: nullLogger, lookupMs })), 'th8');
@@ -918,7 +918,7 @@ test('the process lookup finds a real connection through lsof and ps', async () 
     // the ones this test runs under (a thread's, when it runs in one), as a
     // runner started here would be (finding 177).
     const { ownThreadMarks } = await import('../../src/peer.ts');
-    const own = await ownThreadMarks();
+    const own = await ownThreadMarks({ lookupMs });
     assert.equal(who(await threadOfSocket(sock, { registry: { threadOfPid: () => undefined }, known: () => true, log: nullLogger, lookupMs, own })), 'owner');
     // Started under a thread key this runner wasn't: another runner's thread.
     const { ForeignPeer } = await import('../../src/peer.ts');
@@ -935,6 +935,34 @@ test('the process lookup finds a real connection through lsof and ps', async () 
     child.kill();
     server.close();
   }
+});
+
+// A runner started from a thread's shell reads that thread's key from its parents as
+// it starts, once. A slow `ps` (past 6 s, on a Mac running a test suite) once left it
+// with none, and the thread was then turned away by its own runner (4403).
+test("a runner's one look at its own parents waits longer than a request's lookup does", async (t) => {
+  const { ownThreadMarks } = await import('../../src/peer.ts');
+  const key = 'e'.repeat(64);
+  const envOf = async (pids: number[]) => new Map(pids.map((p) => [p, p === 10 ? `\0THREADBEAR_THREAD_KEY=${key}\0THREADBEAR_THREAD_ID=t1\0` : '\0']));
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  // The table takes 10 s: past a request's 6 s, well inside the runner's own look.
+  const slow = new Promise<{ pid: number; ppid: number }[]>((r) => setTimeout(() => r([{ pid: 20, ppid: 10 }, { pid: 10, ppid: 2 }]), 10_000));
+  const found = ownThreadMarks({ env: {}, platform: 'linux', self: 20, table: () => slow, envOf });
+  t.mock.timers.tick(10_000);
+  const own = await found;
+  assert.deepEqual([...own.keys], [key]);
+  assert.deepEqual([...own.ids], ['t1']);
+  // A look that never answers still ends, and leaves only the runner's own environment's.
+  const warned: string[] = [];
+  const never = ownThreadMarks({ env: {}, platform: 'linux', self: 20, table: () => new Promise(() => {}), envOf, log: { ...nullLogger, warn: (m: string) => { warned.push(m); } } });
+  t.mock.timers.tick(30_000);
+  const none = await never;
+  assert.deepEqual([...none.keys], []);
+  assert.equal(warned.length, 1, 'it says so');
+  // And the length is the caller's to give (the real-lookup tests give a loaded machine's).
+  const short = ownThreadMarks({ env: {}, platform: 'linux', self: 20, lookupMs: 100, table: () => new Promise(() => {}), envOf });
+  t.mock.timers.tick(100);
+  assert.deepEqual([...(await short).keys], []);
 });
 
 // Daybreak finding 137, for real: a Full thread's process talks to
@@ -1578,7 +1606,7 @@ test("ps's environments: one line a process, a line break in a value can't make 
 // On Windows too, where the runner reads environments through its helper.
 test('two runners: tb from a limited thread on A pointed at B is turned away by B; a terminal, and the thread on A, still work', async () => {
   const { threadOfSocket, ownThreadMarks } = await import('../../src/peer.ts');
-  const own = await ownThreadMarks();
+  const own = await ownThreadMarks({ lookupMs: PATIENCE_MS });
   // Runner A knows its CLIs' pids; B knows none of them.
   const cliPids = new Map<number, string>();
   let tokenA = '';
