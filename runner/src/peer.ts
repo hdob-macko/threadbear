@@ -57,8 +57,9 @@ export type PeerDeps = {
 };
 
 // Every process's environment it could read, by pid; one it couldn't find
-// is left out.
-export type EnvsOf = (pids: number[]) => Promise<Map<number, string>>;
+// is left out. `ms`: how long a `ps` it starts may run, when the caller has less
+// than the reader's own limit to give.
+export type EnvsOf = (pids: number[], ms?: number) => Promise<Map<number, string>>;
 // Each process's Threadbear jobs by name; one that has gone is left out.
 export type JobsOf = (pids: number[]) => Promise<Map<number, string[]>>;
 
@@ -583,7 +584,7 @@ const environHelper: EnvsOf = batched(async (pids) => parseEnviron(await win32He
 function realEnvsOf(platform: NodeJS.Platform, procRoot: string | undefined, ms: number): EnvsOf | undefined {
   if (platform === 'win32') return environHelper;
   if (platform === 'linux') return (pids) => procEnvs(pids, procRoot);
-  return (pids) => psEnvs(pids, ms);
+  return (pids, left) => psEnvs(pids, left ?? ms);
 }
 
 // A Mac's: /bin/ps for them all, never one on PATH, once with their
@@ -791,10 +792,14 @@ export async function ownThreadMarks(deps: { env?: NodeJS.ProcessEnv; platform?:
   const envOf = deps.envOf ?? realEnvsOf(platform, undefined, lookMs);
   if (!envOf) return { keys, ids, jobs };
   const tableOf = deps.table ?? (platform === 'linux' ? () => procTable() : platform === 'win32' ? async () => parseProcesses(await win32Helper().ask('processes')) : psTable);
-  // One go: the table, then the environments of the processes in it. Its limit covers both,
-  // and the `ps` of the table is given it to stop at (psTable), so a go that runs out leaves
-  // none running beside the next.
-  const look = async () => envOf(lookedAtLoosely(deps.self ?? process.pid, await tableOf(lookMs)));
+  // One go: the table, then the environments of the processes in it. Its limit covers both:
+  // the `ps` of the table is given it to stop at (psTable), and those of the environments
+  // what is left of it, so a go that runs out leaves none running beside the next.
+  const look = async () => {
+    const began = Date.now();
+    const table = await tableOf(lookMs);
+    return envOf(lookedAtLoosely(deps.self ?? process.pid, table), Math.max(1, lookMs - (Date.now() - began)));
+  };
   for (let go = 1; go <= OWN_LOOKUP_GOES; go++) {
     try {
       for (const text of (await deadline(look(), lookMs)).values()) add(text);

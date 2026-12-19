@@ -948,8 +948,13 @@ test("a runner's one look at its own parents waits longer than a request's looku
   const { ownThreadMarks } = await import('../../src/peer.ts');
   const key = 'e'.repeat(64);
   const rows = [{ pid: 20, ppid: 10 }, { pid: 10, ppid: 2 }];
-  const envOf = async (pids: number[]) => new Map(pids.map((p) => [p, p === 10 ? `\0THREADBEAR_THREAD_KEY=${key}\0THREADBEAR_THREAD_ID=t1\0` : '\0']));
-  t.mock.timers.enable({ apis: ['setTimeout'] });
+  // What the ps of each go's environments was given to run for.
+  const left: number[] = [];
+  const envOf = async (pids: number[], ms?: number) => {
+    left.push(ms!);
+    return new Map(pids.map((p) => [p, p === 10 ? `\0THREADBEAR_THREAD_KEY=${key}\0THREADBEAR_THREAD_ID=t1\0` : '\0']));
+  };
+  t.mock.timers.enable({ apis: ['setTimeout', 'Date'] });
   // Moves the clock on until the look is over, letting what it waits on run between, and
   // keeps how long that took.
   let spent = 0;
@@ -978,17 +983,22 @@ test("a runner's one look at its own parents waits longer than a request's looku
   assert.deepEqual([...own.keys], [key]);
   assert.deepEqual([...own.ids], ['t1']);
   assert.equal(asked.length, 1, 'one go was enough');
+  assert.deepEqual(left, [2000], 'the environments were given what was left of the go');
   // The first ps never answers, the next does at once: it is found, not given up on.
   asked.length = 0;
+  left.length = 0;
   const held = await over(ownThreadMarks({ env: {}, platform: 'linux', self: 20, table: table((n) => (n === 1 ? never() : Promise.resolve(rows))), envOf }));
   assert.deepEqual([...held.keys], [key]);
   assert.equal(asked.length, 2);
+  assert.deepEqual(left, [10_000], 'the next go has its whole limit');
   // A go's limit is for the table and the environments together: a table that comes back
   // at 9 s and environments that never do end the go at 10 s, not 10 s after the 9.
   asked.length = 0;
-  const stalled = await over(ownThreadMarks({ env: {}, platform: 'linux', self: 20, table: table(() => after(9000)), envOf: () => new Promise(() => {}) }));
+  left.length = 0;
+  const stalled = await over(ownThreadMarks({ env: {}, platform: 'linux', self: 20, table: table(() => after(9000)), envOf: (_pids, ms) => { left.push(ms!); return new Promise(() => {}); } }));
   assert.deepEqual([...stalled.keys], []);
   assert.equal(asked.length, 3);
+  assert.deepEqual(left, [1000, 1000, 1000], 'their ps may run for what the table left of the go, no longer');
   assert.ok(spent <= 30_100, `three goes of 10 s took ${spent} ms`);
   // A look that never answers still ends, after its goes, and leaves only the runner's own
   // environment's. Each ps is given its go's limit, to be stopped at: none is left running
