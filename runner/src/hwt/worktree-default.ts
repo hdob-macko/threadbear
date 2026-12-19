@@ -28,10 +28,10 @@ import type { WorktreePatch } from '../patches.ts';
 
 export type WorktreeDefaultMode = 'busy' | 'always' | 'off';
 
-export const DEFAULT_MODE: WorktreeDefaultMode = 'busy';
+const DEFAULT_MODE: WorktreeDefaultMode = 'busy';
 export const BUSY_WINDOW_MS = 2 * 3600_000;
-export const DEFAULT_PATCH_ID = 'hwt-default';
-export const DEFAULT_KEEP = ['node_modules', 'target', '.build', '.venv'];
+const DEFAULT_PATCH_ID = 'hwt-default';
+const DEFAULT_KEEP = ['node_modules', 'target', '.build', '.venv'];
 const CODE_MARKERS = ['package.json', 'Cargo.toml', 'go.mod', 'pyproject.toml', 'setup.py', 'Gemfile', 'composer.json', 'build.gradle', 'build.gradle.kts', 'pom.xml', 'Package.swift', 'deno.json', 'CMakeLists.txt', 'Makefile'];
 
 type Settings = { hwtWorktreeDefault?: unknown; hwtWorktreeExclude?: unknown };
