@@ -3835,6 +3835,23 @@ pub(crate) fn register_tooltip_mouse_handlers(
         }
     });
 
+    // hwt (Harry's fork): the pointer left the window. GPUI keeps its last
+    // position then (`dispatch_event` sets none on MouseExited), so a tooltip
+    // shown, or waiting to show, with the pointer over its element as it left
+    // stayed on screen until the pointer came back: the dock divider's "Drag
+    // to resize" over a thread (19 Dec 2026). Windows follows its exit with a
+    // move off the window (gpui-pre-windows `dispatch_pointer_left`); the Mac
+    // sends the exit alone. docs/hwt-tooltips.md.
+    window.on_mouse_event({
+        let active_tooltip = active_tooltip.clone();
+        let long_press_tooltip_active = long_press_tooltip_active.clone();
+        move |_: &MouseExitEvent, phase, window: &mut Window, _cx| {
+            if phase.capture() && !long_press_tooltip_active.get() {
+                clear_active_tooltip(&active_tooltip, window);
+            }
+        }
+    });
+
     window.on_mouse_event({
         let active_tooltip = active_tooltip.clone();
         let build_tooltip = build_tooltip.clone();
