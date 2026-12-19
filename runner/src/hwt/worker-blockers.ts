@@ -30,7 +30,7 @@ function candidate(events: PersistedEvent[], headline: string, needs: Needs) {
   if (!connector.test(headline) || !blocked.test(headline) || separate.test(headline) || needs.afterJobs) return;
   if (needs.needs === 'you') {
     const ask = needs.asks?.[0];
-    if (!ask || needs.asks?.length !== 1 || !connector.test(ask.action) || ask.links?.length || ask.taskId ||
+    if (!ask || needs.asks?.length !== 1 || !connector.test(ask.action) || ask.links?.length || ask.rule ||
         separate.test([ask.action, ask.why, ...(ask.options ?? []), ...(ask.optionNotes ?? [])].join(' '))) return;
   }
   const searches = new Set<string>();
