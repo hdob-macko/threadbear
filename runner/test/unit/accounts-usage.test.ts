@@ -329,6 +329,19 @@ test('a refused login fails the turn as auth, and its made-up reply is dropped',
   assert.equal(pastDue && 'result' in pastDue ? pastDue.result.errorKind : undefined, 'auth');
 });
 
+// hwt
+test("a gateway refusing a key a pool fails the turn without signing the login out", () => {
+  const n = normalizer();
+  const text = 'API Error: 403 The gateway key "event-inbox-worker" may not use group/harry; it may use group/worker, claude/*, codex/*. Change the key or pick another model.';
+  n.handle({ type: 'assistant', error: 'authentication_failed', isApiErrorMessage: true, message: { id: 'synthetic-2', model: '<synthetic>', role: 'assistant', content: [{ type: 'text', text }] } });
+  const [res] = n.handle({ type: 'result', subtype: 'success', is_error: true, result: text, duration_ms: 5 });
+  assert.equal((res as any).result.outcome, 'failed');
+  assert.equal((res as any).result.errorKind, undefined);
+  // A real refusal still counts, and the words must be the turn's own error.
+  const [real] = normalizer().handle({ type: 'result', subtype: 'success', is_error: true, result: 'API Error: 403 authentication_error: OAuth token has expired', duration_ms: 5 });
+  assert.equal((real as any).result.errorKind, 'auth');
+});
+
 test("a turn that couldn't reach the API fails as network; an answer from the API doesn't", () => {
   const kind = (result: string) => (normalizer().handle({ type: 'result', subtype: 'success', is_error: true, result, duration_ms: 5 })[0] as any).result.errorKind;
   // What Mike's threads ended with when his internet went down (3 Nov 2026).

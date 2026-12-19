@@ -548,6 +548,11 @@ export class ClaudeNormalizer {
       const errors = Array.isArray(msg.errors) ? (msg.errors as string[]).filter((e) => !e.startsWith('[ede_diagnostic]')) : [];
       result.error = (typeof msg.result === 'string' && msg.result) || errors.join('\n') || `Turn ended: ${msg.subtype}`;
       if (this.limitRejected || USAGE_LIMIT_TEXT.test(result.error)) result.errorKind = 'usageLimit';
+      // hwt: a model gateway (Magpie) refusing this key a pool or model is a
+      // failed turn, not a refused login: the CLI still calls a 403 an
+      // authentication failure, which held the login out as signed out for
+      // an hour (19 Dec 2026, "gateway key ... may not use group/harry").
+      else if (GATEWAY_DENIED_TEXT.test(result.error)) { /* plain failure */ }
       else if (this.authFailed || AUTH_TEXT.test(result.error)) result.errorKind = 'auth';
       else if (NETWORK_TEXT.test(result.error)) result.errorKind = 'network';
     }
@@ -571,6 +576,11 @@ export class ClaudeNormalizer {
 // so didn't come first: "Failed to authenticate: OAuth session expired and
 // could not be refreshed", "Invalid API key · Please run /login".
 export const AUTH_TEXT = /failed to authenticate|oauth (session|token) (has )?expired|authentication_error|invalid api key|please run \/login|not logged in|disabled claude subscription access|can't use your claude subscription|payment is past due/i;
+
+// hwt: a Magpie hub (or similar gateway) saying the key may not use the
+// chosen pool or model: "API Error: 403 The gateway key \"x\" may not use
+// group/harry; it may use ...". The login is fine; the pick isn't allowed.
+export const GATEWAY_DENIED_TEXT = /^API Error: 403\b.*\bgateway key\b.*\bmay not use\b/i;
 
 // What a failed turn says when the API couldn't be reached at all, after
 // the CLI's own retries: its connection-error messages ("API Error: Can't
