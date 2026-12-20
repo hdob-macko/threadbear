@@ -2,32 +2,51 @@
 // What the thread rows' tiles show: each task's icon (an Event Inbox worker
 // sets it from where the failure is) or only its folder's, the folder
 // defaults, the fallback, and the icon library itself. The whole setting is
-// one JSON object on the runner (`hwt.icons`, runner.json), edited here and
-// saved with `hwt.icons.save`. Contract:
-// ~/Projects/systems/agent-fleet/threadbear-task-icons-contract.md
+// one JSON object, edited here and sent with `hwt.icons.save`; the runner
+// keeps only what differs from its defaults (docs/hwt-task-icons.md).
 use super::{row_with, section, section_with_body, SettingsWindow};
+use crate::a11y::A11yRole as _;
 use crate::hwt_task_icons as ti;
-use crate::push_button::PushButton;
 use crate::sidebar::palette;
 use crate::{call, style};
+use gpui_kit::base::TestSupportExt as _;
+use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{Textarea, TextareaState};
-use gpui_kit::component::{h_flex, v_flex};
+use gpui_kit::component::{h_flex, v_flex, Disableable as _, Sizable as _};
 use gpui_kit::prelude::*;
 use gpui_kit::*;
 // The zoom-aware px (style.rs), in place of GPUI's.
 use crate::style::px;
 use serde_json::{json, Value};
+use std::sync::Arc;
 
 /// The panel's state while the window is open.
 #[derive(Default)]
 pub(crate) struct FoldersIconsDraft {
     editor: Option<Entity<TextareaState>>,
-    filled: bool,
+    /// The settings the box was last filled from. It fills again when they
+    /// change (the runner's news, its first answer, a save), unless it
+    /// holds edits not saved yet.
+    filled_from: Option<Arc<ti::Settings>>,
+    /// The box's text when it was filled or saved: any other is unsaved edits.
+    filled_text: String,
     status: Option<String>,
-    saving: bool,
+    /// The save on its way, and which button sent it.
+    saving: Option<Saving>,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Saving {
+    Mode(&'static str),
+    Edit,
 }
 
 const ABOUT: &str = "What each thread's tile shows. Event Inbox workers give their thread a task icon (Fillout, Make, Airtable…) and change it once they find where the failure is. Threads with no task icon use their folder's icon, else Threadbear's normal tile.";
+
+const HELP: &str = "Library entries: { \"title\", \"picture\", \"symbol\" }. A picture is one shipped with the app (full/fillout.png for the square app icons, fillout.png for the cut-out marks), a file you put in the hwt-icons folder, or a full path to a PNG or SVG on this Mac, 2 MB at most. The symbol (an SF Symbol) is drawn when there's no picture. folders: path → key. mode: task | folder. folderFallback: the key drawn when a folder's key isn't in the library, or \"\" for the normal tile. Save keeps only what differs from the runner's defaults, so new default icons still arrive; a default left out of library stays removed.";
+
+const SAVING_TIP: &str = "Saving to the runner";
+const WAIT_TIP: &str = "Wait for the save on its way to finish";
 
 impl SettingsWindow {
     pub(super) fn render_folders_icons(
@@ -39,27 +58,40 @@ impl SettingsWindow {
         if self.hwt_icons.editor.is_none() {
             self.hwt_icons.editor = Some(cx.new(|cx| TextareaState::new(window, cx)));
         }
-        if !self.hwt_icons.filled {
-            self.hwt_icons.filled = true;
-            self.hwt_fill(&now.raw, window, cx);
-        }
+        self.hwt_follow(&now, window, cx);
         let p = palette(cx);
         let secondary = style::secondary_text(cx);
+        let saving = self.hwt_icons.saving;
         let mut sections = Vec::new();
 
-        // What rows show.
-        let me = cx.entity().downgrade();
-        let mode_button =
-            |id: &'static str, label: &'static str, mode: &'static str, cx: &mut Context<Self>| {
-                let me = me.clone();
-                PushButton::new(id, label, format!("Rows show {label}")).render(
-                    cx,
-                    move |_, window, cx| {
-                        me.update(cx, |this, cx| this.hwt_set_mode(mode, window, cx))
-                            .ok();
-                    },
-                )
+        // What rows show. The mode showing can't be picked again; while a
+        // save is on its way nothing else is sent.
+        let mut mode_button = |id: &'static str, label: &'static str, mode: &'static str| {
+            let showing = (mode == "folder") == (now.mode == "folder");
+            let sending = saving == Some(Saving::Mode(mode));
+            let tip = if sending {
+                SAVING_TIP.to_string()
+            } else if saving.is_some() {
+                WAIT_TIP.to_string()
+            } else if showing {
+                format!("Rows already show {label}")
+            } else {
+                format!("Rows show {label}")
             };
+            let idle = !sending && (saving.is_some() || showing);
+            self.hwt_button(id, label, tip, (sending, idle), cx, move |this, _, cx| {
+                this.hwt_set_mode(mode, cx)
+            })
+        };
+        let switch = h_flex()
+            .gap(px(6.))
+            .child(mode_button("hwt-mode-task", "Task icons", "task"))
+            .child(mode_button(
+                "hwt-mode-folder",
+                "Folder icons only",
+                "folder",
+            ))
+            .into_any_element();
         let current_mode = if now.mode == "folder" {
             "Folder icons only"
         } else {
@@ -79,20 +111,7 @@ impl SettingsWindow {
                         .into_any_element(),
                     cx,
                 ),
-                row_with(
-                    div().child("Switch").into_any_element(),
-                    h_flex()
-                        .gap(px(6.))
-                        .child(mode_button("hwt-mode-task", "Task icons", "task", cx))
-                        .child(mode_button(
-                            "hwt-mode-folder",
-                            "Folder icons only",
-                            "folder",
-                            cx,
-                        ))
-                        .into_any_element(),
-                    cx,
-                ),
+                row_with(div().child("Switch").into_any_element(), switch, cx),
                 row_with(
                     div().child("Folder fallback").into_any_element(),
                     div()
@@ -184,46 +203,52 @@ impl SettingsWindow {
 
         // Edit: the whole setting as JSON (add, change or remove icons and folders).
         let editor = self.hwt_icons.editor.clone();
-        let save = {
-            let me = me.clone();
-            PushButton::new(
-                "hwt-icons-save",
-                "Save",
-                "Save these icons to the runner".to_string(),
-            )
-            .render(cx, move |_, _, cx| {
-                me.update(cx, |this, cx| this.hwt_save(cx)).ok();
-            })
+        let sending = saving == Some(Saving::Edit);
+        let save_tip = if sending {
+            SAVING_TIP
+        } else if saving.is_some() {
+            WAIT_TIP
+        } else {
+            "Save these icons to the runner"
         };
-        let reset = {
-            let me = me.clone();
-            PushButton::new(
-                "hwt-icons-reset",
-                "Reset to defaults",
-                "Put the built-in icons back in the box (Save to keep them)".to_string(),
-            )
-            .render(cx, move |_, window, cx| {
-                me.update(cx, |this, cx| this.hwt_fill(&ti::defaults(), window, cx))
-                    .ok();
-            })
-        };
+        let save = self.hwt_button(
+            "hwt-icons-save",
+            "Save",
+            save_tip.to_string(),
+            (sending, saving.is_some() && !sending),
+            cx,
+            |this, _, cx| this.hwt_save(cx),
+        );
+        let reset = self.hwt_button(
+            "hwt-icons-reset",
+            "Reset to defaults",
+            "Put the default icons back in the box (Save to keep them)".to_string(),
+            (false, false),
+            cx,
+            |this, window, cx| this.hwt_put(&ti::defaults(), window, cx),
+        );
         let body = v_flex()
             .p(px(12.))
             .gap(px(8.))
-            .child(div().text_size(px(11.)).text_color(secondary).child(
-                "Library entries: { \"title\", \"picture\" (a bundled mark such as fillout.png, or a full path to a PNG or SVG on this Mac) or \"symbol\" (an SF Symbol) }. folders: path → key. mode: task | folder. folderFallback: a key or \"\".",
-            ))
+            .child(div().text_size(px(11.)).text_color(secondary).child(HELP))
             .when_some(editor, |s, editor| {
-                s.child(div().id("settings-hwt-json").child(Textarea::new(&editor).h(px(260.)).appearance(false)))
+                s.child(
+                    div()
+                        .id("settings-hwt-json")
+                        .child(Textarea::new(&editor).h(px(260.)).appearance(false)),
+                )
             })
             .child(h_flex().gap(px(6.)).child(save).child(reset))
             .when_some(self.hwt_icons.status.clone(), |s, status| {
                 s.child(div().text_size(px(11.)).text_color(secondary).child(status))
             })
             .when(!now.from_runner, |s| {
-                s.child(div().text_size(px(11.)).text_color(secondary).child(
-                    "Showing the built-in icons: this runner hasn't sent its own yet.",
-                ))
+                s.child(
+                    div()
+                        .text_size(px(11.))
+                        .text_color(secondary)
+                        .child("Showing the built-in icons: this runner hasn't sent its own yet."),
+                )
             })
             .into_any_element();
         sections.push(section_with_body(
@@ -237,7 +262,65 @@ impl SettingsWindow {
         sections
     }
 
-    fn hwt_fill(&mut self, raw: &Value, window: &mut Window, cx: &mut Context<Self>) {
+    /// A small kit button, with `(sending, idle)`: spinning while its save
+    /// is on its way, greyed out while it can't be used, saying why in `tip`.
+    fn hwt_button(
+        &self,
+        id: &'static str,
+        label: &'static str,
+        tip: String,
+        (sending, idle): (bool, bool),
+        cx: &mut Context<Self>,
+        action: impl Fn(&mut Self, &mut Window, &mut Context<Self>) + 'static,
+    ) -> AnyElement {
+        div()
+            .id(SharedString::from(format!("{id}-holder")))
+            .test_support()
+            .a11y_role(Role::GenericContainer)
+            .aria_label(tip.clone())
+            .flex_none()
+            .child(
+                Button::new(id)
+                    .label(label)
+                    .small()
+                    .secondary()
+                    .loading(sending)
+                    .disabled(idle)
+                    .tooltip(tip)
+                    .on_click(cx.listener(move |this, _, window, cx| action(this, window, cx))),
+            )
+            .into_any_element()
+    }
+
+    /// Fills the box again when the settings have changed since it was last
+    /// filled, unless it holds edits not saved yet.
+    fn hwt_follow(&mut self, now: &Arc<ti::Settings>, window: &mut Window, cx: &mut Context<Self>) {
+        let draft = &self.hwt_icons;
+        if draft
+            .filled_from
+            .as_ref()
+            .is_some_and(|f| Arc::ptr_eq(f, now))
+        {
+            return;
+        }
+        let edited = draft.filled_from.is_some() && self.hwt_text(cx) != draft.filled_text;
+        self.hwt_icons.filled_from = Some(now.clone());
+        if !edited {
+            self.hwt_put(&now.raw, window, cx);
+            self.hwt_icons.filled_text = self.hwt_text(cx);
+        }
+    }
+
+    fn hwt_text(&self, cx: &App) -> String {
+        self.hwt_icons
+            .editor
+            .as_ref()
+            .map(|e| e.read(cx).value().to_string())
+            .unwrap_or_default()
+    }
+
+    /// Puts settings in the box, as unsaved edits until they're saved.
+    fn hwt_put(&mut self, raw: &Value, window: &mut Window, cx: &mut Context<Self>) {
         let text = serde_json::to_string_pretty(raw).unwrap_or_default();
         if let Some(editor) = self.hwt_icons.editor.clone() {
             editor.update(cx, |s, cx| s.set_value(text, window, cx));
@@ -245,23 +328,18 @@ impl SettingsWindow {
         cx.notify();
     }
 
-    fn hwt_set_mode(&mut self, mode: &str, window: &mut Window, cx: &mut Context<Self>) {
+    fn hwt_set_mode(&mut self, mode: &'static str, cx: &mut Context<Self>) {
         let mut raw = ti::current().raw.clone();
         if let Some(o) = raw.as_object_mut() {
             o.insert("mode".into(), json!(mode));
         }
-        ti::set(&raw);
-        self.hwt_fill(&raw, window, cx);
-        self.hwt_send(raw, cx);
+        self.hwt_send(raw, Saving::Mode(mode), None, cx);
     }
 
     fn hwt_save(&mut self, cx: &mut Context<Self>) {
-        let Some(editor) = self.hwt_icons.editor.clone() else {
-            return;
-        };
-        let text = editor.read(cx).value().to_string();
+        let text = self.hwt_text(cx);
         match serde_json::from_str::<Value>(&text) {
-            Ok(v) if v.is_object() => self.hwt_send(v, cx),
+            Ok(v) if v.is_object() => self.hwt_send(v, Saving::Edit, Some(text), cx),
             _ => {
                 self.hwt_icons.status =
                     Some("That isn't valid JSON (an object), so nothing was saved.".into());
@@ -270,29 +348,48 @@ impl SettingsWindow {
         }
     }
 
-    fn hwt_send(&mut self, icons: Value, cx: &mut Context<Self>) {
-        if self.hwt_icons.saving {
+    /// Shows `icons` on the rows and in the panel at once, and puts back what
+    /// was there, with the error, if the runner refuses them. `text` is the
+    /// box's, when that's what was saved.
+    fn hwt_send(
+        &mut self,
+        icons: Value,
+        which: Saving,
+        text: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        if self.hwt_icons.saving.is_some() {
             return;
         }
-        self.hwt_icons.saving = true;
+        self.hwt_icons.saving = Some(which);
+        self.hwt_icons.status = None;
+        let (before, shown) = ti::show_unsaved(&icons);
+        let app = self.app.clone();
+        app.update(cx, |_, cx| cx.notify()).ok();
         let client = self.client.clone();
+        cx.notify();
         cx.spawn(async move |this, cx| {
             let res = call(client, "hwt.icons.save", json!({ "icons": icons })).await;
-            this.update(cx, |this, cx| {
-                this.hwt_icons.saving = false;
-                this.hwt_icons.status = Some(match res {
-                    Ok(v) => {
-                        ti::set(&v["icons"]);
-                        "Saved.".into()
-                    }
-                    Err(e) => format!("Couldn't save: {}", e.message),
-                });
-                if let Some(app) = this.app.upgrade() {
-                    app.update(cx, |_, cx| cx.notify());
+            let status = match &res {
+                Ok(_) => "Saved.".to_string(),
+                Err(e) => format!("Couldn't save, so it's back as it was: {}", e.message),
+            };
+            this.update(cx, |this, _| {
+                this.hwt_icons.saving = None;
+                this.hwt_icons.status = Some(status);
+                if let (Ok(_), Some(text)) = (&res, text) {
+                    // Saved, so the runner's answer may fill the box.
+                    this.hwt_icons.filled_text = text;
                 }
-                cx.notify();
             })
             .ok();
+            // The rows follow whether or not this window is still open.
+            match res {
+                Ok(v) => ti::set(&v["icons"]),
+                Err(_) => ti::put_back(&shown, before),
+            }
+            app.update(cx, |_, cx| cx.notify()).ok();
+            this.update(cx, |_, cx| cx.notify()).ok();
         })
         .detach();
     }

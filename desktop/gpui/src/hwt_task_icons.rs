@@ -247,6 +247,26 @@ pub(crate) fn set(icons: &Value) {
     show(Arc::new(parse(icons, icons.is_object())));
 }
 
+/// Shows `icons` at once, ahead of the runner saving them (the panel's
+/// buttons). Gives back what was showing and what is now, for `put_back`.
+pub(crate) fn show_unsaved(icons: &Value) -> (Arc<Settings>, Arc<Settings>) {
+    let before = current();
+    let shown = Arc::new(parse(icons, before.from_runner));
+    show(shown.clone());
+    (before, shown)
+}
+
+/// After a save failed: `before` again, unless the runner's own news has
+/// replaced what the save showed.
+pub(crate) fn put_back(shown: &Arc<Settings>, before: Arc<Settings>) {
+    let mut held = SETTINGS.write().unwrap_or_else(|e| e.into_inner());
+    if held.as_ref().is_some_and(|s| Arc::ptr_eq(s, shown)) {
+        *held = Some(before);
+        drop(held);
+        forget_pictures();
+    }
+}
+
 /// What the panel's "Reset to defaults" puts in its box: the runner's
 /// defaults, or the built-in copy when the runner didn't send them.
 pub(crate) fn defaults() -> Value {
