@@ -854,22 +854,46 @@ impl Threadbear {
         // Other… to type one, so a first thread on a fresh Mac can still pick
         // its folder (`remoteFolderMenu`).
         if let Some(runner) = chosen.as_deref() {
-            let current = self.draft_summary().cwd;
-            let mut folders: Vec<MenuRow> = self
-                .listed_remote_folders(runner, &current)
-                .into_iter()
-                .map(|f| {
-                    let on = f == current;
-                    MenuRow::runner_folder(f, on)
-                })
-                .collect();
-            if !folders.is_empty() {
-                folders.push(MenuRow::separator());
-            }
-            folders.push(MenuRow::type_runner_folder());
+            let folders = self.remote_folder_rows(runner);
             rows.push(MenuRow::separator());
             rows.push(MenuRow::submenu("Folder", "folder", folders));
         }
+        self.open_menu(None, rows, position, false, window, cx);
+    }
+
+    /// The Folder rows for a new thread on another runner: its folders,
+    /// the draft's ticked, then Other… to type one.
+    fn remote_folder_rows(&self, runner: &str) -> Vec<crate::sidebar::MenuRow> {
+        use crate::sidebar::MenuRow;
+        let current = self.draft_summary().cwd;
+        let mut folders: Vec<MenuRow> = self
+            .listed_remote_folders(runner, &current)
+            .into_iter()
+            .map(|f| {
+                let on = f == current;
+                MenuRow::runner_folder(f, on)
+            })
+            .collect();
+        if !folders.is_empty() {
+            folders.push(MenuRow::separator());
+        }
+        folders.push(MenuRow::type_runner_folder());
+        folders
+    }
+
+    /// hwt (Harry, 20 Dec 2026): the folder chip after the machine chip on a
+    /// new thread for another runner opens its Folder list straight away,
+    /// rather than it only being a submenu of the machine chip's menu.
+    pub(crate) fn open_remote_folder_menu(
+        &mut self,
+        position: Point<Pixels>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(runner) = self.new_thread.picks.runner.clone() else {
+            return;
+        };
+        let rows = self.remote_folder_rows(&runner);
         self.open_menu(None, rows, position, false, window, cx);
     }
 

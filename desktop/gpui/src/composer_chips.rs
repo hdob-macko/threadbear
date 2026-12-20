@@ -528,7 +528,10 @@ impl Composer {
             // A new thread for another runner: no pictures or folders from
             // here (paths on this Mac), so the machine chip leads.
             (Some(_), true) => {
-                row = row.child(div().ml(px(-7.)).child(self.render_runs_on_chip(cx)))
+                row = row
+                    .child(div().ml(px(-7.)).child(self.render_runs_on_chip(cx)))
+                    .child(self.render_remote_folder_chip(cx))
+                    .child(chip_divider(cx))
             }
             // This Mac: "+", then the machine chip on a new thread.
             (None, _) => {
@@ -1119,6 +1122,66 @@ impl Composer {
                     }),
             )
             .child(chip_divider(cx))
+    }
+
+    /// hwt (Harry, 20 Dec 2026): where a new thread on another runner starts,
+    /// by folder icon and name, its menu that runner's folders and Other….
+    /// The folder was only in the machine chip's menu, and easy to miss.
+    fn render_remote_folder_chip(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
+        let cwd = self
+            .app
+            .upgrade()
+            .map(|a| a.read(cx).draft_summary().cwd)
+            .unwrap_or_default();
+        let (label, tip) = if cwd.is_empty() {
+            (
+                "Default folder".to_owned(),
+                "Starts in that machine's default folder. Click to choose one".to_owned(),
+            )
+        } else {
+            (
+                threadbear_core::new_thread::short_folder(&cwd),
+                format!("Starts in {}. Click to choose a folder", abbreviate_home(&cwd)),
+            )
+        };
+        let app = self.app.clone();
+        div()
+            .id("composer-remote-folder-chip")
+            .test_support()
+            .role(Role::Button)
+            .aria_label(tip.clone())
+            .flex()
+            .items_center()
+            .gap(px(4.))
+            .h(px(26.))
+            .px(px(7.))
+            .rounded(px(7.))
+            .cursor_pointer()
+            .hover(|s| s.bg(style::chip_hover_fill(cx)))
+            .child(
+                crate::icons::symbol("folder")
+                    .with_size(px(size::CHIP - 1.))
+                    .text_color(style::faint_icon(cx)),
+            )
+            .child(
+                div()
+                    .text_size(px(size::CHIP))
+                    .text_color(style::secondary_text(cx))
+                    .max_w(px(160.))
+                    .overflow_hidden()
+                    .text_ellipsis()
+                    .whitespace_nowrap()
+                    .child(label),
+            )
+            .tip(tip)
+            .on_click(move |ev: &ClickEvent, window, cx| {
+                if let Some(app) = app.upgrade() {
+                    let at = ev.position();
+                    app.update(cx, |app, cx| {
+                        app.open_remote_folder_menu(point(at.x, at.y - px(12.)), window, cx)
+                    });
+                }
+            })
     }
 
     /// The machine chip on a thread's box (`runnerChip`): the machine it's
