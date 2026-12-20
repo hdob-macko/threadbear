@@ -35,6 +35,7 @@ pub mod hello;
 pub mod highlights;
 pub mod home;
 pub mod html_tags;
+pub mod hwt_runner_card; // hwt: the runner's long messages as a card
 pub mod inbox;
 pub mod inbox_priority;
 pub mod inline_chips;

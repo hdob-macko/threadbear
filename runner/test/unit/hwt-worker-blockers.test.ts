@@ -66,3 +66,64 @@ test('model veto keeps the second report visible, exact evidence survives unavai
   assert.ok(h.runner.get(await report('c')).archivedAt);
   assert.equal(evidence('Still connecting: Executor worker. MCP servers failed to connect: different.'),undefined);
 });
+
+// 19 Dec 2026 review, finding 4: the vote is an HTTP call (Jev, then the local
+// model) racing the worker's last reply. One still out as the turn ends
+// leaves the report visible; it's acted on once it's in.
+type Answer = 'GROUP' | 'SEPARATE' | undefined;
+function later() {
+  let answer!: (v: Answer) => void;
+  let fail!: (e: Error) => void;
+  const vote = new Promise<Answer>((res, rej) => { answer = res; fail = rej; });
+  return { vote, answer, fail };
+}
+const settle = () => new Promise(r => setImmediate(r));
+
+test('a vote in after the turn ends: a late veto keeps the report, a late group archives it', async () => {
+  const {h,report} = fixture();
+  const head = await report('first');
+  let v = later();
+  h.runner.workerBlockers.decide = () => v.vote;
+  const b = await report('b');
+  assert.ok(!h.runner.get(b).archivedAt, 'visible while the vote is out');
+  v.answer('SEPARATE');
+  await settle();
+  assert.ok(!h.runner.get(b).archivedAt);
+  assert.doesNotMatch(h.runner.get(head).title, /tasks blocked/);
+
+  v = later();
+  h.runner.workerBlockers.decide = () => v.vote;
+  const c = await report('c');
+  assert.ok(!h.runner.get(c).archivedAt, 'visible while the vote is out');
+  v.answer('GROUP');
+  await settle();
+  assert.ok(h.runner.get(c).archivedAt);
+  assert.match(h.runner.get(head).title, /2 tasks blocked/);
+  assert.ok(h.events(head).some(e => e.type === 'system.note' && e.text.includes(c) && e.text.includes('(model vote)')));
+  assert.ok(h.events(c).some(e => e.type === 'system.note' && e.text.includes(`reported in thread ${head}`)));
+
+  // Inference down, and only found out late: exact tool-list evidence still groups.
+  v = later();
+  h.runner.workerBlockers.decide = () => v.vote;
+  const d = await report('d');
+  assert.ok(!h.runner.get(d).archivedAt);
+  v.fail(new Error('offline'));
+  await settle();
+  assert.ok(h.runner.get(d).archivedAt);
+  assert.match(h.runner.get(head).title, /3 tasks blocked/);
+});
+
+test('a late group leaves a report that has moved on since its turn ended', async () => {
+  const {h,report} = fixture();
+  const head = await report('first');
+  const v = later();
+  h.runner.workerBlockers.decide = () => v.vote;
+  const b = await report('b');
+  // Harry renamed it before the vote came in.
+  h.runner.update({threadId:b,title:'Look at this one'});
+  v.answer('GROUP');
+  await settle();
+  assert.ok(!h.runner.get(b).archivedAt);
+  assert.doesNotMatch(h.runner.get(head).title, /tasks blocked/);
+  assert.ok(!h.events(head).some(e => e.type === 'system.note' && e.text.includes(b)));
+});

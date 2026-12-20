@@ -453,8 +453,12 @@ export class RpcServer {
             this.opts.log.warn("an RPC client's key and its process name different threads; closing it", { conn: conn.id, key: keyThread, process: t });
             return this.dropConn(conn);
           }
-          if (t) conn.caller = t;
-          else if (keyThread === undefined) { conn.owner = true; conn.ownerPids = found.kind === 'owner' ? found.pids : undefined; }
+          if (t) {
+            conn.caller = t;
+            // The owner token from a thread's process acts as that thread. Logged
+            // so an app taken for a thread (19 Dec 2026) shows in the log.
+            if (keyThread === undefined) this.opts.log.info("the owner token came from a thread's process; it acts as that thread", { conn: conn.id, threadId: t });
+          } else if (keyThread === undefined) { conn.owner = true; conn.ownerPids = found.kind === 'owner' ? found.pids : undefined; }
         })
         .catch((e) => {
           // Under another runner's thread (Daybreak finding 177): no use

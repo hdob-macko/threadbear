@@ -33,7 +33,11 @@ function host(t: { after: (f: () => void) => void }) {
     fs.rmSync(base, { recursive: true, force: true });
   });
   const order = path.join(base, 'order');
-  const said = () => (fs.existsSync(order) ? fs.readFileSync(order, 'utf8').trim().split('\n') : []);
+  // The lines written so far. `echo id >>order` creates the file a moment
+  // before it writes the line, and on a loaded machine that moment can be
+  // long: an empty file is no lines, not [''] (which `length > 0` waited
+  // for and `deepEqual(['landing'])` then failed on).
+  const said = () => (fs.existsSync(order) ? fs.readFileSync(order, 'utf8').split('\n').filter(Boolean) : []);
   // A run whose command, like --on-host, drops its first/ mark once it has
   // the host, then says it started and holds the host until its end file is
   // there.

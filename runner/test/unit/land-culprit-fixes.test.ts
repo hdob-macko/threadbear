@@ -264,7 +264,9 @@ for (const inCheck of [false, true]) test(`a tb land stopped while it waits ${in
     child.stdout.on('data', (d) => (text += d));
     child.stderr.on('data', (d) => (text += d));
     const exited = new Promise<number | null>((r) => child.once('close', (code) => r(code)));
-    await until(() => /Waiting for another landing/.test(text), 'the child waiting', 20_000);
+    // A node process loading worktrees.ts: at the load of a full suite run that took longer than the
+    // 20 s this had, and the test then failed to find a child that was just slow to start.
+    await until(() => /Waiting for another landing/.test(text), 'the child waiting');
     assert.equal(waiting(common).length, 1);
     // As a holder checking a group with it in: that may still land it.
     if (inCheck) setRunning(common, { startedAt: Date.now(), branches: ['thread/holder', b.branch], pid: process.pid, entries: [waiting(common)[0].id] });

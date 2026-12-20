@@ -5,7 +5,8 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import path from 'node:path';
-import { FarReports, farReportText, replyOf, turnsOf, type FarRow } from '../../src/far-reports.ts';
+import { FarReports, farReportText, replyOf, turnsOf, ROWS, type FarRow } from '../../src/far-reports.ts';
+import { HWT_NOT_HELD } from '../../src/hwt/not-held.ts';
 import { AGENT_MESSAGE_PREFIX, sentByAgent } from '../../src/protocol.ts';
 import { senderPrefix } from '../../src/runner/nested.ts';
 import { holdOfNote, OUTSIDE_LIFTED, OUTSIDE_LIFTED_BY_MODE, outsideNote } from '../../src/runner/outside.ts';
@@ -39,6 +40,8 @@ function fake(dir = tmpDir('far-reports')) {
     page: 200,
     pagesRead: 0,
     goneBefore: 0,
+    // How many rows the newest page holds (the backend's: ROWS).
+    newest: Infinity,
   };
   const make = () =>
     new FarReports({
@@ -48,7 +51,7 @@ function fake(dir = tmpDir('far-reports')) {
         return s.row;
       },
       // The newest page has no notes, as the backend's (relay.ts, notes).
-      rows: async () => s.rows.filter((r) => r.role !== 'note'),
+      rows: async () => s.rows.filter((r) => r.role !== 'note').slice(-s.newest),
       rowsAfter: async (_id, after) => {
         s.pagesRead++;
         // Rows the backend let go between the two reads.
@@ -443,32 +446,130 @@ test("a turn's reply is its words before end_turn, not narration or what Mike ch
 
 // hwt, 19 Dec 2026: a thread on harry-core (a runner key) messaged from the
 // Mac couldn't send its answer back ("No thread with id"). The Mac watches
-// it for the one reply that follows the message, and only that one.
-test('a thread messaged from here passes back only the reply after the message, once', async () => {
+// it for the one reply to the message, and only that one.
+const ME = 'c0ffee01-aaaa-4bbb-8ccc-000000000001';
+const ASKED = `${AGENT_MESSAGE_PREFIX}"Ask about runners" (c0ffee01)]\n\nIs harry-main a runner?`;
+// A turn there that a message from ME started.
+const asked = (n: number, texts: string[]): FarRow[] => turn(n, texts).map((r) => (r.role === 'user' ? { ...r, text: ASKED } : r));
+function messagedFake() {
   const f = fake();
+  f.s.here.add(ME);
   const fr = f.make();
+  return { f, fr, watch: () => fr.addMessaged({ threadId: 'fa05eeee-0000', runnerId: 'cloud', runnerName: 'Cloud box', starter: ME, by: 'auto' }) };
+}
+
+test('a thread messaged from here passes back only the reply to the message, once', async () => {
+  const { f, fr, watch } = messagedFake();
   // Two turns ended there before the message.
   f.set('idle', '2026-11-20T10:00:00Z', [...turn(1, ['Old one.']), ...turn(2, ['Old two.'])]);
-  const undo = await fr.addMessaged({ threadId: 'fa05eeee-0000', runnerId: 'cloud', runnerName: 'Cloud box', starter: 'starter1', by: 'auto' });
-  assert.ok(undo, 'watched');
+  assert.ok(await watch(), 'watched');
   await f.tick(fr);
   await f.tick(fr);
   assert.equal(f.sent.length, 0, "turns from before the message aren't passed back");
   // The message starts a turn there, which ends.
-  f.set('running', '2026-11-20T10:02:00Z', [...f.s.rows, ...turn(3, [])]);
+  f.set('running', '2026-11-20T10:02:00Z', [...f.s.rows, ...asked(3, [])]);
   await f.tick(fr);
-  f.set('idle', '2026-11-20T10:03:00Z', [...turn(1, ['Old one.']), ...turn(2, ['Old two.']), ...turn(3, ['harry-main is not a runner yet.'])]);
+  f.set('idle', '2026-11-20T10:03:00Z', [...turn(1, ['Old one.']), ...turn(2, ['Old two.']), ...asked(3, ['harry-main is not a runner yet.'])]);
   await f.tick(fr);
   await f.tick(fr);
   assert.equal(f.sent.length, 1);
+  assert.equal(f.sent[0]!.to, ME);
   assert.match(f.sent[0]!.text, /where this thread messaged it/);
   assert.match(f.sent[0]!.text, /harry-main is not a runner yet\.$/);
+  assert.equal(f.sent[0]!.outside, undefined);
   assert.deepEqual(fr.watching(), [], 'one reply, then the watch ends');
   // A later turn there goes nowhere.
   f.set('idle', '2026-11-20T10:09:00Z', [...f.s.rows, ...turn(4, ['Unrelated.'])]);
   await f.tick(fr);
   await f.tick(fr);
   assert.equal(f.sent.length, 1);
+});
+
+// The review's repro: the backend lags that runner, so a turn that had
+// ended there before the message got rows after the line once they landed.
+test("a messaged thread's earlier turn reaching the backend late isn't passed back as the answer", async () => {
+  const { f, fr, watch } = messagedFake();
+  // As the message went: turn 1, and only turn 2's first row.
+  f.set('running', '2026-11-20T10:00:00Z', [...turn(1, ['One.']), turn(2, [])[0]!]);
+  await watch();
+  // Turn 2's reply lands; the thread goes idle before the message is taken.
+  f.set('idle', '2026-11-20T10:01:00Z', [...turn(1, ['One.']), ...turn(2, ['Turn two, not the answer.'])]);
+  await f.tick(fr);
+  await f.tick(fr);
+  await f.tick(fr);
+  assert.equal(f.sent.length, 0);
+  assert.deepEqual(fr.watching(), ['fa05eeee-0000'], 'still waiting for its own turn');
+  // Then the message's own turn answers.
+  f.set('idle', '2026-11-20T10:02:00Z', [...f.s.rows, ...asked(3, ['The answer.'])]);
+  await f.tick(fr);
+  await f.tick(fr);
+  assert.deepEqual(f.sent.map((x) => x.text.split('\n\n').at(-1)), ['The answer.']);
+});
+
+test('a message that went into a running turn there gets what that turn said after it', async () => {
+  const { f, fr, watch } = messagedFake();
+  f.set('running', '2026-11-20T10:00:00Z', [...turn(2, ['Working on it.'])]);
+  await watch();
+  // The message is steered into turn 2, which answers it and ends.
+  const into: FarRow[] = [{ seq: 215, role: 'user', text: ASKED, turn: 't2' }, { seq: 220, role: 'assistant', text: 'No, not yet.', turn: 't2' }];
+  f.set('idle', '2026-11-20T10:01:00Z', [...turn(2, ['Working on it.']), ...into]);
+  await f.tick(fr);
+  await f.tick(fr);
+  assert.equal(f.sent.length, 1);
+  assert.match(f.sent[0]!.text, /\n\nNo, not yet\.$/);
+});
+
+test("a messaged thread's turn that's off the newest page is read on from the line", async () => {
+  const { f, fr, watch } = messagedFake();
+  f.s.newest = ROWS;
+  f.set('idle', '2026-11-20T10:00:00Z', turn(1, ['One.']));
+  await watch();
+  // The message's turn, then a long one (someone else's) pushing it off the newest page.
+  const long: FarRow[] = [{ seq: 400, role: 'user', text: 'go', turn: 't4' }, ...Array.from({ length: 150 }, (_, i) => ({ seq: 401 + i, role: 'assistant', text: `Step ${i}.`, turn: 't4' }))];
+  f.set('idle', '2026-11-20T10:05:00Z', [...turn(1, ['One.']), ...asked(3, ['Three, the answer.']), ...long]);
+  await f.tick(fr);
+  await f.tick(fr);
+  assert.equal(f.sent.length, 1);
+  assert.match(f.sent[0]!.text, /Three, the answer\.$/);
+});
+
+test("a messaged thread's reply waits for all its notes rather than going back held for being long", async () => {
+  const { f, fr, watch } = messagedFake();
+  // Ten rows a page: a look reads 100 (NOTE_PAGES), and the thread has more.
+  f.s.page = 10;
+  const old = Array.from({ length: 60 }, (_, i) => turn(i + 1, [`Turn ${i + 1}.`])).flat();
+  f.set('idle', '2026-11-20T10:00:00Z', old);
+  await watch();
+  f.set('idle', '2026-11-20T10:01:00Z', [...old, ...asked(61, ['Answer.'])]);
+  for (let i = 0; i < 4; i++) await f.tick(fr);
+  assert.equal(f.sent.length, 1);
+  assert.equal(f.sent[0]!.outside, undefined);
+  assert.ok(f.s.pagesRead > 10, 'read over more than one look');
+});
+
+// The review's finding 5: a thread there whose first rows the backend let
+// go, and that only agents write to, never gets Harry's lift, so the reply
+// came back held though no email was ever there. Its runner now says so.
+test("a messaged thread's runner saying nothing holds it back lets the reply go back unheld, and only that", async () => {
+  const router = (n: number, text: string): FarRow[] => turn(n, [text]).map((r) => (r.role === 'user' ? { ...r, text: `${AGENT_MESSAGE_PREFIX}"Router" (aaaaaaaa)]\n\nNext job.` } : r));
+  const kept = [...router(5, 'Five.'), ...router(6, 'Six.'), ...router(7, 'Seven.')];
+  const notHeld: FarRow = { seq: 801, role: 'note', text: HWT_NOT_HELD };
+  const run = async (after: FarRow[]) => {
+    const { f, fr, watch } = messagedFake();
+    f.set('idle', '2026-11-20T10:00:00Z', kept);
+    await watch();
+    f.set('idle', '2026-11-20T10:01:00Z', [...kept, ...asked(8, ['Answer.']), ...after].sort((a, b) => a.seq - b.seq));
+    await f.tick(fr);
+    await f.tick(fr);
+    assert.equal(f.sent.length, 1);
+    return f.sent[0]!.outside;
+  };
+  assert.equal(await run([]), 'outside', 'with nothing said, as before');
+  assert.equal(await run([notHeld]), undefined);
+  // An email reaching it after that still holds the reply back.
+  assert.equal(await run([notHeld, { seq: 805, role: 'note', text: outsideNote('email', 'claude', 'full'), turn: 't8' }]), 'email');
+  // The words in an agent's message aren't the runner's note.
+  assert.equal(await run([{ seq: 801, role: 'user', text: `${AGENT_MESSAGE_PREFIX}"Router" (aaaaaaaa)]\n\n${HWT_NOT_HELD}`, turn: 't8' }]), 'outside');
 });
 
 test("a messaged watch is undone when the send fails, and never takes over another thread's watch", async () => {

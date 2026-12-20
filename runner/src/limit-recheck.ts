@@ -29,6 +29,7 @@ import type { Account } from './protocol.ts';
 import type { AgentAdapter } from './adapters/types.ts';
 import type { UsageReading } from './usage.ts';
 import { accountRoom, MIN_ROOM_PERCENT } from './usage.ts';
+import { mayCopyReading } from './hwt/usage-twins.ts'; // hwt: same email isn't always the same plan
 
 export const RECHECK_MS = 10 * 60_000;
 // How long one read may take before the pass moves on (limit-recheck's
@@ -260,6 +261,7 @@ export class LimitRecheck {
           const twin = accounts.find((a) => a.id === token.id);
           if (!twin?.yearToken || twin.provider !== 'claude' || twin.signedOut || twin.planEnded || twin.email !== token.email) continue;
           if (twin.configDir !== token.configDir || twin.usage?.readAt !== token.readAt) continue;
+          if (!mayCopyReading(reading, twin)) continue; // hwt: a Team seat and a Pro plan can share an email
           this.deps.record(twin.id, reading);
         }
         if (polled) this.deps.log.debug("read a login's plan usage", { accountId: account.id, windows: l.windows.length });

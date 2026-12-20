@@ -1966,8 +1966,11 @@ function pinned(opts: { decisions?: string } = {}) {
   fs.writeFileSync(path.join(home, 'runner.json'), JSON.stringify({ mailWatch: { command: `/usr/bin/python3 -I ${script}`, decisions: [decisions] } }));
   // The restricted windows (runner.restrictedExposure): open ones count from their start.
   const windows: [number, number | undefined][] = [];
-  const restricted = { covers: (t: number) => windows.some(([s, e]) => t >= s - 5 && (e === undefined || t <= e + 5)) };
-  const pins = new MailPins({ home, userHome, restricted, envPath: '', slackMs: 5 });
+  // 10 ms each way: a file's ctime comes from the kernel's coarse clock, up to
+  // a tick behind Date.now(), and on a server without a TSC clock it was 6.4 ms
+  // behind (20 Dec 2026), so 5 failed there. Still well inside pause().
+  const restricted = { covers: (t: number) => windows.some(([s, e]) => t >= s - 10 && (e === undefined || t <= e + 10)) };
+  const pins = new MailPins({ home, userHome, restricted, envPath: '', slackMs: 10 });
   const below = () => {
     pause();
     const w: [number, number | undefined] = [Date.now(), undefined];

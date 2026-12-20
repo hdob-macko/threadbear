@@ -2209,7 +2209,9 @@ to where), a small window shows the folder and login with why; change
 either and press Return to check again (pressing **Move** after a change
 checks it too, and shows what it found), then press **Move**. The machine it
 goes to picks the folder: its own copy of the repo, a new clone beside one
-of its repos, or the same folder in its home, never anywhere else, and
+of its repos, or the same folder in its home (or, when a plain folder
+that's no repo isn't there, that machine's own default folder, and the
+thread is told so), never anywhere else, and
 never its home itself, a hidden folder or one tools load from, such as
 `~/Library` or a `node_modules`, unless you type it in. A machine whose
 Threadbear is from before moves were checked this way says so and takes no
@@ -2583,7 +2585,10 @@ Threadbear checks Claude usage a minute after it starts, then about
 every ten minutes if the numbers need updating. This picks up work in
 other apps without spending tokens. A year-long token needs a regular
 Claude sign-in with the same email on this machine for background checks.
-Without one, its bars still update from turns and shared readings.
+Without one, its bars still update from turns and shared readings. Logins
+that share an email but not a plan (a Team seat and a personal Pro plan, say)
+each keep their own reading: a sign-in's reading only goes to a year-long
+token login when the plan and the weekly reset agree.
 
 Opening Usage checks Claude, Codex, Grok, Gemini and Cursor logins it
 hasn't read in the last minute. The refresh button at the top checks
@@ -2683,14 +2688,20 @@ the week on (a deep review, the tests a report said were missing, rough
 options for something you're exploring), and asks before starting any.
 Each one you say yes to starts on that login, so it spends the week that
 would otherwise go to waste. Pressing it again while that thread is still
-open takes you back to it.
+open takes you back to it. The thread is named after the login ("Ideas for
+claude-4's spare week", never an email, as two logins can share one) and
+opens with a short summary in plain words: how much would go unused, and
+when it resets, in your time. The agent's own instructions follow it.
 
 Threadbear also does this by itself, with "Tell me when a week's about to
 go unused" in Settings › General › Usage (on to begin with). A day before
 a login's week resets, if at the rate it's going 30% or more of it would be
 left, the same thread turns up in your inbox, and once more 8 hours before
 the reset as a last call if 20% or more would still be left. It never
-starts the jobs without asking.
+starts the jobs without asking. If that thread's first try stops with an
+error before it starts (a folder that took too long to look at, say),
+Threadbear asks it again at its next check, twice at most, while the week
+still has enough left.
 
 ### Review by another lab
 

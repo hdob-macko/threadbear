@@ -301,9 +301,17 @@ export class ProcessRegistry {
 
   // The thread whose CLI ran a tool command in this process group (noted by
   // scan), or whose CLI leads it. For a process that's lost its parents.
+  // A noted group counts only while it's the same group (sameGroup): once
+  // everything in it has gone its number is free, and an app opened from the
+  // Dock leads a group numbered after itself. On 19 Dec 2026 the Mac app got
+  // a long-gone tool command's number this way, was taken for that thread,
+  // and was refused leaving Plan first as if it were an agent.
   threadOfGroup(pgid: number): string | undefined {
     for (const e of this.entries.values()) {
-      if (e.threadId && (e.pid === pgid || e.groups?.some((g) => g.pgid === pgid))) return e.threadId;
+      if (!e.threadId) continue;
+      if (e.pid === pgid) return e.threadId;
+      const noted = e.groups?.find((g) => g.pgid === pgid);
+      if (noted && sameGroup(noted)) return e.threadId;
     }
     return undefined;
   }
@@ -876,9 +884,11 @@ function linuxStart(pid: number): string | undefined {
   }
 }
 
-export function psTable(): Promise<{ pid: number; ppid: number; pgid: number }[]> {
+// `timeoutMs`: how long its ps may run before it is stopped (a caller that gives up on it
+// would otherwise leave it running, and a Mac it is slow on is a busy one).
+export function psTable(timeoutMs?: number): Promise<{ pid: number; ppid: number; pgid: number }[]> {
   return new Promise((resolve, reject) => {
-    execFile('/bin/ps', ['-axo', 'pid=,ppid=,pgid='], { encoding: 'utf8', maxBuffer: 16 * 1024 * 1024 }, (err, stdout) => {
+    execFile('/bin/ps', ['-axo', 'pid=,ppid=,pgid='], { encoding: 'utf8', maxBuffer: 16 * 1024 * 1024, timeout: timeoutMs }, (err, stdout) => {
       if (err) return reject(err);
       const rows: { pid: number; ppid: number; pgid: number }[] = [];
       for (const line of stdout.split('\n')) {

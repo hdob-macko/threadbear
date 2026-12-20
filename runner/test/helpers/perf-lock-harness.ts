@@ -21,10 +21,15 @@ export const TEST_ALIVE = `kill(0, ${process.pid})`;
 // The scripts' own TERM grace, for a test of work that stops itself on TERM:
 // at a load of 100 its handler mightn't run inside host()'s 1 s.
 export const GRACEFUL = { THREADBEAR_STOP_GRACE_SECS: '5' };
-// By the clock, with the suite's patience, not 500 polls (about 20 s): at a
-// load of 100 a perl child took longer than that to start (a fork, 15 Nov).
+// By the clock, not 500 polls (about 20 s): at a load of 100 a perl child took
+// longer than that to start (a fork, 15 Nov). And in a full suite run with other
+// suites on the same Mac (a load of 150 to 400) longer than the suite's 60 s, in 3 to
+// 12 of these tests a run, so a landing's patience, three times that (worktrees-git.ts
+// does the same). A wait ends the moment its condition holds: a long one costs
+// nothing when the test passes.
+const WAIT_MS = 3 * PATIENCE_MS;
 export async function until(check: () => boolean, message: string | (() => string)) {
-  const end = Date.now() + PATIENCE_MS;
+  const end = Date.now() + WAIT_MS;
   while (Date.now() < end) {
     if (check()) return;
     await pause(40);
@@ -50,10 +55,10 @@ export function assertStopped(pid: number, firstBorn?: string, message = `proces
   if (firstBorn && born(String(pid)) !== firstBorn) return;
   assert.fail(`${message}: ${state}`);
 }
-// A process's exit within the suite's patience, failing rather than hanging.
+// A process's exit within as long as until waits, failing rather than hanging.
 export async function within<T>(done: Promise<T>, message: string): Promise<T> {
   let timer: NodeJS.Timeout | undefined;
-  const late = new Promise<never>((_, reject) => { timer = setTimeout(() => reject(new Error(message)), PATIENCE_MS); });
+  const late = new Promise<never>((_, reject) => { timer = setTimeout(() => reject(new Error(message)), WAIT_MS); });
   try { return await Promise.race([done, late]); } finally { clearTimeout(timer); }
 }
 // When a process started, as perf-children.pl records it: lstart on macOS,
@@ -77,8 +82,8 @@ export function born(pid: number | string): string {
 }
 export function host(t: TestContext) {
   const home = fs.mkdtempSync(path.join(os.tmpdir(), 'tb-perf-lock-'));
-  // One give-up limit whatever the shell running the suite exports, well
-  // past PATIENCE_MS so no test that waits on a failing probe meets it.
+  // One give-up limit whatever the shell running the suite exports, past
+  // WAIT_MS (180 s) so no test that waits on a failing probe meets it.
   // And a 1 s TERM grace, not the scripts' 5 s: the stand-ins here mostly
   // ignore TERM on purpose, so each waited the whole grace out, twice where
   // the guard and the reaper each gave one, and this file took over three

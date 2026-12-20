@@ -92,7 +92,10 @@ function run(c: { root: string, home: string }, flags: string[] = ['--quick'], e
   // test's HOME's), so the records go in the real folder.
   env.THREADBEAR_HOME = path.join(c.home, 'Library', 'Application Support', 'Threadbear');
   Object.assign(env, extra);
-  const r = spawnSync('bash', [path.join(c.root, 'check.sh'), ...flags, '--local'], { env, encoding: 'utf8', timeout: 120_000 });
+  // A run starts dozens of processes (node, git, npm). Under a whole suite on a busy Mac
+  // each took one to two minutes, and one was killed at the 120 s this had, which the
+  // test then read as the script failing (status null).
+  const r = spawnSync('bash', [path.join(c.root, 'check.sh'), ...flags, '--local'], { env, encoding: 'utf8', timeout: 300_000 });
   return { status: r.status, out: (r.stdout ?? '') + (r.stderr ?? '') };
 }
 const line = (out: string, name: string) => out.split('\n').find((l) => new RegExp(`^(ok|FAIL|skip)\\s+${name}\\b`).test(l)) ?? '';

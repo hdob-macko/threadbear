@@ -999,7 +999,10 @@ thread to another login when the one it's on runs out of room.
   without a prompt, with tools and transcript scanning off. A turn already
   reports usage, so it triggers no extra read. A year-long token can only
   run models. For usage the CLI uses the folder's regular sign-in, and the
-  runner checks the email before applying a reading to a token login here.
+  runner checks the email before applying a reading to a token login here,
+  and the plan and the weekly reset too when both are known: a Team seat
+  and a Pro plan can share an email and each keep their own
+  (`runner/src/hwt/usage-twins.ts`).
   A missing or unsupported reply leaves the previous numbers in place.
   Newer turn readings win, and a model's own week never blocks the login.
 - **Rechecking a login that's out** (since 17 Nov 2026). Pools skip a login

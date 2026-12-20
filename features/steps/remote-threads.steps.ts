@@ -314,6 +314,14 @@ When("I pick {string} from the box's machine menu", async function (this: Thread
   await this.app.do({ cmd: 'composer-menu', menu: 'machine', click: title });
 });
 
+// The menu keeps the rows it was opened with, so its Cancel Move can be
+// clicked once nothing's moving: `move` with `cancel` is that click, without
+// looking for the item in a fresh menu.
+When("I click Cancel Move in the box's machine menu opened before that", async function (this: ThreadbearWorld) {
+  const d = await this.app.dump();
+  await this.app.do({ cmd: 'move', id: d.selection?.id, cancel: true });
+});
+
 When('the remote runner will lose the open thread on the next update', async function (this: ThreadbearWorld) {
   const { selection } = await this.app.dump();
   assert.ok(selection?.id);

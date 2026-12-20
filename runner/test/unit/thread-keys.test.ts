@@ -6,7 +6,8 @@ import assert from 'node:assert/strict';
 import { PATIENCE_MS, patiently } from '../helpers/patience.ts';
 import path from 'node:path';
 import fs from 'node:fs';
-import { spawn } from 'node:child_process';
+import cp, { spawn } from 'node:child_process';
+import { syncBuiltinESMExports } from 'node:module';
 import { makeHarness } from '../helpers/fakes.ts';
 import { RpcServer } from '../../src/rpc.ts';
 import { RunnerClient } from '../../src/client.ts';
@@ -548,6 +549,43 @@ test('on Linux a process in a group the registry has not seen is still its CLI\'
   await assert.rejects(threadOfSocket(sock, { ...deps, registry: { threadOfPid: () => undefined, threadOfGroup: () => undefined }, table: async () => [{ pid: 500, ppid: 1, pgid: 500, sid: 300 }] }), (e) => e instanceof UnresolvedPeer);
 });
 
+// The app's Full access pick on a Plan first thread was refused as an agent's
+// (19 Dec 2026): opened from the Dock, it led a group with the number a
+// thread's long-gone tool command had had, so the lookup took it for that thread.
+test("an app with the number of a thread's long-gone tool command group is the owner; a group still the thread's counts", { skip: process.platform === 'win32' ? 'Windows has no process groups' : false }, async () => {
+  const { threadOfSocket } = await import('../../src/peer.ts');
+  const { ProcessRegistry, processInfo, startOf, killGroup } = await import('../../src/proc.ts');
+  const { tmpDir } = await import('../helpers/tmp.ts');
+  const reg = new ProcessRegistry(tmpDir(), nullLogger);
+  reg.add(process.pid, 'claude', 'th1');
+  const cli = (reg as unknown as { entries: Map<number, { groups?: { pgid: number; lstart: string; started?: string }[] }> }).entries.get(process.pid)!;
+  // The app: leads a group numbered after itself.
+  const app = spawn('/bin/bash', ['-c', 'echo ready; exec sleep 3600'], { detached: true, stdio: ['ignore', 'pipe', 'ignore'] });
+  const ready = new Promise((r) => app.stdout!.once('data', r));
+  // A tool command whose shell has gone, a job it started still in its group.
+  const shell = spawn('/bin/bash', ['-c', 'sleep 3600 >/dev/null 2>&1 & echo $!'], { detached: true, stdio: ['ignore', 'pipe', 'ignore'] });
+  const job = new Promise<number>((r) => shell.stdout!.once('data', (d) => r(Number(String(d).trim()))));
+  const shellGone = new Promise((r) => shell.once('exit', r));
+  try {
+    await ready;
+    const sock = { remoteAddress: '127.0.0.1', remotePort: 1234, localAddress: '127.0.0.1', localPort: 8797 };
+    const look = (pid: number, pgid = pid) => threadOfSocket(sock, { registry: reg, known: (id) => id === 'th1', log: nullLogger, lsof: async () => [pid], table: async () => [{ pid, ppid: 1, pgid }], platform: 'darwin' });
+    cli.groups = [{ pgid: app.pid!, lstart: 'Mon Jan  1 00:00:00 2001' }];
+    assert.deepEqual(await look(app.pid!), { kind: 'owner' }, 'noted for a process that started long before the app');
+    cli.groups = [{ pgid: app.pid!, lstart: '' }];
+    assert.deepEqual(await look(app.pid!), { kind: 'owner' }, 'noted after its leader had gone, so a live leader with that number is newer');
+    cli.groups = [{ pgid: app.pid!, ...startOf(processInfo(app.pid!)!) }];
+    assert.deepEqual(await look(app.pid!), { kind: 'thread', threadId: 'th1' }, 'the group really noted');
+    const jobPid = await job;
+    await shellGone;
+    cli.groups = [{ pgid: shell.pid!, lstart: '' }];
+    assert.deepEqual(await look(jobPid, shell.pid!), { kind: 'thread', threadId: 'th1' }, "its shell gone, a job left in it: the number can't be reused while it lasts");
+  } finally {
+    killGroup(app.pid!, 'SIGKILL');
+    killGroup(shell.pid!, 'SIGKILL');
+  }
+});
+
 test('a thread key whose lookup fails closes too, and a lookup that finds the client still works both ways', async () => {
   let fail = true;
   let from: string | undefined;
@@ -877,7 +915,7 @@ test('the process lookup finds a real connection through lsof and ps', async () 
     // alone took longer, so this real lookup gets the suite's patience.
     const lookupMs = PATIENCE_MS;
     const { ownThreadMarks: inheritedMarks } = await import('../../src/peer.ts');
-    assert.equal(who(await threadOfSocket(sock, { registry, known: () => true, log: nullLogger, lookupMs, own: await inheritedMarks() })), 'th9');
+    assert.equal(who(await threadOfSocket(sock, { registry, known: () => true, log: nullLogger, lookupMs, own: await inheritedMarks({ lookupMs }) })), 'th9');
     // Under another process: its parent (this test) is the CLI.
     const up = { threadOfPid: (p: number) => (p === process.pid ? 'th8' : undefined) };
     assert.equal(who(await threadOfSocket(sock, { registry: up, known: () => true, log: nullLogger, lookupMs })), 'th8');
@@ -885,7 +923,7 @@ test('the process lookup finds a real connection through lsof and ps', async () 
     // the ones this test runs under (a thread's, when it runs in one), as a
     // runner started here would be (finding 177).
     const { ownThreadMarks } = await import('../../src/peer.ts');
-    const own = await ownThreadMarks();
+    const own = await ownThreadMarks({ lookupMs });
     assert.equal(who(await threadOfSocket(sock, { registry: { threadOfPid: () => undefined }, known: () => true, log: nullLogger, lookupMs, own })), 'owner');
     // Started under a thread key this runner wasn't: another runner's thread.
     const { ForeignPeer } = await import('../../src/peer.ts');
@@ -902,6 +940,115 @@ test('the process lookup finds a real connection through lsof and ps', async () 
     child.kill();
     server.close();
   }
+});
+
+// A runner started from a thread's shell reads that thread's key from its parents as
+// it starts, once. On a Mac running a test suite `ps -ax` came back in under a second,
+// or in 17 s, or not in 30 (it reads the whole process table, as hundreds of processes
+// come and go); a look that gave up left the runner with no key, and the thread was then
+// turned away by its own runner (4403). It is made before the runner listens and
+// launch.mjs stops a start that isn't listening in 90 s, so it goes again when held up,
+// but is over in 30 s whatever it meets.
+test("a runner's one look at its own parents waits longer than a request's lookup does, goes again when a ps is held up, and is over in 30 s", async (t) => {
+  const { ownThreadMarks } = await import('../../src/peer.ts');
+  const key = 'e'.repeat(64);
+  const rows = [{ pid: 20, ppid: 10 }, { pid: 10, ppid: 2 }];
+  // What the ps of each go's environments was given to run for.
+  const left: number[] = [];
+  const envOf = async (pids: number[], ms?: number) => {
+    left.push(ms!);
+    return new Map(pids.map((p) => [p, p === 10 ? `\0THREADBEAR_THREAD_KEY=${key}\0THREADBEAR_THREAD_ID=t1\0` : '\0']));
+  };
+  t.mock.timers.enable({ apis: ['setTimeout', 'Date'] });
+  // Moves the clock on until the look is over, letting what it waits on run between, and
+  // keeps how long that took.
+  let spent = 0;
+  const over = async <T>(look: Promise<T>) => {
+    let ended = false;
+    look.then(() => { ended = true; }, () => { ended = true; });
+    spent = 0;
+    while (!ended && spent < 300_000) {
+      t.mock.timers.tick(100);
+      spent += 100;
+      await new Promise((r) => setImmediate(r));
+    }
+    return look;
+  };
+  // The limit each ps was given, one for each time the table was asked for.
+  const asked: number[] = [];
+  type Rows = { pid: number; ppid: number }[];
+  const table = (answer: (n: number) => Promise<Rows>) => (ms: number) => {
+    asked.push(ms);
+    return answer(asked.length);
+  };
+  const never = () => new Promise<Rows>(() => {});
+  const after = (ms: number) => new Promise<Rows>((r) => setTimeout(() => r(rows), ms));
+  // The table takes 8 s: past a request's 6 s, inside the runner's own first go.
+  const own = await over(ownThreadMarks({ env: {}, platform: 'linux', self: 20, table: table(() => after(8000)), envOf }));
+  assert.deepEqual([...own.keys], [key]);
+  assert.deepEqual([...own.ids], ['t1']);
+  assert.equal(asked.length, 1, 'one go was enough');
+  assert.deepEqual(left, [2000], 'the environments were given what was left of the go');
+  // The first ps never answers, the next does at once: it is found, not given up on.
+  asked.length = 0;
+  left.length = 0;
+  const held = await over(ownThreadMarks({ env: {}, platform: 'linux', self: 20, table: table((n) => (n === 1 ? never() : Promise.resolve(rows))), envOf }));
+  assert.deepEqual([...held.keys], [key]);
+  assert.equal(asked.length, 2);
+  assert.deepEqual(left, [10_000], 'the next go has its whole limit');
+  // A go's limit is for the table and the environments together: a table that comes back
+  // at 9 s and environments that never do end the go at 10 s, not 10 s after the 9.
+  asked.length = 0;
+  left.length = 0;
+  const stalled = await over(ownThreadMarks({ env: {}, platform: 'linux', self: 20, table: table(() => after(9000)), envOf: (_pids, ms) => { left.push(ms!); return new Promise(() => {}); } }));
+  assert.deepEqual([...stalled.keys], []);
+  assert.equal(asked.length, 3);
+  assert.deepEqual(left, [1000, 1000, 1000], 'their ps may run for what the table left of the go, no longer');
+  assert.ok(spent <= 30_100, `three goes of 10 s took ${spent} ms`);
+  // A look that never answers still ends, after its goes, and leaves only the runner's own
+  // environment's. Each ps is given its go's limit, to be stopped at: none is left running
+  // beside the next.
+  asked.length = 0;
+  const warned: string[] = [];
+  const none = await over(ownThreadMarks({ env: {}, platform: 'linux', self: 20, table: table(never), envOf, log: { ...nullLogger, warn: (m: string) => { warned.push(m); } } }));
+  assert.deepEqual([...none.keys], []);
+  assert.deepEqual(asked, [10_000, 10_000, 10_000], 'it went three times');
+  assert.equal(warned.length, 1, 'it says so, once');
+  assert.ok(spent <= 30_100, `three goes of 10 s took ${spent} ms`);
+  // And the length is the caller's to give (the real-lookup tests give a loaded machine's).
+  asked.length = 0;
+  const short = await over(ownThreadMarks({ env: {}, platform: 'linux', self: 20, lookupMs: 100, table: table(never), envOf }));
+  assert.deepEqual([...short.keys], []);
+  assert.deepEqual(asked, [100, 100, 100]);
+  assert.ok(spent <= 400, `three goes of 100 ms took ${spent} ms`);
+});
+
+// The ps for a go's environments is what ends a go on time, and it is given its limit at the reader
+// a Mac really uses, which a test with its own reader doesn't reach.
+test("a Mac's reader of environments gives both its ps the limit it is asked for, and its own when it isn't", async (t) => {
+  const { realEnvsOf } = await import('../../src/peer.ts');
+  const limits: unknown[] = [];
+  const real = cp.execFile;
+  const ps = t.mock.method(cp, 'execFile', (_file: string, _args: string[], options: { timeout?: number }, done: (err: Error | null, out: string) => void) => {
+    limits.push(options.timeout);
+    done(null, '');
+    return {};
+  });
+  syncBuiltinESMExports();
+  try {
+    const envOf = realEnvsOf('darwin', undefined, 10_000)!;
+    await envOf([1, 2], 2500);
+    assert.deepEqual(limits, [2500, 2500], 'what the caller had left');
+    limits.length = 0;
+    await envOf([1, 2]);
+    assert.deepEqual(limits, [10_000, 10_000], "the reader's own, when the caller gave none");
+  } finally {
+    ps.mock.restore();
+    syncBuiltinESMExports();
+  }
+  // Nothing after this may be running a pretend ps.
+  assert.equal(cp.execFile, real);
+  assert.equal((await import('node:child_process')).execFile, real);
 });
 
 // Daybreak finding 137, for real: a Full thread's process talks to
@@ -1226,16 +1373,16 @@ test("tb runner's check: can't tell is refused, a thread needs its own runner to
   }
 });
 
-test("tb runner from a limited thread's CLI, its key wiped, no ps on PATH and THREADBEAR_URL at nothing, is refused before any key is read", async (t) => {
-  if (process.platform === 'win32') return t.skip("Windows can't read a parent's environment: tb runner there is always refused, as above");
+// What `tb runner` does with a limited thread's key wiped, whatever `ps` is on its PATH: a fake
+// one that says nothing (exit 0) or fails (exit 1), or none. Each of the three is a test of its
+// own, its five tb runs together: the fifteen in one test (each starts the tb CLI twice) took 190
+// to 300 s on a loaded Mac, and went past the 300 s cap in 3 of 5 full suite runs.
+async function refusedWithNoPs(ps: number | undefined) {
   let from: string | undefined;
   const { h, server, token, port } = await serve({ callerOf: async () => peerOf(from) });
   const me = thread(h, 'auto');
-  // A fake ps that says nothing, and one that fails, on PATH.
-  const bin = fs.mkdtempSync(path.join(process.env.TMPDIR ?? '/tmp', 'tb-fakeps-'));
-  fs.writeFileSync(path.join(bin, 'ps'), '#!/bin/sh\nexit 0\n', { mode: 0o755 });
-  const failing = fs.mkdtempSync(path.join(process.env.TMPDIR ?? '/tmp', 'tb-fakeps-'));
-  fs.writeFileSync(path.join(failing, 'ps'), '#!/bin/sh\nexit 1\n', { mode: 0o755 });
+  const bin = ps === undefined ? '' : fs.mkdtempSync(path.join(process.env.TMPDIR ?? '/tmp', 'tb-fakeps-'));
+  if (bin) fs.writeFileSync(path.join(bin, 'ps'), `#!/bin/sh\nexit ${ps}\n`, { mode: 0o755 });
   // The backend tb runner would use, which must hear nothing.
   const http = await import('node:http');
   let heard = 0;
@@ -1248,30 +1395,31 @@ test("tb runner from a limited thread's CLI, its key wiped, no ps on PATH and TH
   writeRunnerJson(h.home, { ...readRunnerJson(h.home), port });
   try {
     from = me.id;
-    for (const pathDir of ['', bin, failing]) {
-      for (const sub of [['list'], ['revoke', 'x', '--purge'], ['add', 'x'], ['rotate-owner'], ['logins']]) {
-        // The "CLI": a process with the thread's key, which starts tb with it wiped.
-        const script = `const {spawn}=require('child_process');const p=spawn(process.execPath,${JSON.stringify([TB, 'runner', ...sub])},{env:{...process.env,THREADBEAR_THREAD_KEY:'',THREADBEAR_THREAD_ID:'',PATH:${JSON.stringify(pathDir)},THREADBEAR_URL:'ws://127.0.0.1:1/rpc'},stdio:'inherit'});p.on('exit',(c)=>process.exit(c??9));`;
-        let out = '';
-        const cli = spawn(process.execPath, ['-e', script], {
-          env: { ...process.env, THREADBEAR_HOME: h.home, THREADBEAR_RUNNER_HOME: h.home, THREADBEAR_PORT: '1', THREADBEAR_THREAD_ID: me.id, THREADBEAR_THREAD_KEY: threadKey(token, me.id), THREADBEAR_SYNC_URL: `http://127.0.0.1:${(backend.address() as { port: number }).port}` },
-          stdio: ['ignore', 'pipe', 'pipe'],
-        });
-        cli.stdout.on('data', (d) => (out += d));
-        cli.stderr.on('data', (d) => (out += d));
-        const code = await new Promise<number | null>((r) => cli.once('exit', r));
-        assert.equal(code, 1, `${pathDir || 'no PATH'} ${sub.join(' ')}: ${out}`);
-        assert.match(out, /on auto|Full access|isn't pointed|couldn't tell|own data folder/, out);
-      }
-    }
+    await Promise.all([['list'], ['revoke', 'x', '--purge'], ['add', 'x'], ['rotate-owner'], ['logins']].map(async (sub) => {
+      // The "CLI": a process with the thread's key, which starts tb with it wiped.
+      const script = `const {spawn}=require('child_process');const p=spawn(process.execPath,${JSON.stringify([TB, 'runner', ...sub])},{env:{...process.env,THREADBEAR_THREAD_KEY:'',THREADBEAR_THREAD_ID:'',PATH:${JSON.stringify(bin)},THREADBEAR_URL:'ws://127.0.0.1:1/rpc'},stdio:'inherit'});p.on('exit',(c)=>process.exit(c??9));`;
+      let out = '';
+      const cli = spawn(process.execPath, ['-e', script], {
+        env: { ...process.env, THREADBEAR_HOME: h.home, THREADBEAR_RUNNER_HOME: h.home, THREADBEAR_PORT: '1', THREADBEAR_THREAD_ID: me.id, THREADBEAR_THREAD_KEY: threadKey(token, me.id), THREADBEAR_SYNC_URL: `http://127.0.0.1:${(backend.address() as { port: number }).port}` },
+        stdio: ['ignore', 'pipe', 'pipe'],
+      });
+      cli.stdout.on('data', (d) => (out += d));
+      cli.stderr.on('data', (d) => (out += d));
+      const code = await new Promise<number | null>((r) => cli.once('exit', r));
+      assert.equal(code, 1, `${sub.join(' ')}: ${out}`);
+      assert.match(out, /on auto|Full access|isn't pointed|couldn't tell|own data folder/, out);
+    }));
     assert.equal(heard, 0, 'the backend heard nothing');
   } finally {
     await server.close();
     backend.close();
-    fs.rmSync(bin, { recursive: true, force: true });
-    fs.rmSync(failing, { recursive: true, force: true });
+    if (bin) fs.rmSync(bin, { recursive: true, force: true });
   }
-});
+}
+
+for (const [label, ps] of [['no ps', undefined], ['a ps that says nothing', 0], ['a ps that fails', 1]] as const) {
+  test(`tb runner from a limited thread's CLI, its key wiped, ${label} on PATH and THREADBEAR_URL at nothing, is refused before any key is read`, { skip: process.platform === 'win32' ? "Windows can't read a parent's environment: tb runner there is always refused, as above" : false }, () => refusedWithNoPs(ps));
+}
 
 test('a draining server takes the same care with a thread as the main one', async () => {
   let from: string | undefined;
@@ -1545,7 +1693,7 @@ test("ps's environments: one line a process, a line break in a value can't make 
 // On Windows too, where the runner reads environments through its helper.
 test('two runners: tb from a limited thread on A pointed at B is turned away by B; a terminal, and the thread on A, still work', async () => {
   const { threadOfSocket, ownThreadMarks } = await import('../../src/peer.ts');
-  const own = await ownThreadMarks();
+  const own = await ownThreadMarks({ lookupMs: PATIENCE_MS });
   // Runner A knows its CLIs' pids; B knows none of them.
   const cliPids = new Map<number, string>();
   let tokenA = '';

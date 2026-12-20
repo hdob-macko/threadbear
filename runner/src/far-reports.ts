@@ -17,6 +17,8 @@ import { atomicWriteFileSync } from './fsutil.ts';
 import { AGENT_MESSAGE_PREFIX, sentByAgent, type PermissionMode } from './protocol.ts';
 import { ceilingMode } from './runner/ceiling.ts';
 import { holdOfNote, isModeLiftNote } from './runner/outside.ts';
+import { senderPrefix } from './runner/nested.ts'; // hwt: messaged watches
+import { HWT_NOT_HELD } from './hwt/not-held.ts'; // hwt: messaged watches
 
 type Rec = {
   threadId: string;
@@ -61,10 +63,13 @@ type Rec = {
   // When replies were passed on lately, to cap them.
   sends?: number[];
   // hwt: watched because an agent here messaged it, not because this Mac
-  // started it. Only a turn with a row after afterSeq (the thread's newest
-  // row as the message went) counts, and the watch ends with that one reply.
+  // started it. It owes the one turn its message went into: the one with
+  // the message's row (after afterSeq, the thread's newest row as it went),
+  // kept as owedTurn once found. The watch ends with that turn's reply.
   messaged?: true;
   afterSeq?: number;
+  owedTurn?: string;
+  owedSeq?: number;
 };
 
 // A message row as the backend keeps it (relay.ts RelayRow).
@@ -112,6 +117,8 @@ const STARTER_GONE_MS = 24 * 3600_000;
 const MAX_PER_DAY = 40;
 const MAX_REPLY = 20_000;
 const RUNNING = new Set(['running', 'starting', 'waiting']);
+// hwt: how long a messaged watch waits for its message to reach a turn there.
+const OWED_WAIT_MS = 7 * 24 * 3600_000;
 
 // What's been passed on, to tell whether another process passed on more.
 const mark = (r: Rec) => `${r.sentTurn ?? ''}:${JSON.stringify(r.hashes ?? {})}`;
@@ -223,6 +230,88 @@ export class FarReports {
     };
   }
 
+  /**
+   * hwt: a messaged thread's one reply: the turn its message went into, the
+   * one with the message's row. Not the first turn with a row after the
+   * line: one that had ended there before the message can still be reaching
+   * the backend, and its reply went back instead (19 Dec review, finding 3).
+   * Waits until the thread's holds are all read, so a long thread's reply
+   * isn't held back only for being long. False once passed on or let go.
+   */
+  private async lookMessaged(rec: Rec, title: string | undefined, newest: FarRow[], running: boolean, now: number, before: string): Promise<boolean> {
+    const owed = await this.owedRows(rec, newest);
+    if (!owed) {
+      // Refused there, or kept for Harry and never let through.
+      if (now - rec.at <= OWED_WAIT_MS) return true;
+      this.deps.log.warn("stopped waiting for the reply to a message to another runner's thread", { threadId: rec.threadId, starter: rec.starter });
+      return false;
+    }
+    const { turn, rows, ended } = owed;
+    // Ended once a later turn has a row. The newest turn isn't while the
+    // thread runs, and goes once a second look finds it the same, as look's.
+    if (!ended && running) return true;
+    const reply = replyOf(rows, turn);
+    // Kept while its holds are read, so the next look goes straight on.
+    if (!ended) {
+      const key = `${turn}:${hash(reply)}`;
+      if (rec.pending !== key) {
+        rec.pending = key;
+        rec.nextAt = 0;
+        return true;
+      }
+    }
+    // Passed on by the other runner of a handover, which let it go.
+    const there = this.read().get(rec.threadId);
+    if (!there) return false;
+    if (mark(there) !== before || !this.deps.active()) return true;
+    if (!(await this.readHolds(rec))) {
+      rec.nextAt = 0;
+      return true;
+    }
+    const seqs = rows.filter((r) => r.turn === turn).map((r) => r.seq);
+    const outside = (typeof rec.outside === 'string' && rec.outside ? rec.outside : undefined) ?? this.heldFor(rec, turn, Math.min(...seqs), Math.max(...seqs), true);
+    this.deps.deliver(rec.starter, farReportText({ title: title ?? 'a thread', threadId: rec.threadId, runnerName: rec.runnerName, reply, messaged: true }), ceilingMode(rec.by), outside);
+    return false;
+  }
+
+  // hwt: the turn a messaged thread owes, rows enough for its reply and
+  // holds, and whether a later turn has started there; undefined until the
+  // message has a row in a turn there. Its row starts with the line
+  // send_message puts first, with the sender's short id (senderPrefix):
+  // only a runner writes a row's turn, and nobody else's line has that id.
+  // The newest page is enough unless a page of rows has come since.
+  private async owedRows(rec: Rec, newest: FarRow[]): Promise<{ turn: string; rows: FarRow[]; ended: boolean } | undefined> {
+    const after = rec.afterSeq ?? 0;
+    const id8 = rec.starter.slice(0, 8);
+    const take = (found: FarRow[]) => {
+      const r = rec.owedTurn ? undefined : found.find((x) => x.role === 'user' && x.seq > after && x.turn && senderPrefix(x.text) === id8);
+      if (r) {
+        rec.owedTurn = r.turn;
+        rec.owedSeq = r.seq;
+      }
+    };
+    take(newest);
+    let rows = newest;
+    if (newest.length >= ROWS && newest[0]!.seq > (rec.owedSeq ?? after + 1)) {
+      const read: FarRow[] = [];
+      let from = rec.owedSeq !== undefined ? rec.owedSeq - 1 : after;
+      for (let i = 0; i < NOTE_PAGES; i++) {
+        const page = await this.deps.rowsAfter(rec.threadId, from);
+        read.push(...page.rows);
+        take(page.rows);
+        if (rec.owedTurn && page.rows.some((r) => r.seq > rec.owedSeq! && r.turn && r.turn !== rec.owedTurn)) break;
+        if (!page.hasMore || !page.rows.length) break;
+        from = page.rows[page.rows.length - 1]!.seq;
+      }
+      const seen = new Set(read.map((r) => r.seq));
+      rows = [...read, ...newest.filter((r) => !seen.has(r.seq))].sort((a, b) => a.seq - b.seq);
+    }
+    const turn = rec.owedTurn;
+    if (!turn || rec.owedSeq === undefined) return undefined;
+    const owedSeq = rec.owedSeq;
+    return { turn, rows, ended: rows.some((r) => r.seq > owedSeq && r.turn && r.turn !== turn) };
+  }
+
   watching(): string[] {
     return [...this.read().keys()];
   }
@@ -282,7 +371,8 @@ export class FarReports {
       }
       for (const r of rows) {
         if (read !== undefined && r.seq <= read) continue;
-        const said = r.role === 'note' ? holdOfNote(r.text) : undefined;
+        // hwt: its runner saying nothing holds it back counts as a lift (hwt/not-held.ts).
+        const said = r.role === 'note' ? (r.text === HWT_NOT_HELD ? null : holdOfNote(r.text)) : undefined;
         if (said !== undefined) holds.push({ seq: r.seq, ...(said ? { held: said } : {}), ...(said === null && isModeLiftNote(r.text) ? { byMode: true, ...(r.turn ? { turn: r.turn } : {}) } : {}) });
         else if (holds.at(-1)?.gap && r.role === 'user' && (r.origin === undefined || r.origin === 'phone') && !sentByAgent(r.text)) holds.push({ seq: r.seq });
       }
@@ -349,9 +439,8 @@ export class FarReports {
     if (this.deps.has(rec.starter)) rec.starterAt = now;
     else return now - (rec.starterAt ?? rec.at) <= STARTER_GONE_MS;
     const rows = await this.deps.rows(rec.threadId);
-    // A messaged thread's turns from before the message aren't this Mac's business.
-    const after = rec.messaged ? (rec.afterSeq ?? 0) : undefined;
-    const turns = turnsOf(rows).filter((t) => after === undefined || rows.some((r) => r.turn === t && r.seq > after));
+    if (rec.messaged) return this.lookMessaged(rec, row.title, rows, running, now, before); // hwt
+    const turns = turnsOf(rows);
     // While it runs, its newest turn isn't done.
     const done = running ? turns.slice(0, -1) : turns;
     const from = rec.sentTurn ? turns.indexOf(rec.sentTurn) : -1;
@@ -391,10 +480,8 @@ export class FarReports {
         allRead ??= await this.readHolds(rec);
         const seqs = rows.filter((r) => r.turn === turn).map((r) => r.seq);
         const outside = (typeof rec.outside === 'string' && rec.outside ? rec.outside : undefined) ?? this.heldFor(rec, turn, Math.min(...seqs), Math.max(...seqs), allRead);
-        this.deps.deliver(rec.starter, farReportText({ title: row.title ?? 'a thread', threadId: rec.threadId, runnerName: rec.runnerName, reply, again: hashes[turn] !== undefined, messaged: rec.messaged }), ceilingMode(rec.by), outside);
+        this.deps.deliver(rec.starter, farReportText({ title: row.title ?? 'a thread', threadId: rec.threadId, runnerName: rec.runnerName, reply, again: hashes[turn] !== undefined }), ceilingMode(rec.by), outside);
         rec.sends.push(now);
-        // One reply to one message: that's all a messaged thread owes.
-        if (rec.messaged) return false;
       }
       if (turns.indexOf(turn) > turns.indexOf(rec.sentTurn ?? '')) rec.sentTurn = turn;
       hashes[turn] = hash(reply);

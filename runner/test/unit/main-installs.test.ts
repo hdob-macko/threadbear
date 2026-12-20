@@ -32,7 +32,11 @@ function installed(pkg: object = { name: 'runner' }) {
   fs.writeFileSync(npm, `#!/bin/sh
 test -f '${root}/fail' && exit 1
 echo "$PWD $*" >> '${root}/npm-runs'
-test -f '${root}/slow' && sleep 1
+if test -f '${root}/slow'; then
+  # 'hang' never ends (exec: the signal that stops it reaches the sleep itself, which holds npm's pipes).
+  test "$(cat '${root}/slow')" = hang && exec sleep 600
+  sleep 1
+fi
 mkdir -p node_modules
 cp package-lock.json node_modules/.package-lock.json
 cp package.json node_modules/seen-package.json
@@ -186,9 +190,13 @@ test('a failed install is tried again; one npm leaves short of the lock is not',
 test('an install that runs out of time is stopped, and the old one stays', { skip: noInstalls }, async () => {
   const t = installed();
   t.moveLock();
-  fs.writeFileSync(path.join(t.root, 'slow'), '');
+  // An npm that never ends, so only the deadline stops it. The deadline
+  // starts when the child has the lock, and a folder is skipped once it has
+  // passed: at 300 ms a loaded machine used it up before the child had got
+  // to npm, which said nothing at all instead of "npm ci failed".
+  fs.writeFileSync(path.join(t.root, 'slow'), 'hang');
   const said: string[] = [];
-  assert.equal(await t.refresh({ workMs: 300 }, said), false);
+  assert.equal(await t.refresh({ workMs: 3000 }, said), false);
   assert.match(said.join('\n'), /no new node_modules, as npm ci failed/);
   assert.ok(fs.existsSync(path.join(t.dir, 'node_modules/a/index.js')));
   const left = fs.readdirSync(builds).filter((f) => !f.endsWith('.lock')).flatMap((f) => fs.readdirSync(path.join(builds, f)));

@@ -16,7 +16,7 @@ function onHost(checkExit: number, df: string, opts: { hang?: boolean; leave?: s
   fs.copyFileSync(path.join(path.dirname(SCRIPT), 'limit-step.mjs'), path.join(copy, 'scripts', 'limit-step.mjs'));
   fs.mkdirSync(path.join(copy, 'runner', 'scripts'), { recursive: true });
   fs.copyFileSync(path.join(path.dirname(SCRIPT), '..', 'runner', 'scripts', 'find-node.sh'), path.join(copy, 'runner', 'scripts', 'find-node.sh'));
-  fs.writeFileSync(path.join(copy, 'check.sh'), `#!/bin/bash\necho made >"$TMPDIR/big"\n${opts.body ?? ''}${opts.hang ? 'sleep 60\n' : ''}${opts.leave ? `mkdir -p "$TMPDIR/wt"; (cd "$TMPDIR/wt" && exec sleep 300) >/dev/null 2>&1 </dev/null &\necho $! >'${opts.leave}'\n(exec sleep 300) >/dev/null 2>&1 </dev/null &\necho $! >>'${opts.leave}'\n` : ''}exit ${checkExit}\n`, { mode: 0o755 });
+  fs.writeFileSync(path.join(copy, 'check.sh'), `#!/bin/bash\necho made >"$TMPDIR/big"\n${opts.body ?? ''}${opts.hang ? 'sleep 300\n' : ''}${opts.leave ? `mkdir -p "$TMPDIR/wt"; (cd "$TMPDIR/wt" && exec sleep 300) >/dev/null 2>&1 </dev/null &\necho $! >'${opts.leave}'\n(exec sleep 300) >/dev/null 2>&1 </dev/null &\necho $! >>'${opts.leave}'\n` : ''}exit ${checkExit}\n`, { mode: 0o755 });
   const nodeBin = path.join(home, '.nvm', 'versions', 'node', 'v24.0.0', 'bin');
   fs.mkdirSync(nodeBin, { recursive: true });
   fs.symlinkSync(process.execPath, path.join(nodeBin, 'node'));
@@ -113,12 +113,18 @@ test('--on-host stops what the run left working in its temp folder or its copy',
 // connections and a check sat in its ssh for 79 minutes, holding every landing.
 const quickPing = { THREADBEAR_CHECK_PING_SECS: '1', THREADBEAR_CHECK_PING_MISSES: '2' };
 
+// The hung checks here sleep 300 s, so one left to wait out its hang takes longer
+// than that. These runs are 18 to 45 s on a quiet Mac and took 150 to 230 s in a full
+// suite with others running (it spawns dozens of processes), so the bound sits just
+// under the hang, not near what a quiet machine does.
+const NOT_WAITED_OUT_MS = 280_000;
+
 test('a host that stops answering during the check is dropped, and the next one runs it', () => {
   const s = setup({ h1: { state: 'free', hang: true }, h2: { state: 'free' } });
   const started = Date.now();
   const r = s.run('h1,h2', 3600, '', quickPing);
   assert.equal(r.status, 0, r.stdout + r.stderr);
-  assert.ok(Date.now() - started < 60_000, 'not left to wait out the hang');
+  assert.ok(Date.now() - started < NOT_WAITED_OUT_MS, 'not left to wait out the hang');
   assert.match(r.stderr, /h1 stopped answering over ssh \(2 tries in a row, 1 s apart, couldn't log in\); trying the others\./);
   assert.match(r.stdout, /ran on h2 now/);
   assert.match(r.ssh, /^-O exit h1$/m, "h1's shared connection is closed");
@@ -177,7 +183,7 @@ test('--on-host stops a run past its own limit, so a host this Mac gave up on fr
   const { r } = onHost(0, macDf(100 * GiB), { hang: true, env: { THREADBEAR_CHECK_HOST_MAX_SECS: '2', THREADBEAR_LIMIT_STEP_SAMPLE: 'off' } });
   // Not 124, which this Mac takes for a host that dropped out.
   assert.equal(r.status, 1, r.stdout + r.stderr);
-  assert.ok(Date.now() - started < 40_000);
+  assert.ok(Date.now() - started < NOT_WAITED_OUT_MS);
   assert.match(r.stdout, /limit-step: error: still going after 2 s/);
 });
 
@@ -186,7 +192,7 @@ test('a hung check that ignores SIGTERM is still killed, and the next host runs 
   const started = Date.now();
   const r = s.run('h1,h2', 3600, '', quickPing);
   assert.equal(r.status, 0, r.stdout + r.stderr);
-  assert.ok(Date.now() - started < 60_000, `took ${Date.now() - started} ms`);
+  assert.ok(Date.now() - started < NOT_WAITED_OUT_MS, `took ${Date.now() - started} ms`);
   assert.match(r.stdout, /ran on h2 now/);
 });
 

@@ -234,7 +234,9 @@ test("Mike's runner signs with the weekly key, and a fork takes it", async () =>
   assert.equal((await upstreamFor(w.theirs, w.home, clock).check()).release?.tag, tag);
 });
 
-test("the release key signs instead until forks have the check, when the weekly key's run out, is revoked, isn't its key's, or doesn't vouch for the key files", { timeout: 240_000 }, async () => {
+// Each of these makes keys and tags with ssh-keygen and git, a process at a time: 50 to 170 s
+// in a full suite run on a busy Mac, the slowest at 72% of the 240 s they had.
+test("the release key signs instead until forks have the check, when the weekly key's run out, is revoked, isn't its key's, or doesn't vouch for the key files", { timeout: 600_000 }, async () => {
   for (const how of ['no check yet', 'ran out', 'revoked', 'mismatched', 'key change'] as const) {
     const w = world();
     if (how === 'no check yet') {
@@ -265,13 +267,22 @@ test("the release key signs instead until forks have the check, when the weekly 
 
 // From 29 Nov to 1 Dec 2026 no release went out: named by Perth's day, the
 // weekly key waited for UTC's to match, and main only settled after that.
-test("Mike's runner signs with the weekly key while its local day isn't UTC's, naming it UTC's", async () => {
+test("Mike's runner signs with the weekly key while its local day isn't UTC's, naming it UTC's", async (t) => {
   const w = world();
   readyToDelegate(w);
-  // A moment whose local day isn't UTC's, if this machine has one: 23:30
-  // UTC east of Greenwich, 00:30 UTC west, a day or two back.
+  // In Perth's zone, whatever this machine's: in Greenwich's (this Mac's, in
+  // winter) no moment has a local day other than UTC's, and the test used to
+  // end here having tested nothing.
+  const zone = process.env.TZ;
+  process.env.TZ = 'Australia/Perth';
+  t.after(() => {
+    if (zone === undefined) delete process.env.TZ;
+    else process.env.TZ = zone;
+  });
+  // A moment whose local day isn't UTC's: 23:30 UTC east of Greenwich, 00:30
+  // UTC west, a day or two back.
   const off = new Date().getTimezoneOffset();
-  if (off === 0) return;
+  assert.ok(off < 0, `Perth is east of Greenwich, got ${off}`);
   const d = new Date(Date.now() - 2 * 24 * 60 * 60_000);
   const at = Date.UTC(d.getUTCFullYear(), d.getUTCMonth(), d.getUTCDate(), off < 0 ? 23 : 0, 30);
   // Committed a couple of hours before, so main has settled by then.
@@ -288,7 +299,7 @@ test("Mike's runner signs with the weekly key while its local day isn't UTC's, n
 
 // Codex's and Gemini's reviews: tags that will never verify mustn't hold
 // every check's places, or a release revoking a key stays out of sight.
-test("a flood of tags that never verify doesn't hide a revocation, not even for a check", { timeout: 240_000 }, async () => {
+test("a flood of tags that never verify doesn't hide a revocation, not even for a check", { timeout: 600_000 }, async () => {
   const w = world();
   const up = forkAt(w);
   assert.equal((await up.check()).release?.tag, 'release/2026-10-01', 'what the fork had');
@@ -379,7 +390,7 @@ test('revokedPath is where a fork keeps revoked keys', () => {
 
 // Codex's reviews: a weekly key's release is taken only in its week, so
 // however the tags are arranged, a leaked one is good for that long.
-test("a weekly key's release isn't taken once its week is over, fresh copy or not", { timeout: 240_000 }, async () => {
+test("a weekly key's release isn't taken once its week is over, fresh copy or not", { timeout: 600_000 }, async () => {
   const w = world();
   const leaked = weekly(w, 'leaked', '20261102Z:20261110Z');
   commit(w.mike, 'b.txt', 'Something bad');
@@ -391,7 +402,7 @@ test("a weekly key's release isn't taken once its week is over, fresh copy or no
 });
 
 // Twenty-five signed tags: git on Windows CI takes over a minute for them.
-test('a copy away for weeks catches up', { timeout: 240_000 }, async () => {
+test('a copy away for weeks catches up', { timeout: 600_000 }, async () => {
   const w = world();
   const up = upstreamFor(w.theirs, w.home);
   assert.equal((await up.check()).release?.tag, 'release/2026-10-01');
@@ -422,7 +433,7 @@ test("an older release read for revocations doesn't let a waiting key in", () =>
 });
 
 // Twenty-two signed tags: git on Windows CI takes over a minute for them.
-test("a run of weekly keys' releases whose week is over doesn't keep a fork from older ones", { timeout: 240_000 }, async () => {
+test("a run of weekly keys' releases whose week is over doesn't keep a fork from older ones", { timeout: 600_000 }, async () => {
   const w = world();
   const real = release(w, 'release/2026-10-05', w.mikeKey.priv);
   const k = weekly(w, 'week', '20261006Z:20261014Z');
@@ -468,7 +479,7 @@ test("Mike's runner puts a quiet main out again before its weekly key's release 
 
 // Gemini's tenth look: weekly releases whose week is over still have their
 // revocations read, even when none of them can be taken.
-test("a revocation in weekly releases whose week is over still counts", { timeout: 240_000 }, async () => {
+test("a revocation in weekly releases whose week is over still counts", { timeout: 600_000 }, async () => {
   const w = world();
   const next = key(w.root, 'next');
   fs.appendFileSync(signersPath(w.home), fs.readFileSync(next.signers, 'utf8'));

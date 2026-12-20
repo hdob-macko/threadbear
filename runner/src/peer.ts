@@ -57,8 +57,9 @@ export type PeerDeps = {
 };
 
 // Every process's environment it could read, by pid; one it couldn't find
-// is left out.
-export type EnvsOf = (pids: number[]) => Promise<Map<number, string>>;
+// is left out. `ms`: how long a `ps` it starts may run, when the caller has less
+// than the reader's own limit to give.
+export type EnvsOf = (pids: number[], ms?: number) => Promise<Map<number, string>>;
 // Each process's Threadbear jobs by name; one that has gone is left out.
 export type JobsOf = (pids: number[]) => Promise<Map<number, string[]>>;
 
@@ -67,6 +68,18 @@ export type JobsOf = (pids: number[]) => Promise<Map<number, string[]>>;
 // gets longer: the app and tb wait a little on a loaded Mac instead of
 // reconnecting.
 const LOOKUP_MS = 6000;
+
+// What each go at the one look at the runner's own parents (ownThreadMarks) gets, the
+// process table and the environments together, and how many goes there are. The look is
+// made as the runner starts, with no connection waiting on it, so it can wait longer than
+// a request's: one that gives up leaves the thread that started a dev runner "foreign" to
+// it for good (4403). `ps -ax` reads the whole process table, and on a Mac making and
+// ending processes by the hundred (a test suite) it came back in under a second, or in
+// 17 s, or not in 30. So a go that runs out has its `ps` stopped and is made again: the
+// next is seldom held up the same way. The goes are 30 s at most, a third of what a start
+// gets to be listening before launch.mjs stops it (START_TIMEOUT_MS, 90 s).
+const OWN_LOOKUP_MS = 10_000;
+const OWN_LOOKUP_GOES = 3;
 
 // Who is at the far end of a connection, as the lookup found it: under a
 // thread's CLI, or not under any (a terminal, the app, the runner's own
@@ -568,10 +581,10 @@ const environHelper: EnvsOf = batched(async (pids) => parseEnviron(await win32He
 // The environment reader for this system: a Mac's /bin/ps, Linux's /proc,
 // Windows' helper (which reads each process's environment block from its
 // PEB, as a debugger does; Daybreak finding 177).
-function realEnvsOf(platform: NodeJS.Platform, procRoot: string | undefined, ms: number): EnvsOf | undefined {
+export function realEnvsOf(platform: NodeJS.Platform, procRoot: string | undefined, ms: number): EnvsOf | undefined {
   if (platform === 'win32') return environHelper;
   if (platform === 'linux') return (pids) => procEnvs(pids, procRoot);
-  return (pids) => psEnvs(pids, ms);
+  return (pids, left) => psEnvs(pids, left ?? ms);
 }
 
 // A Mac's: /bin/ps for them all, never one on PATH, once with their
@@ -752,8 +765,8 @@ async function keyedThreads(placed: { pid: number; thread?: string; below: numbe
 // under it may use this runner as the owner, as the thread could have
 // started it. A runner started by launchd, systemd or a terminal has none.
 // Read once, as it starts, while its parents are still there to read; a
-// look that fails leaves only its own environment's.
-export async function ownThreadMarks(deps: { env?: NodeJS.ProcessEnv; platform?: NodeJS.Platform; table?: () => Promise<ProcRow[]>; envOf?: EnvsOf; jobsOf?: JobsOf; self?: number; log?: Logger } = {}): Promise<OwnMarks> {
+// look that fails (every one of its OWN_LOOKUP_GOES) leaves only its own environment's.
+export async function ownThreadMarks(deps: { env?: NodeJS.ProcessEnv; platform?: NodeJS.Platform; table?: (ms: number) => Promise<ProcRow[]>; envOf?: EnvsOf; jobsOf?: JobsOf; self?: number; log?: Logger; lookupMs?: number } = {}): Promise<OwnMarks> {
   const env = deps.env ?? process.env;
   const keys = new Set<string>();
   const ids = new Set<string>();
@@ -775,15 +788,25 @@ export async function ownThreadMarks(deps: { env?: NodeJS.ProcessEnv; platform?:
       deps.log?.warn("could not read the runner's own jobs", { error: String(e) });
     }
   }
-  const envOf = deps.envOf ?? realEnvsOf(platform, undefined, LOOKUP_MS);
+  const lookMs = deps.lookupMs ?? OWN_LOOKUP_MS;
+  const envOf = deps.envOf ?? realEnvsOf(platform, undefined, lookMs);
   if (!envOf) return { keys, ids, jobs };
-  try {
-    const table = await deadline((deps.table ?? (platform === 'linux' ? () => procTable() : platform === 'win32' ? async () => parseProcesses(await win32Helper().ask('processes')) : psTable))(), LOOKUP_MS);
-    const pids = lookedAtLoosely(deps.self ?? process.pid, table);
-    const envs = await deadline(envOf(pids), LOOKUP_MS);
-    for (const text of envs.values()) add(text);
-  } catch (e) {
-    deps.log?.warn("could not read the thread keys of the runner's own parents", { error: String(e) });
+  const tableOf = deps.table ?? (platform === 'linux' ? () => procTable() : platform === 'win32' ? async () => parseProcesses(await win32Helper().ask('processes')) : psTable);
+  // One go: the table, then the environments of the processes in it. Its limit covers both:
+  // the `ps` of the table is given it to stop at (psTable), and those of the environments
+  // what is left of it, so a go that runs out leaves none running beside the next.
+  const look = async () => {
+    const began = Date.now();
+    const table = await tableOf(lookMs);
+    return envOf(lookedAtLoosely(deps.self ?? process.pid, table), Math.max(1, lookMs - (Date.now() - began)));
+  };
+  for (let go = 1; go <= OWN_LOOKUP_GOES; go++) {
+    try {
+      for (const text of (await deadline(look(), lookMs)).values()) add(text);
+      break;
+    } catch (e) {
+      if (go === OWN_LOOKUP_GOES) deps.log?.warn("could not read the thread keys of the runner's own parents", { error: String(e), goes: go });
+    }
   }
   return { keys, ids, jobs };
 }

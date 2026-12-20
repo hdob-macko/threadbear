@@ -710,7 +710,10 @@ test('user message sent during an unsolicited wake closes the wake immediately a
     alivePids: alive,
     withEndTurn: true,
     pollMs: 20,
-    settleMs: { endTurn: 600, endTurnWaitText: 600, text: 600, idle: 600 },
+    // Settle windows no loaded machine gets near: a follow-up that waited one
+    // out would take 20 s, so "at once" is anything under 10 s. (At 600 ms
+    // against a 500 ms bound, a busy machine took 686 ms to do nothing wrong.)
+    settleMs: { endTurn: 20_000, endTurnWaitText: 20_000, text: 20_000, idle: 20_000 },
   });
   try {
     const { thread } = rig.h.runner.create({
@@ -737,9 +740,9 @@ test('user message sent during an unsolicited wake closes the wake immediately a
     const t0 = Date.now();
     const followAsks = [{ question: 'Confirm the staging deploy looks good.' }];
     await rig.h.runner.send(thread.id, `direct_end_turn ${JSON.stringify({ headline: 'Follow-up answered', needs: 'you', asks: followAsks })}`);
-    await until(() => rig.h.events(thread.id).filter((e) => e.type === 'turn.completed').length === 2);
+    await until(() => rig.h.events(thread.id).filter((e) => e.type === 'turn.completed').length === 2, 30_000);
     const elapsed = Date.now() - t0;
-    assert.ok(elapsed < 500, `steered message should interrupt unsolicited wake immediately, took ${elapsed}ms`);
+    assert.ok(elapsed < 10_000, `steered message should interrupt unsolicited wake immediately, took ${elapsed}ms`);
 
     const evs = rig.h.events(thread.id);
     const completed = evs.filter((e) => e.type === 'turn.completed')[1];
@@ -1055,8 +1058,11 @@ test('unsolicited wake pauses settle while a Threadbear HTTP MCP call is in flig
     assert.equal(rig.h.events(thread.id).filter((e) => e.type === 'turn.completed').length, 1);
 
     resolveMcp('picked option A');
-    await until(() => rig.h.events(thread.id).filter((e) => e.type === 'turn.completed').length === 2);
+    await until(() => rig.h.events(thread.id).filter((e) => e.type === 'turn.completed').length === 2, 30_000);
     assert.equal(rig.h.events(thread.id).filter((e) => e.type === 'turn.completed')[1]?.outcome, 'completed');
+    // The thread goes idle just after its turn.completed is recorded, not
+    // with it: on a loaded machine the test looked in between.
+    await until(() => rig.h.runner.get(thread.id).status === 'idle', 30_000);
     assert.equal(rig.h.runner.get(thread.id).status, 'idle');
   } finally {
     await rig.close();
@@ -1148,7 +1154,10 @@ test('late wake end_turn while steered message awaits model setup is refused and
     withEndTurn: true,
     pollMs: 20,
     settleMs: { endTurn: 600, endTurnWaitText: 600, text: 600, idle: 600 },
-    env: { FAKE_ACP_SLOW_SET: '180' },
+    // The model setup holds the user's prompt for this long, and the stale
+    // wake end_turn has to arrive inside it: at 180 ms a loaded machine
+    // could be slower than that getting the gate to the agent.
+    env: { FAKE_ACP_SLOW_SET: '4000' },
   });
   try {
     const { thread } = rig.h.runner.create({
@@ -1176,7 +1185,7 @@ test('late wake end_turn while steered message awaits model setup is refused and
     const followAsks = [{ question: 'Confirm the staging deploy looks good.' }];
     await rig.h.runner.send(thread.id, `direct_end_turn ${JSON.stringify({ headline: 'User turn done', needs: 'you', asks: followAsks })}`);
     sendWakeGate(rig.session(), 'late-end-turn');
-    await until(() => rig.h.events(thread.id).filter((e) => e.type === 'turn.completed').length === 2);
+    await until(() => rig.h.events(thread.id).filter((e) => e.type === 'turn.completed').length === 2, 60_000);
 
     const evs = rig.h.events(thread.id);
     const endTurnCalls = evs.filter((e) => e.type === 'tool.call' && e.name === 'mcp__threadbear__end_turn');

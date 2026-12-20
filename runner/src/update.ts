@@ -1010,7 +1010,10 @@ export class RunnerUpdater {
       log.info('building a release of main', { commit: main.short, subject: main.subject, ...(passed ? { checksLeftOut: passed } : {}) });
       await Promise.resolve().then(() => this.deps.beforeBuild?.()).catch((e: unknown) => log.warn('could not free disk before the build', { error: String(e) }));
       if (this.stopped) return decision;
-      let result = await (this.deps.deploy ?? runDeploy)(path.join(dir, release.prefix), home, updateLogPath(home), release.checkout, { skipChecks: Boolean(passed) || hwtSkipFollowChecks(home), from: release.id }); // hwt: skip the full suite on follow-main (runner.json hwt.followMainChecks)
+      // hwt: on our fork the unit tests are left out once the checkout typechecks (hwt/follow-checks.ts).
+      const skipChecks = Boolean(passed) || (await hwtSkipFollowChecks(dir, release.prefix, home));
+      if (this.stopped) return decision;
+      let result = await (this.deps.deploy ?? runDeploy)(path.join(dir, release.prefix), home, updateLogPath(home), release.checkout, { skipChecks, from: release.id });
       if (this.stopped) return decision;
       // Counted per build tree, as failedAlready keys a failure, so a commit
       // that only fixes a test starts its own count (Codex, 9 Nov).

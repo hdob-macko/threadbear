@@ -46,7 +46,8 @@ test("the target's preview gives its guess and its logins, and says what would s
   assert.equal(ok.accountId, 'claude-1');
   assert.deepEqual(ok.accounts.map((a) => a.id), ['claude-1', 'claude-2']);
 
-  // Nowhere to go: the problem, and still the logins.
+  // Nowhere to go (no default folder to fall back to): the problem, and still the logins.
+  t.runner.cfg.defaults.cwd = '';
   const none = await t.runner.previewMove({ info: { ...base, cwd: '/Users/alex/nowhere-at-all', worktree: false }, self: 'T1' });
   assert.equal(none.problems.length, 1);
   assert.match(none.problems[0]!, /There's no folder/);

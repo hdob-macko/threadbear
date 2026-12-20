@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { makeHarness, tick, tmpDir } from '../helpers/fakes.ts';
 import { FakeClock } from '../../src/clock.ts';
 import { nullLogger } from '../../src/log.ts';
-import { SpareWeek, brief, burnRate, dueWindows, looksByItself, projections, samplesFrom, spareWeekBinding } from '../../src/spare-week.ts';
+import { SpareWeek, brief, burnRate, dueWindows, looksByItself, projections, samplesFrom, spareWeekBinding, threadStalled } from '../../src/spare-week.ts';
 import type { Account, Pool, UsageWindow } from '../../src/protocol.ts';
 import type { HistoryRow } from '../../src/usage-history.ts';
 
@@ -130,7 +130,9 @@ test("the brief names the login and its pool, asks before starting, and has noth
   const a = login('claude-2', [week(60, 18)], { note: 'Convex work only' });
   const pools: Pool[] = [{ id: 'convex', title: 'Convex', accountIds: ['claude-2'] }];
   const text = brief({ account: a, pools, projections: projections(a, () => [], NOW), stage: 'last-call', byHand: false, now: NOW });
-  assert.match(text, /claude-2@example\.com/);
+  // By the login's name, never its email (hwt, 19 Dec 2026).
+  assert.match(text, /The login: claude-2 /);
+  assert.doesNotMatch(text, /@example\.com/);
   assert.match(text, /"Convex work only"/);
   assert.match(text, /pool Convex/);
   assert.match(text, /last call/);
@@ -139,11 +141,41 @@ test("the brief names the login and its pool, asks before starting, and has noth
   assert.doesNotMatch(text, /Mike|dev\/me|misc/);
 });
 
+// hwt, 19 Dec 2026: the first message was all agent checklist, with ISO dates and the login's email.
+test('the first message opens with a plain summary for the person, then the full brief for the agent', () => {
+  const a = login('claude-4', [week(95, 5)]);
+  const ps = projections(a, () => [], NOW);
+  const text = brief({ account: a, pools: [], projections: ps, stage: 'last-call', byHand: false, now: NOW });
+  const [plain, ...agent] = text.split('\n\nFor the agent:\n');
+  assert.equal(agent.length, 1);
+  // Who, how much, when in their own time, and what happens next. Nothing of the agent's tools.
+  assert.match(plain!, /^claude-4's week is about to go partly unused: about \d+% of its weekly allowance would go unused, as it resets [^(]+ \(in about 5 hours\)\./);
+  assert.match(plain!, /suggest 2 to 4 jobs/);
+  assert.match(plain!, /ask before starting any/);
+  assert.doesNotMatch(plain!, /\d{4}-\d{2}-\d{2}T|list_accounts|end_turn|create_thread|@/);
+  assert.equal(plain!.split('\n').length, 1);
+  // The agent still gets all of it: the exact reset and the checklist.
+  assert.ok(agent[0]!.includes(iso(NOW + 5 * H)));
+  assert.match(agent[0]!, /What to do:/);
+  assert.match(agent[0]!, /end_turn/);
+  // Pressed by hand, it says so.
+  const byHand = brief({ account: a, pools: [], projections: ps, byHand: true, now: NOW });
+  assert.match(byHand, /^You pressed Find work for it on claude-4: about \d+% of its weekly allowance would go unused, as it resets /);
+  // A model's own week (resetting later than the main one) is named; with nothing to project yet there is still a plain first line.
+  const model = login('claude-4', [week(60, 20), week(80, 40, 'weekly_model', 'Weekly Fable')]);
+  assert.match(brief({ account: model, pools: [], projections: projections(model, () => [], NOW), byHand: false, now: NOW }), /; about \d+% of its Weekly Fable allowance would go unused/);
+  assert.match(brief({ account: login('claude-4', []), pools: [], projections: [], byHand: true, now: NOW }), /^claude-4's week may go partly unused\. The agent in this thread/);
+  // Asked again after an error: says why before anything else.
+  const again = brief({ account: a, pools: [], projections: ps, stage: 'last-call', byHand: false, again: true, now: NOW });
+  assert.match(again, /^The first try at this stopped with an error before it could start, so Threadbear is asking again\. claude-4's week is about to go partly unused/);
+});
+
 function rig(accounts: Account[], opts: { on?: boolean; looks?: boolean; home?: string; startId?: number } = {}) {
   const clock = new FakeClock(NOW);
   const started: { text: string; title: string; accountId: string; cwd?: string; why: string }[] = [];
-  const sent: { threadId: string; text: string }[] = [];
+  const sent: { threadId: string; text: string; wakeReason?: string }[] = [];
   const archived = new Set<string>();
+  const stalled = new Set<string>();
   const s = { on: opts.on ?? true, looks: opts.looks ?? true, accounts };
   const home = opts.home ?? tmpDir('tb-spare-week-');
   const sw = new SpareWeek({
@@ -160,9 +192,10 @@ function rig(accounts: Account[], opts: { on?: boolean; looks?: boolean; home?: 
       return `t${(opts.startId ?? 0) + started.length}`;
     },
     open: (id) => !archived.has(id),
-    send: (threadId, text) => sent.push({ threadId, text }),
+    send: (threadId, text, wakeReason) => sent.push({ threadId, text, wakeReason }),
+    stalled: (id) => stalled.has(id) && !archived.has(id),
   });
-  return { sw, clock, started, sent, archived, s, home };
+  return { sw, clock, started, sent, archived, stalled, s, home };
 }
 
 test('an archived suggestion stays said after a restart and a jittered reset reading', () => {
@@ -214,6 +247,99 @@ test('the check starts one thread pinned to the login, and the last call goes to
   assert.equal(sent[0]!.threadId, 't1');
 });
 
+// hwt, 19 Dec 2026: claude-3 and claude-4 are signed in as one email, so both threads were titled
+// "Ideas for <that email>'s spare week", and the address sat in the title.
+test('two logins on one email each get a thread titled by login name, with no email in the title or the message', () => {
+  const email = 'shared@example.org';
+  const { sw, started } = rig([login('claude-3', [week(60, 20)], { email }), login('claude-4', [week(70, 20)], { email })]);
+  assert.equal(sw.check().length, 2);
+  assert.deepEqual(started.map((t) => t.title), ["Ideas for claude-3's spare week", "Ideas for claude-4's spare week"]);
+  assert.deepEqual(started.map((t) => t.accountId), ['claude-3', 'claude-4']);
+  for (const t of started) {
+    assert.doesNotMatch(t.title, /@|example\.org/);
+    assert.doesNotMatch(t.text, /@|example\.org/);
+  }
+  // By hand too, and for a login with no email at all.
+  const hand = rig([login('claude-4', [week(70, 120)], { email })], { on: false });
+  hand.sw.findWork('claude-4');
+  assert.equal(hand.started[0]!.title, "Ideas for claude-4's spare week");
+  const bare = rig([login('codex-1', [week(70, 20)], { email: undefined })]);
+  bare.sw.check();
+  assert.equal(bare.started[0]!.title, "Ideas for codex-1's spare week");
+});
+
+// hwt, 19 Dec 2026: claude-4's suggestion thread started at 12:58, its settings look at a big folder
+// timed out 15 minutes later, and nothing asked again: it sat in error until Harry wrote at 17:24.
+test('a suggestion thread whose try stopped with an error is asked again at the next check, twice at most, and the count survives a restart', () => {
+  const first = rig([login('claude-4', [week(95, 5)])]);
+  assert.equal(first.sw.check().length, 1);
+  assert.equal(first.started.length, 1);
+  // Fine so far: nothing to say again.
+  first.clock.advance(30 * 60_000);
+  assert.deepEqual(first.sw.check(), []);
+  assert.equal(first.sent.length, 0);
+  // Its try failed before it could start.
+  first.stalled.add('t1');
+  first.clock.advance(30 * 60_000);
+  assert.deepEqual(first.sw.check(), []);
+  assert.equal(first.started.length, 1);
+  assert.equal(first.sent.length, 1);
+  assert.equal(first.sent[0]!.threadId, 't1');
+  assert.equal(first.sent[0]!.wakeReason, 'Its last try stopped with an error');
+  assert.match(first.sent[0]!.text, /^The first try at this stopped with an error before it could start, so Threadbear is asking again\. claude-4's week is about to go partly unused/);
+  assert.match(first.sent[0]!.text, /account "claude-4"/);
+  // After a restart the count is kept: one more try, then no more, and never a second thread.
+  const next = rig([login('claude-4', [week(95, 5)])], { home: first.home, startId: 1 });
+  next.stalled.add('t1');
+  for (let i = 0; i < 4; i++) {
+    next.clock.advance(30 * 60_000);
+    assert.deepEqual(next.sw.check(), []);
+  }
+  assert.equal(next.sent.length, 1);
+  assert.equal(next.sent[0]!.wakeReason, 'Its last try stopped with an error');
+  assert.equal(next.started.length, 0);
+});
+
+test("a stalled thread isn't asked again when its login has little left, is signed out, or the thread is closed; and the last call isn't doubled", () => {
+  const { sw, clock, started, sent, stalled, archived, s } = rig([login('claude-4', [week(95, 5)])]);
+  sw.check();
+  stalled.add('t1');
+  clock.advance(30 * 60_000);
+  // Spent meanwhile: nothing worth suggesting jobs for. (The same reset throughout, so none of
+  // these is a new week for the check itself to speak about.)
+  s.accounts = [login('claude-4', [week(10, 5)])];
+  sw.check();
+  assert.equal(sent.length, 0);
+  s.accounts = [login('claude-4', [week(95, 5)], { signedOut: true })];
+  sw.check();
+  assert.equal(sent.length, 0);
+  // Back to plenty: asked again.
+  s.accounts = [login('claude-4', [week(95, 5)])];
+  sw.check();
+  assert.equal(sent.length, 1);
+  assert.equal(sent[0]!.wakeReason, 'Its last try stopped with an error');
+  // Archived: left alone, not asked, and its slot goes.
+  archived.add('t1');
+  clock.advance(30 * 60_000);
+  sw.check();
+  assert.equal(sent.length, 1);
+  assert.equal(started.length, 1);
+  // Not the same check as a last call to the same thread: one message, not two.
+  const late = rig([login('claude-1', [week(60, 20)])]);
+  late.sw.check();
+  late.stalled.add('t1');
+  late.clock.advance(14 * H);
+  late.s.accounts = [login('claude-1', [week(55, 6)])];
+  late.s.accounts[0]!.usage!.windows[0]!.resetsAt = iso(NOW + 20 * H);
+  assert.equal(late.sw.check()[0]?.stage, 'last-call');
+  assert.equal(late.sent.length, 1);
+  assert.equal(late.sent[0]!.wakeReason, undefined);
+  late.clock.advance(30 * 60_000);
+  late.sw.check();
+  assert.equal(late.sent.length, 2);
+  assert.equal(late.sent[1]!.wakeReason, 'Its last try stopped with an error');
+});
+
 test('off, or on a second runner, the check starts nothing', () => {
   assert.equal(rig([login('claude-1', [week(60, 20)])], { on: false }).sw.check().length, 0);
   const second = rig([login('claude-1', [week(60, 20)])], { looks: false });
@@ -235,6 +361,10 @@ test('automatic nudges are runner messages in the event log, while Find work is 
   });
   sw.check();
   const id = h.runner.list()[0]!.id;
+  // Pinned to the login the alert is about, from the start, and titled by its name (hwt, 19 Dec 2026).
+  assert.equal(h.runner.get(id).accountId, 'claude-3');
+  assert.equal(h.runner.get(id).poolId, undefined);
+  assert.equal(h.runner.get(id).title, "Ideas for claude-3's spare week");
   assert.equal(h.events(id).find((e) => e.type === 'user.message')?.origin, 'runner');
   assert.equal(h.events(id).find((e) => e.type === 'user.message')?.wakeReason, 'Its weekly allowance is about to reset');
   h.adapter.last.init();
@@ -250,6 +380,57 @@ test('automatic nudges are runner messages in the event log, while Find work is 
   assert.equal(manual.started, true);
   assert.equal(h.events(manual.threadId).find((e) => e.type === 'user.message')?.origin, undefined);
   assert.equal(h.events(manual.threadId).find((e) => e.type === 'user.message')?.wakeReason, undefined);
+});
+
+// hwt: with the runner's own thread state, as main.ts wires it.
+test("a thread whose first try failed before it got going counts as stalled, and the next check asks it again in the same thread", async () => {
+  const h = makeHarness();
+  const clock = new FakeClock(NOW);
+  const a = login('claude-3', [week(95, 5)]);
+  const sw = new SpareWeek({
+    home: h.home, clock, log: nullLogger,
+    on: () => true, looks: () => true,
+    accounts: () => [a], pools: () => [], history: () => [],
+    open: (id) => !h.runner.get(id).archivedAt,
+    stalled: (id) => threadStalled(h.runner.get(id)),
+    ...spareWeekBinding(h.runner),
+  });
+  sw.check();
+  const id = h.runner.list()[0]!.id;
+  assert.equal(h.runner.get(id).accountId, 'claude-3');
+  // Just started: not stalled.
+  assert.equal(threadStalled(h.runner.get(id)), false);
+  // Its first try failed before a session began (a folder look that timed out, say).
+  h.adapter.last.result('failed', undefined, 'Looking at ~/Projects took over 120 s.');
+  await tick();
+  assert.equal(h.runner.get(id).status, 'error');
+  assert.equal(threadStalled(h.runner.get(id)), true);
+  clock.advance(30 * 60_000);
+  assert.deepEqual(sw.check(), []);
+  await tick();
+  assert.equal(h.runner.list().length, 1);
+  const said = h.events(id).filter((e) => e.type === 'user.message');
+  assert.deepEqual(said.map((e) => e.origin), ['runner', 'runner']);
+  assert.deepEqual(said.map((e) => e.wakeReason), ['Its weekly allowance is about to reset', 'Its last try stopped with an error']);
+  assert.match(String(said[1]!.text), /^The first try at this stopped with an error before it could start/);
+  // That try got going (a session began) and then failed: a conversation to read, not a brief to repeat.
+  h.adapter.last.init();
+  h.adapter.last.result('failed', undefined, 'The API stopped answering.');
+  await tick();
+  assert.equal(h.runner.get(id).status, 'error');
+  assert.equal(threadStalled(h.runner.get(id)), false);
+  clock.advance(30 * 60_000);
+  sw.check();
+  await tick();
+  assert.equal(h.events(id).filter((e) => e.type === 'user.message').length, 2);
+  // The summary's own rules: an archived thread, or one waiting for room or the network, or running, is nobody's to ask.
+  assert.equal(threadStalled({ status: 'error' }), true);
+  assert.equal(threadStalled({ archivedAt: '2026-11-18T04:00:00.000Z', status: 'error' }), false);
+  assert.equal(threadStalled({ status: 'error', waitingForRoom: { until: '2026-11-18T09:00:00.000Z' } }), false);
+  assert.equal(threadStalled({ status: 'error', waitingForNetwork: { since: '2026-11-18T04:00:00.000Z' } }), false);
+  assert.equal(threadStalled({ status: 'error', modelInUse: 'claude-haiku-5-5' }), false);
+  assert.equal(threadStalled({ status: 'idle' }), false);
+  assert.equal(threadStalled({ status: 'running' }), false);
 });
 
 // THREADBEAR-2H: a runner handing over to a new release kept its half-hourly

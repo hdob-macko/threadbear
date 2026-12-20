@@ -7,6 +7,7 @@ pub(crate) mod diff;
 mod diff_highlight;
 mod export;
 mod folded_message;
+mod hwt_runner_card; // hwt: the runner's long messages as a card
 mod images;
 mod lab_review;
 pub(crate) mod list;
@@ -397,6 +398,10 @@ impl ThreadPane {
             return self.review_note_row(ix, row, note, message.review_ledger.as_deref(), cx);
         }
         if message.shows_as_note() {
+            // hwt: more than a line reads as a card (rows/hwt_runner_card.rs).
+            if let Some(card) = self.hwt_runner_card(ix, row, message, cx) {
+                return card;
+            }
             return self.runner_note_row(message, cx);
         }
         if let Some(header) = message.agent_header() {
