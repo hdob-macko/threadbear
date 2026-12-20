@@ -1729,6 +1729,15 @@ async function main(): Promise<void> {
     },
     // hwt: jobs run on Magpie's one-account pools when runner.json says so (hwt/spare-week-via.ts).
     via: () => readSpareWeekVia(cfg.home),
+    appConnected: () => rpcServer?.appConnected() ?? false,
+    where: (threadId) => {
+      try {
+        const t = runner.get(threadId);
+        return { accountId: t.accountId, ...(t.model ? { model: t.model } : {}) };
+      } catch {
+        return undefined;
+      }
+    },
     ...spareWeekBinding(runner),
   });
   runner.spareWeek = spareWeek;

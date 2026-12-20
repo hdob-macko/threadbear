@@ -5,7 +5,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
 import { tmpDir } from '../helpers/fakes.ts';
-import { parseVia, readSpareWeekVia, routeFor, runsOn, startLine, viaApplies, viaLine, type SpareWeekVia } from '../../src/hwt/spare-week-via.ts';
+import { checkLine, onRoute, parseVia, readSpareWeekVia, routeFor, runsOn, spendableThroughPool, startLine, viaApplies, viaLine, type SpareWeekVia } from '../../src/hwt/spare-week-via.ts';
 import type { Account } from '../../src/protocol.ts';
 
 const VIA: SpareWeekVia = {
@@ -104,4 +104,34 @@ test('the words for the person and the agent say which login the pool spends, an
   assert.match(viaLine(route, 'claude-1'), /^It runs through Magpie: this thread is on account "magpie", model "group\/claude-harry-only\[1m\]", a pool of claude-1's allowance alone/);
   assert.match(startLine(route, 'claude-1'), /^account "magpie" and model "group\/claude-harry-only\[1m\]" \(so it spends claude-1's week through Magpie; never account "claude-1" itself/);
   for (const t of [runsOn(route, 'claude-1'), viaLine(route, 'claude-1'), startLine(route, 'claude-1')]) assert.doesNotMatch(t, /@/);
+  // A thread that began elsewhere is told it isn't on Magpie, with its jobs still going there.
+  const elsewhere = viaLine(route, 'claude-1', false);
+  assert.match(elsewhere, /^This thread isn't on Magpie \(it began before that was set up, or was moved\), so it has no Executor, instructions or memory, but the jobs are: they run through Magpie on account "magpie", model "group\/claude-harry-only\[1m\]"/);
+  assert.doesNotMatch(elsewhere, /It runs through Magpie|@/);
+  // And each job is checked before and after it starts, against the model the thread really got.
+  const check = checkLine(route);
+  assert.match(check, /^Check each job as you start it\. Before the first, list_accounts must show "group\/claude-harry-only\[1m\]" among "magpie"'s models: if it doesn't, start none, say so and ask\./);
+  assert.match(check, /if the model isn't exactly "group\/claude-harry-only\[1m\]", Threadbear swapped it and the job would spend another allowance, so interrupt_thread it at once and tell me\.$/);
+  assert.doesNotMatch(check, /@/);
+});
+
+test("a model's own week can't be spent through a pool, and the Codex and Magpie logins aren't sent through one", () => {
+  const weekly = { kind: 'weekly' as const };
+  const model = { kind: 'weekly_model' as const };
+  assert.equal(spendableThroughPool(VIA, acct('claude-2'), weekly), true);
+  assert.equal(spendableThroughPool(VIA, acct('claude-2'), model), false);
+  // A login with no pool is told so, whatever the window, so its model week doesn't count either.
+  assert.equal(spendableThroughPool(VIA, acct('claude-4'), model), false);
+  assert.equal(spendableThroughPool(VIA, acct('codex-1', { provider: 'codex' }), model), true);
+  assert.equal(spendableThroughPool(VIA, acct('magpie'), model), true);
+});
+
+test("a thread is on its route only when its login and model are the route's, and one whose place isn't known counts as on it", () => {
+  const route = { accountId: 'magpie', model: 'group/claude-team-only[1m]', pool: 'group/claude-team-only' };
+  assert.equal(onRoute({ accountId: 'magpie', model: 'group/claude-team-only[1m]' }, route), true);
+  assert.equal(onRoute(undefined, route), true);
+  assert.equal(onRoute({ accountId: 'claude-2' }, route), false);
+  assert.equal(onRoute({ accountId: 'magpie' }, route), false);
+  assert.equal(onRoute({ accountId: 'magpie', model: 'group/harry[1m]' }, route), false);
+  assert.equal(onRoute({ accountId: 'claude-2', model: 'group/claude-team-only[1m]' }, route), false);
 });

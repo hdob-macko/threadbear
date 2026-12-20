@@ -18,7 +18,7 @@
 // (a plan that isn't on the hub) is told to the person and nothing starts, never a fallback to the
 // raw login. Read each time, so changing it needs no restart. docs/hwt-spare-week.md.
 import { peekRunnerJson } from '../config.ts';
-import type { Account } from '../protocol.ts';
+import type { Account, UsageWindow } from '../protocol.ts';
 
 export type SpareWeekVia = {
   // The Threadbear login that runs through the hub ("magpie").
@@ -89,6 +89,19 @@ export function viaApplies(via: SpareWeekVia, spare: Pick<Account, 'id' | 'provi
   return spare.provider === 'claude' && spare.id !== via.login;
 }
 
+// A pool's one member is Opus, so a model's own week (the Team-only "Weekly Fable") can't be spent
+// through it: that window alone is no reason to start a thread for a login that goes through a pool.
+export function spendableThroughPool(via: SpareWeekVia, spare: Pick<Account, 'id' | 'provider'>, window: Pick<UsageWindow, 'kind'>): boolean {
+  return window.kind !== 'weekly_model' || !viaApplies(via, spare);
+}
+
+// Whether a thread already open for the login really is on its route (the via login, on the pool's
+// model), or began elsewhere: before runner.json asked for Magpie, or moved since. Where it is isn't
+// known: counts as on it, so the brief doesn't say a thing it can't back up.
+export function onRoute(at: { accountId: string; model?: string } | undefined, route: Route): boolean {
+  return !at || (at.accountId === route.accountId && at.model === route.model);
+}
+
 // Where the thread and its jobs for `spare`'s week run: the via login, on that login's pool. Or why
 // they can't.
 export function routeFor(via: SpareWeekVia, spare: string, accounts: readonly Account[]): RouteOutcome {
@@ -114,11 +127,21 @@ export function runsOn(route: Route, spare: string): string {
 }
 
 // For the agent: where this thread and its jobs run, and why not on the login itself.
-export function viaLine(route: Route, spare: string): string {
-  return `It runs through Magpie: this thread is on account "${route.accountId}", model "${route.model}", a pool of ${spare}'s allowance alone, so working out what to suggest and every job below spend this week and no other. Magpie gives it my instructions, memory, skills and Executor, which ${spare} has none of.`;
+export function viaLine(route: Route, spare: string, here = true): string {
+  const jobs = `every job below spends ${spare}'s week and no other`;
+  if (!here) {
+    return `This thread isn't on Magpie (it began before that was set up, or was moved), so it has no Executor, instructions or memory, but the jobs are: they run through Magpie on account "${route.accountId}", model "${route.model}", a pool of ${spare}'s allowance alone, so ${jobs}.`;
+  }
+  return `It runs through Magpie: this thread is on account "${route.accountId}", model "${route.model}", a pool of ${spare}'s allowance alone, so working out what to suggest and ${jobs}. Magpie gives it my instructions, memory, skills and Executor, which ${spare} has none of.`;
 }
 
 // For the agent: starting a job, in place of "account <login>".
 export function startLine(route: Route, spare: string): string {
   return `account "${route.accountId}" and model "${route.model}" (so it spends ${spare}'s week through Magpie; never account "${spare}" itself, which has no Executor, instructions or memory; if that model can't be started, say so in one line and ask)`;
+}
+
+// For the agent: Threadbear quietly gives a model a login doesn't list the login's default, which
+// spends another allowance, so each job is checked before it starts and after (docs/hwt-spare-week.md).
+export function checkLine(route: Route): string {
+  return `Check each job as you start it. Before the first, list_accounts must show "${route.model}" among "${route.accountId}"'s models: if it doesn't, start none, say so and ask. create_thread's reply names the account and model the new thread really got: if the model isn't exactly "${route.model}", Threadbear swapped it and the job would spend another allowance, so interrupt_thread it at once and tell me.`;
 }

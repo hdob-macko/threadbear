@@ -143,11 +143,18 @@ What the alert does with it (`hwt/spare-week-via.ts`):
   the agent ("create_thread: account "magpie" and model "<pool>", never the
   login itself"). The last call and a retry after a stalled first try say the
   same. A pool is a million-token window or not, so the list's `<pool>[1m]` is
-  taken before `<pool>`.
+  taken before `<pool>`. A thread that was already open and began on the raw
+  login (before this was set up, or moved since) can't move, so its last call
+  and retry say it isn't on Magpie and still send its jobs to the pool
+  (`here` in `brief`; the thread's real login and model come from `where`).
+  Find work for it only takes the person back to an open thread.
 - **Set, and the login has no pool (claude-4):** nothing starts. A notice in
-  the app says why, once for that week ("claude-4's week is about to go partly
-  unused ... Nothing was started: claude-4 isn't on Magpie ..."), and Find work
-  for it says the same. It never falls back to the raw login.
+  the app says why ("claude-4's week is about to go partly unused ... Nothing
+  was started: claude-4 isn't on Magpie ..."), and Find work for it says the
+  same. It never falls back to the raw login. The notice goes at each of the
+  alert's two stages (a day out, then the last call), not once for the week, so
+  a pool added after the first still gets its last call. A notice reaches only
+  an open app, so it waits, unsaid, until the app is connected (`appConnected`).
 - **Set, and the pool isn't in the model list yet** (the list is read when
   the runner starts and when the model picker opens): the alert asks the
   runner to read it again, says nothing, and tries again at its next check
@@ -166,8 +173,17 @@ Things to know:
   full, a job on it fails rather than spending another account's allowance.
   That is what an alert about one login's week wants.
 - The pool's member is Opus. A model-week window (the Team-only "Weekly Fable")
-  can't be spent through it, so the agent is told to leave out jobs meant for
-  one.
+  can't be spent through it, so a login that goes through a pool isn't nudged
+  for one alone (`spendableThroughPool`; the main week still is), and the agent
+  is told to leave out jobs meant for one.
+- Threadbear quietly gives a model a login doesn't list the login's default
+  (`checkSettings` in `new-threads.ts`, Mike's, left alone), which for a pool
+  that dropped out of the list would spend another account's allowance. The
+  alert checks the pool is listed before it starts the thread, and the brief's
+  last step (`checkLine`) makes the agent check `list_accounts` before the
+  first job, read the model `create_thread`'s reply says the job really got,
+  and interrupt one that isn't the pool. That is the agent's check, not the
+  runner's: nothing in the runner refuses the swap.
 - claude-main and claude-1 are the same account and share a pool. claude-main
   goes through the hub itself, so its own readings are whichever account
   answered; an alert on it means little (below).
@@ -182,9 +198,10 @@ check it names the right plan), try one tiny turn and read the hub's usage log
 for the account that served it (its `req` is the pool), add the picker row,
 then add `"<login>": "<pool id>"` under `pools` in `runner.json`.
 
-Files: `runner/src/hwt/spare-week-via.ts` (the route, `viaApplies`, the words),
-`runner/src/spare-week.ts` (`via` in `summary`, `brief`, `check`,
-`retryStalled`, `findWork`; `wayFor`, `unusedWords`), one `// hwt:` line in
+Files: `runner/src/hwt/spare-week-via.ts` (the route, `viaApplies`,
+`spendableThroughPool`, `onRoute`, the words), `runner/src/spare-week.ts`
+(`via` in `summary`, `brief`, `check`, `retryStalled`, `findWork`; `wayFor`,
+`unusedWords`; the `where` and `appConnected` deps), the `// hwt:` lines in
 `runner/src/main.ts`. Tests: `runner/test/unit/hwt-spare-week-via.test.ts`
 and the "through Magpie" tests in `runner/test/unit/spare-week.test.ts`.
 To take it out: remove `hwt.spareWeekVia` from `runner.json` (the alert

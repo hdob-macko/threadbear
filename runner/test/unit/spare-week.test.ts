@@ -180,7 +180,8 @@ function rig(accounts: Account[], opts: { on?: boolean; looks?: boolean; home?: 
   // hwt: what the alert told the person with no thread, and the logins whose model list it asked to read again.
   const notices: string[] = [];
   const refreshed: string[] = [];
-  const s = { on: opts.on ?? true, looks: opts.looks ?? true, accounts, via: opts.via };
+  // `where`: the login and model an open thread really has, when it isn't the route's; `connected`: whether the app is open.
+  const s = { on: opts.on ?? true, looks: opts.looks ?? true, accounts, via: opts.via, connected: true, where: new Map<string, { accountId: string; model?: string }>() };
   const home = opts.home ?? tmpDir('tb-spare-week-');
   const sw = new SpareWeek({
     home,
@@ -201,6 +202,8 @@ function rig(accounts: Account[], opts: { on?: boolean; looks?: boolean; home?: 
     via: () => s.via,
     refreshModels: (id) => refreshed.push(id),
     notice: (m) => notices.push(m),
+    appConnected: () => s.connected,
+    where: (id) => s.where.get(id),
   });
   return { sw, clock, started, sent, archived, stalled, notices, refreshed, s, home };
 }
@@ -518,6 +521,8 @@ test('through Magpie the thread and its jobs run on the login\'s one-account poo
   assert.match(text, /create_thread: account "magpie" and model "group\/claude-harry-only\[1m\]" \(so it spends claude-1's week through Magpie; never account "claude-1" itself/);
   assert.doesNotMatch(text, /account "claude-1" \(so it spends this week\)/);
   assert.match(text, /Through Magpie you have Executor/);
+  // Each job is checked as it starts: Threadbear quietly swaps a model a login doesn't list.
+  assert.match(text, /6\. Check each job as you start it\. Before the first, list_accounts must show "group\/claude-harry-only\[1m\]" among "magpie"'s models: if it doesn't, start none, say so and ask\. create_thread's reply names the account and model the new thread really got: if the model isn't exactly "group\/claude-harry-only\[1m\]", Threadbear swapped it and the job would spend another allowance, so interrupt_thread it at once and tell me\./);
   assert.doesNotMatch(text, /@|example\.org/);
   // The last call goes to that thread, with the same way of running its jobs.
   clock.advance(14 * H);
@@ -537,6 +542,7 @@ test('through Magpie the thread and its jobs run on the login\'s one-account poo
   assert.equal(none.started[0]!.accountId, 'claude-1');
   assert.equal(none.started[0]!.model, undefined);
   assert.doesNotMatch(none.started[0]!.text, /Magpie/);
+  assert.doesNotMatch(none.started[0]!.text, /6\. Check each job/);
 });
 
 test("a Codex login and the Magpie login itself aren't sent through a pool: they start as Mike's alert would", () => {
@@ -548,14 +554,14 @@ test("a Codex login and the Magpie login itself aren't sent through a pool: they
   assert.doesNotMatch(r.started[0]!.text, /through Magpie/);
 });
 
-test('a login with no Magpie pool is said to the person once, nothing starts, and it never falls back to the raw login', () => {
+test('a login with no Magpie pool is said to the person, nothing starts, and it never falls back to the raw login', () => {
   const { sw, started, notices, refreshed, clock } = rig([login('claude-4', [week(95, 20)]), magpie(['group/claude-harry-only[1m]'])], { via: VIA });
   assert.equal(sw.check().length, 1);
   assert.equal(started.length, 0);
   assert.equal(notices.length, 1);
   assert.match(notices[0]!, /^claude-4's week is about to go partly unused: about \d+% of its weekly allowance would go unused, as it resets .*\. Nothing was started: claude-4 isn't on Magpie/);
   assert.equal(refreshed.length, 0);
-  // Said for that week, not every half hour.
+  // Said for that stage, not every half hour.
   clock.advance(30 * 60_000);
   assert.deepEqual(sw.check(), []);
   assert.equal(notices.length, 1);
@@ -639,4 +645,138 @@ test('a stalled suggestion thread is asked again through Magpie, and not at all 
   r.clock.advance(30 * 60_000);
   r.sw.check();
   assert.equal(r.sent.length, 1);
+});
+
+// A thread that began on the raw login (before runner.json asked for Magpie) is told so, not that it
+// is on Magpie, and its jobs still go to the pool (review of 20 Dec 2026, finding 1).
+test('an open thread that began on the raw login is told so at the last call and at a retry, and its jobs still go to the pool', () => {
+  const team: SpareWeekVia = { login: 'magpie', pools: { 'claude-2': 'group/claude-team-only' } };
+  const r = rig([login('claude-2', [week(60, 20)]), magpie(['group/claude-team-only[1m]'])]);
+  r.sw.check();
+  assert.equal(r.started[0]!.accountId, 'claude-2'); // as Mike's, with nothing set
+  r.s.where.set('t1', { accountId: 'claude-2' });
+  r.s.via = team;
+  r.clock.advance(14 * H);
+  assert.equal(r.sw.check()[0]?.stage, 'last-call');
+  assert.equal(r.started.length, 1);
+  assert.equal(r.sent.length, 1);
+  const text = r.sent[0]!.text;
+  assert.match(text, /The agent in this thread will suggest 2 to 4 jobs that could use it, and ask before starting any\. The jobs it starts run on Magpie, in the pool group\/claude-team-only, which spends only claude-2's allowance\./);
+  assert.match(text, /This thread isn't on Magpie \(it began before that was set up, or was moved\), so it has no Executor, instructions or memory, but the jobs are: they run through Magpie on account "magpie", model "group\/claude-team-only\[1m\]"/);
+  assert.doesNotMatch(text, /It runs through Magpie: this thread is on account/);
+  assert.doesNotMatch(text, /Through Magpie you have Executor/);
+  assert.match(text, /create_thread: account "magpie" and model "group\/claude-team-only\[1m\]"/);
+  assert.match(text, /6\. Check each job as you start it\./);
+  // Find work only takes the person back to it.
+  assert.deepEqual(r.sw.findWork('claude-2'), { threadId: 't1', started: false });
+  // A thread that really is on the route says it is.
+  const here = rig([login('claude-2', [week(60, 20)]), magpie(['group/claude-team-only[1m]'])], { via: team });
+  here.sw.check();
+  here.s.where.set('t1', { accountId: 'magpie', model: 'group/claude-team-only[1m]' });
+  here.clock.advance(14 * H);
+  here.sw.check();
+  assert.match(here.sent[0]!.text, /It runs through Magpie: this thread is on account "magpie", model "group\/claude-team-only\[1m\]"/);
+  assert.doesNotMatch(here.sent[0]!.text, /This thread isn't on Magpie/);
+  // One moved to another model since: not on it either.
+  here.s.where.set('t1', { accountId: 'magpie', model: 'group/harry[1m]' });
+  here.clock.advance(30 * 60_000);
+  here.sw.check();
+  assert.equal(here.sent.length, 1); // the last call was said already
+  // The retry of a stalled first try says the same.
+  const stalled = rig([login('claude-2', [week(95, 5)]), magpie(['group/claude-team-only[1m]'])]);
+  stalled.sw.check();
+  stalled.s.where.set('t1', { accountId: 'claude-2' });
+  stalled.s.via = team;
+  stalled.stalled.add('t1');
+  stalled.clock.advance(30 * 60_000);
+  stalled.sw.check();
+  assert.equal(stalled.sent.length, 1);
+  assert.match(stalled.sent[0]!.text, /^The first try at this stopped with an error before it could start, so Threadbear is asking again\./);
+  assert.match(stalled.sent[0]!.text, /The jobs it starts run on Magpie, in the pool group\/claude-team-only/);
+  assert.match(stalled.sent[0]!.text, /This thread isn't on Magpie/);
+});
+
+// A pool runs Opus alone, so a model's own week can't be spent through it (finding 3).
+test("a model's own week alone starts no thread for a login that goes through a pool, and the main week's thread leaves it out", () => {
+  const fable = () => login('claude-2', [week(95, 80), week(95, 5, 'weekly_model', 'Weekly Fable')]);
+  const viaPool = rig([fable(), magpie(['group/claude-team-only[1m]'])], { via: VIA });
+  assert.deepEqual(viaPool.sw.check(), []);
+  assert.equal(viaPool.started.length, 0);
+  assert.equal(viaPool.notices.length, 0);
+  // As Mike's, with nothing set, that week still has its nudge, on the login.
+  const plain = rig([fable()]);
+  assert.equal(plain.sw.check().length, 1);
+  assert.equal(plain.started[0]!.accountId, 'claude-2');
+  // A Codex login has no pool, so its model week counts as before.
+  const codex = rig([login('codex-1', [week(95, 80), week(95, 5, 'weekly_model', 'Weekly Spark')], { provider: 'codex' }), magpie(['group/claude-team-only[1m]'])], { via: VIA });
+  assert.equal(codex.sw.check().length, 1);
+  assert.equal(codex.started[0]!.accountId, 'codex-1');
+  // With the main week due too, the thread is about that week alone and Fable isn't marked said.
+  const both = rig([login('claude-2', [week(60, 20), week(95, 5, 'weekly_model', 'Weekly Fable')]), magpie(['group/claude-team-only[1m]'])], { via: VIA });
+  assert.deepEqual(both.sw.check().map((w) => w.window.kind), ['weekly']);
+  assert.equal(both.started.length, 1);
+  assert.doesNotMatch(both.started[0]!.text, /Fable/);
+  // A stalled retry doesn't count it either: the main week resets first with little left, and only
+  // Fable's own week has room (the main week doesn't cap it, as it refills before then).
+  const retry = rig([login('claude-2', [week(95, 20)]), magpie(['group/claude-team-only[1m]'])], { via: VIA });
+  retry.sw.check();
+  assert.equal(retry.started.length, 1);
+  retry.stalled.add('t1');
+  retry.s.accounts = [login('claude-2', [week(10, 3), week(95, 40, 'weekly_model', 'Weekly Fable')]), magpie(['group/claude-team-only[1m]'])];
+  retry.clock.advance(30 * 60_000);
+  retry.sw.check();
+  assert.equal(retry.sent.length, 0);
+  // As Mike's, with nothing set, that same room does get the thread asked again.
+  const plainRetry = rig([login('claude-2', [week(95, 20)])]);
+  plainRetry.sw.check();
+  plainRetry.stalled.add('t1');
+  plainRetry.s.accounts = [login('claude-2', [week(10, 3), week(95, 40, 'weekly_model', 'Weekly Fable')])];
+  plainRetry.clock.advance(30 * 60_000);
+  plainRetry.sw.check();
+  assert.equal(plainRetry.sent.length, 1);
+});
+
+// A notice reaches only an open app, so the warning waits for one (finding 4).
+test('a no-pool warning waits for an open app and goes at the next check once there is one', () => {
+  const r = rig([login('claude-4', [week(95, 20)]), magpie(['group/claude-harry-only[1m]'])], { via: VIA });
+  r.s.connected = false;
+  r.sw.check();
+  assert.equal(r.notices.length, 0);
+  r.clock.advance(30 * 60_000);
+  r.sw.check();
+  assert.equal(r.notices.length, 0);
+  assert.equal(r.started.length, 0);
+  r.s.connected = true;
+  r.clock.advance(30 * 60_000);
+  r.sw.check();
+  assert.equal(r.notices.length, 1);
+  r.clock.advance(30 * 60_000);
+  r.sw.check();
+  assert.equal(r.notices.length, 1);
+});
+
+// Said at each of the alert's two stages, not once for the week, so a pool added after the first still
+// gets the last call (finding 5).
+test("a no-pool warning goes once at each of the alert's two stages, and a pool added in between gets its last call", () => {
+  const r = rig([login('claude-4', [week(95, 20)]), magpie(['group/claude-harry-only[1m]'])], { via: VIA });
+  r.sw.check(); // a day out
+  assert.equal(r.notices.length, 1);
+  r.clock.advance(13 * H); // 7 hours out: the last call
+  r.sw.check();
+  assert.equal(r.notices.length, 2);
+  assert.match(r.notices[1]!, /^claude-4's week is about to go partly unused: .*Nothing was started: claude-4 isn't on Magpie/);
+  r.clock.advance(30 * 60_000);
+  r.sw.check();
+  assert.equal(r.notices.length, 2);
+  assert.equal(r.started.length, 0);
+  const late = rig([login('claude-4', [week(95, 20)]), magpie(['group/claude-info-only[1m]'])], { via: VIA });
+  late.sw.check();
+  assert.equal(late.notices.length, 1);
+  late.s.via = { ...VIA, pools: { ...VIA.pools, 'claude-4': 'group/claude-info-only' } };
+  late.clock.advance(13 * H);
+  late.sw.check();
+  assert.equal(late.started.length, 1);
+  assert.equal(late.started[0]!.accountId, 'magpie');
+  assert.equal(late.started[0]!.model, 'group/claude-info-only[1m]');
+  assert.equal(late.notices.length, 1);
 });
