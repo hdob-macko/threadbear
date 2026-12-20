@@ -56,9 +56,10 @@ const ctx = {
 
 const LAB = 'https://everyapp-lab.thegenderhormoneclinic.com';
 
+// Imported as this file is: a module that fails to load fails the test
+// rather than passing it unrun (19 Dec review, finding 14).
 test('the allowlist takes https origins only', async () => {
-  const { frameAncestors } = await import(pathToFileURL(path.join(ROOT, 'convex/hwt_frame_ancestors.ts')).href).catch(() => ({ frameAncestors: undefined }));
-  if (!frameAncestors) return; // node without TS stripping
+  const { frameAncestors } = (await import(pathToFileURL(path.join(ROOT, 'convex/hwt_frame_ancestors.ts')).href)) as typeof import('../../../convex/hwt_frame_ancestors.ts');
   assert.deepEqual(frameAncestors(`${LAB} ${LAB}/ http://x.example https://*.example https://a.example/path,https://b.example`), [LAB, 'https://b.example']);
   assert.deepEqual(frameAncestors(undefined), []);
 });
@@ -76,6 +77,28 @@ test('with TB_FRAME_ANCESTORS set the site may be framed by those origins, the s
     const shared = await http.lookup('/s/some-slug', 'GET')![0]._handler(ctx, new Request('https://site.example/s/some-slug'));
     assert.equal(shared.headers.get('x-frame-options'), 'DENY');
     assert.equal(shared.headers.get('content-security-policy'), "frame-ancestors 'none'");
+  } finally {
+    if (before === undefined) delete process.env.TB_FRAME_ANCESTORS;
+    else process.env.TB_FRAME_ANCESTORS = before;
+  }
+});
+
+// Our copy of NO_FRAMES (convex/hwt_frame_ancestors.ts, kept apart to stay out
+// of an import cycle) is what a page gets when TB_FRAME_ANCESTORS holds
+// nothing valid. It must be Mike's exactly, so a tightening of his follows.
+test("with nothing valid in TB_FRAME_ANCESTORS every page gets exactly the site's own no-frames headers", { skip: !esbuild && "the repo's packages aren't installed" }, async () => {
+  const http = await router();
+  const before = process.env.TB_FRAME_ANCESTORS;
+  const headersFor = async (value: string | undefined) => {
+    if (value === undefined) delete process.env.TB_FRAME_ANCESTORS;
+    else process.env.TB_FRAME_ANCESTORS = value;
+    const res = await http.lookup('/', 'GET')![0]._handler(ctx, new Request('https://site.example/'));
+    return { xfo: res.headers.get('x-frame-options'), csp: res.headers.get('content-security-policy') };
+  };
+  try {
+    const upstream = await headersFor(undefined);
+    assert.ok(upstream.xfo || upstream.csp, 'the site sends no-frames headers');
+    assert.deepEqual(await headersFor('http://not-https.example https://*.wild.example'), upstream);
   } finally {
     if (before === undefined) delete process.env.TB_FRAME_ANCESTORS;
     else process.env.TB_FRAME_ANCESTORS = before;
