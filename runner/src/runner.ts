@@ -1,4 +1,4 @@
-import { WorkerBlockers } from './hwt/worker-blockers.ts';
+import { groupedNote, WorkerBlockers } from './hwt/worker-blockers.ts';
 import type { SpareWeek } from './spare-week.ts';
 import { sameOwnerSaid } from './owner-said.ts';
 import type { SharedPools } from './shared-pools.ts';
@@ -5117,7 +5117,7 @@ export class Runner {
     }
     if (keptForMike && !rt.turn) this.emit(st, { type: 'system.note', text: 'Kept in the inbox, not archived: an earlier reply to your message is still unread.' });
     if (archive && !rt.turn && !(reviewEnded && (rec.queue.length || rec.finished?.retryReview)) && !rec.archivedAt && !this.stopping) {
-      this.emit(st, { type: 'system.note', text: groupedUnder ? `Same Executor blocker reported in thread ${groupedUnder}. The Event Inbox task is unchanged.` : 'Archived, as the agent was asked to once it had finished.' });
+      this.emit(st, groupedUnder ? groupedNote(groupedUnder) : { type: 'system.note', text: 'Archived, as the agent was asked to once it had finished.' }); // hwt: worker grouping's note
       this.update({ threadId: rec.id, archived: true, archivedBy: 'agent', noted: true });
       if (groupedUnder) this.workerBlockers.archived(this, st); // hwt: the leader counts it once it's put away
     }

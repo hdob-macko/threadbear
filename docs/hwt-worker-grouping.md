@@ -54,6 +54,9 @@ go, never prompts, task or account names, ids or message text.
   model voted to group them", or "matching tool-list failures".
 - The leader's title becomes "Executor worker tools unavailable · N tasks
   blocked" (or "connection failed"), with the Executor icon.
+- Both notes go up to the backend with the thread (marked `elsewhere`, as a
+  note about an ask settled in another thread is), so the Mac and the phone
+  show them for harry-core's workers too, as they do the title and icon.
 
 A report that isn't archived after all (a card still open, a message queued
 for it) isn't counted by the leader.
@@ -71,4 +74,7 @@ stays visible, and Magpie is never asked.
 
 ## Tests
 
-`runner/test/unit/hwt-worker-blockers.test.ts`.
+`runner/test/unit/hwt-worker-blockers.test.ts`, and the worker scenario in
+`runner/test/helpers/hwt-scenarios.ts` (run by `scenarios.test.ts`), which
+reads the leader and a grouped report on harry-core, on another Mac and on
+the phone.

@@ -185,10 +185,19 @@ export class WorkerBlockers {
         rec.accountId !== g.account || rec.cwd !== g.dir || runner.events(rec.id, { limit: 160 }).events.filter(e => e.type === 'user.message').length !== 1) return;
     if (runner.threads.get(head.rec.id) !== head || head.rec.workerGroup !== g || !leads(runner, head, g, runner.clock.now()) || g.ids.includes(hit.inc)) return;
     // Put away first: if that fails, the leader isn't told about it.
-    runner.emit(st, { type: 'system.note', text: `Same Executor blocker reported in thread ${head.rec.id}. The Event Inbox task is unchanged.` });
+    runner.emit(st, groupedNote(head.rec.id));
     runner.update({ threadId: rec.id, archived: true, archivedBy: 'agent', noted: true });
     join(runner, head, g, hit, rec.id, entry);
   }
+}
+// The grouping's notes, on the report and on its leader, go up to the
+// backend (sync.ts toMessageDoc) as a note about an ask settled in another
+// thread does (`elsewhere`, the only thing that flag changes), so another
+// Mac and the phone show them too. Harry reads harry-core's workers on the
+// Mac, through Convex: without it he never saw why a report was put away or
+// which tasks a leader stands for (scenarios.test.ts, hwt).
+export function groupedNote(leaderId: string) {
+  return { type: 'system.note' as const, text: `Same Executor blocker reported in thread ${leaderId}. The Event Inbox task is unchanged.`, elsewhere: true as const };
 }
 // Exact listing failures have two independent signals even if local
 // inference is down. Less precise connection errors need a positive vote.
@@ -213,7 +222,7 @@ function join(runner: Runner, head: ThreadState, g: WorkerGroup, hit: Hit, id: s
   const n = g.ids.length + 1;
   const who = entry.by === 'jev' ? 'Jev on OpenRouter' : entry.by === 'local' ? 'the local model' : 'a model';
   const decision = entry.vote === 'GROUP' ? `${who} voted to group them` : 'matching tool-list failures';
-  runner.emit(head, { type: 'system.note', text: `Same Executor failure, ${n} tasks affected (${decision}). ${hit.inc} is in archived thread ${id}. Each task stays separate in Event Inbox. Any reply here applies only to the original task.` });
+  runner.emit(head, { type: 'system.note', text: `Same Executor failure, ${n} tasks affected (${decision}). ${hit.inc} is in archived thread ${id}. Each task stays separate in Event Inbox. Any reply here applies only to the original task.`, elsewhere: true });
   head.rec.title = `Executor worker ${hit.cause === 'list' ? 'tools unavailable' : 'connection failed'} · ${n} tasks blocked`;
   head.rec.titleSet = true;
   head.rec.preview = 'One connector failure. Original worker reports are in the archive and tasks remain separate.';
