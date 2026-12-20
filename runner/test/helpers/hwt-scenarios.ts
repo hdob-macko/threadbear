@@ -27,7 +27,11 @@ import { HWT_NOT_HELD, hwtSayNotHeld } from '../../src/hwt/not-held.ts';
 import { EVENT_INBOX_FOLDERS } from '../../src/hwt/task-icons.ts';
 
 type Harness = ReturnType<typeof makeHarness>;
-type Row = Record<string, any>;
+// What these read of an event, of another Mac's row for a thread (thread-index.ts)
+// and of the phone's.
+type EventRow = { type: string; text?: unknown };
+type ListedRow = { threadId: string; title?: string; archivedAt?: string; startedBy?: { icon?: string } };
+type PhoneRow = { title: string; view?: string; archivedAt?: string; startedBy?: { icon?: string } };
 
 const OWNER = 'owner-key';
 const TOKEN = 'phone-token';
@@ -51,7 +55,7 @@ async function hwtWays(play: (p: Play, h: Harness, threadId: string) => void | P
   delete process.env.RUNNER_KEY_NEXT;
   process.env.CONVEX_SITE_URL = 'https://site.example';
   const b = memoryBackend();
-  const mods: Record<string, Record<string, any>> = { sync: load('sync'), relay: load('relay'), phone: load('phone') };
+  const mods: Record<string, ReturnType<typeof load>> = { sync: load('sync'), relay: load('relay'), phone: load('phone') };
   const refused: string[] = [];
   // One function at a time, as a deployment runs them (routes.ts threeWays).
   let last: Promise<unknown> = Promise.resolve();
@@ -80,13 +84,13 @@ async function hwtWays(play: (p: Play, h: Harness, threadId: string) => void | P
 
   const here = (id: string): Seen => {
     const t = h.runner.get(id);
-    const events = h.runner.events(id, {}).events as Row[];
+    const events = h.runner.events(id, {}).events as unknown as EventRow[];
     return { title: t.title, icon: t.startedBy?.icon ?? null, archived: Boolean(t.archivedAt), messages: messagesOf(events), notes: notesOf(events) };
   };
   // The row another Mac's sidebar lists it by (thread-index.ts), and what
   // opening it there shows, through the relay as the Mac app reads it.
   const viaRelay = async (id: string): Promise<Seen> => {
-    const row = ((await b.ctx.db.query('threadIndex').collect()) as Row[]).find((r) => r.threadId === id);
+    const row = ((await b.ctx.db.query('threadIndex').collect()) as unknown as ListedRow[]).find((r) => r.threadId === id);
     const at = new Date(h.clock.now()).toISOString();
     const remote = () => ({ runners: [{ id: RUNNER, name, online: true, lastSeenAt: at }], threads: [{ runnerId: RUNNER, threadId: id, title: String(row?.title ?? ''), cwd: '/x', accountId: 'a', provider: 'claude', status: 'idle', needsYou: false, unread: true, preview: '', createdAt: at, lastActivityAt: at }] });
     const relay = new Relay({
@@ -100,11 +104,11 @@ async function hwtWays(play: (p: Play, h: Harness, threadId: string) => void | P
     // A turn's end is held back until that runner's row has said so for 4 s.
     await relay.call(id, 'threads.events', { threadId: id });
     h.clock.advance(5000);
-    const { events } = (await relay.call(id, 'threads.events', { threadId: id })) as { events: Row[] };
+    const { events } = (await relay.call(id, 'threads.events', { threadId: id })) as { events: EventRow[] };
     return { title: String(row?.title ?? ''), icon: row?.startedBy?.icon ?? null, archived: Boolean(row?.archivedAt), messages: messagesOf(events), notes: notesOf(events) };
   };
   const viaPhone = async (id: string): Promise<Seen> => {
-    const r = (await call(b.ctx, mods.phone!.thread!, { token: TOKEN, threadId: id })) as { thread: Row; messages: { role: 'user' | 'assistant'; text: string }[] };
+    const r = (await call(b.ctx, mods.phone!.thread!, { token: TOKEN, threadId: id })) as { thread: PhoneRow; messages: { role: 'user' | 'assistant'; text: string }[] };
     const page = (await call(b.ctx, mods.phone!.messages!, { token: TOKEN, threadId: id, notes: true })) as { messages: { role: string; text: string }[] };
     return {
       title: String(r.thread.title),
@@ -119,13 +123,13 @@ async function hwtWays(play: (p: Play, h: Harness, threadId: string) => void | P
 }
 
 // Harry's messages and the agent's words, in order; tool rows left out.
-function messagesOf(events: Row[]): Seen['messages'] {
+function messagesOf(events: EventRow[]): Seen['messages'] {
   return events.filter((e) => e.type === 'user.message' || e.type === 'assistant.text').map((e) => ({ role: e.type === 'user.message' ? ('user' as const) : ('assistant' as const), text: String(e.text ?? '') }));
 }
 
 // Every note, as its words: here that's every one the Mac draws, so a note
 // that never goes up shows as missing on the other two.
-function notesOf(events: Row[]): string[] {
+function notesOf(events: EventRow[]): string[] {
   return events.filter((e) => e.type === 'system.note').map((e) => String(e.text));
 }
 
