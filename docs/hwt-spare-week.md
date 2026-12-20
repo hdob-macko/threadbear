@@ -1,8 +1,9 @@
-# hwt: spare-week alert fixes, and why it doesn't read Magpie (Harry's fork, 19 Dec 2026)
+# hwt: spare-week alert fixes, and its jobs running through Magpie (Harry's fork, 19 and 20 Dec 2026)
 
 Not upstream. Fixes to Mike's "Tell me when a week's about to go unused"
 alert (`runner/src/spare-week.ts`), after the alerts for claude-3 and claude-4
-on 19 Dec 2026 went wrong in five ways.
+on 19 Dec 2026 went wrong in five ways, and (20 Dec) the alert's thread and
+the jobs it starts running through Magpie instead of on the raw login.
 
 ## What went wrong, and what changed
 
@@ -53,10 +54,11 @@ claude-4 stays until it resets (26 Dec 01:00Z) and could cause one stray nudge
 on 25 Dec; Skip it. Claude readings don't replace a login's whole window list
 (`full` is false for Claude), so it doesn't clear sooner.
 
-## Should the alert read Magpie instead?
+## Does the alert read Magpie? No. Do its jobs run through Magpie? Yes (20 Dec)
 
-No, and the jobs shouldn't go through a Magpie pool either. (From a read of
-Magpie's source as cloned on 1 Dec 2026; the live hub wasn't contacted.)
+**The numbers stay Threadbear's own.** (From a read of Magpie's source as
+cloned on 1 Dec 2026, then checked against the live hub on 20 Dec: the
+hub's numbers for claude-1, claude-2 and claude-3 agree with Threadbear's.)
 
 - **Same source.** Magpie's Claude windows come from the same two places
   Threadbear's do: the CLI's rate-limit events and `claude -p /usage`. It can't
@@ -74,10 +76,106 @@ Magpie's source as cloned on 1 Dec 2026; the live hub wasn't contacted.)
   needs a gateway key. Threadbear has none and mustn't borrow the one in
   Claude's settings. Its one Magpie call today (`hwt/worker-blockers.ts`) is
   keyless and on the hub's own machine.
-- **Routing.** The jobs have to spend one login's week. A pool picks its
-  member itself unless pinned with `#account`, which needs the hub's
-  account names matched to Threadbear's logins. Pinned to the login, as now, is
-  exact.
+
+**The work runs through Magpie.** claude-1 to claude-4 are plain Claude Code
+logins: they have none of Harry's global instructions, session memory, skills
+or Executor. The `magpie` login does (the hub adds them). So with
+`hwt.spareWeekVia` set in `runner.json` (below), the alert's thread, and
+every job the agent starts after Harry says yes, run on the `magpie` login,
+not on the login whose week it is. The thread is still titled and filed for
+that login ("Ideas for claude-3's spare week").
+
+The wrinkle is that the jobs must spend one login's week and no other, and
+Magpie can't pin an account by model name:
+
+- `claude/claude-opus-5-5#<account id>` is a 404 from the gateway (tested 20
+  Dec: the hub then tried every Claude account in turn). The `#id` form only
+  works as a member of a pool.
+- A pool picks its own member, so `group/harry` could spend any of them.
+- Threadbear's model menu only lists pools.
+
+So each Claude subscription a Threadbear login uses has a **one-account
+pool** on the hub: one member (`claude/claude-opus-5-5#<account id>`), routing
+`order`, no fallback. It spends that account and nothing else, and it shows in
+the `magpie` login's model list like any pool.
+
+| Threadbear login | Account on the hub | Pool (model id) |
+| --- | --- | --- |
+| claude-main, claude-1 | harry@, the personal plan (not harry@'s Team seat) | `group/claude-harry-only`, "Claude harry@ only" |
+| claude-2 | team@, the Team seat | `group/claude-team-only`, "Claude team@ only" |
+| claude-3 | info@, the Team seat | `group/claude-info-only`, "Claude info@ only" |
+| claude-4 | info@'s personal Pro plan | none: that plan isn't signed in to Magpie |
+
+Each pool's member was confirmed against `magpie accounts claude --json` and
+`magpie group <id>` on the hub (harry-core) on 20 Dec, and each pool answered
+one tiny turn, with the hub's own usage log showing which account served it.
+The groups were made with `magpie group add`; before that the hub's config was
+copied to `/home/magpie/config-backups/before-one-account-pools-20261220-211911/`
+on harry-core. Undo: `magpie group rm claude-harry-only` (and `-team-only`,
+`-info-only`). The pools are `listed no`, like the 25 older ones: that flag
+doesn't hide a pool from the gateway's model list or Threadbear's menu.
+
+`runner.json`, in Harry's own file (read each time, so no restart):
+
+```json
+"hwt": { "spareWeekVia": { "login": "magpie", "pools": {
+  "claude-main": "group/claude-harry-only", "claude-1": "group/claude-harry-only",
+  "claude-2": "group/claude-team-only", "claude-3": "group/claude-info-only" } } }
+```
+
+What the alert does with it (`hwt/spare-week-via.ts`):
+
+- **Not set:** Mike's alert, on the login itself.
+- **Set, and the login has a pool that's in the `magpie` login's model list:**
+  the thread starts on `magpie` pinned to that pool's model, and its first
+  message says where it runs, in plain words for Harry and as instructions for
+  the agent ("create_thread: account "magpie" and model "<pool>", never the
+  login itself"). The last call and a retry after a stalled first try say the
+  same. A pool is a million-token window or not, so the list's `<pool>[1m]` is
+  taken before `<pool>`.
+- **Set, and the login has no pool (claude-4):** nothing starts. A notice in
+  the app says why, once for that week ("claude-4's week is about to go partly
+  unused ... Nothing was started: claude-4 isn't on Magpie ..."), and Find work
+  for it says the same. It never falls back to the raw login.
+- **Set, and the pool isn't in the model list yet** (the list is read when
+  the runner starts and when the model picker opens): the alert asks the
+  runner to read it again, says nothing, and tries again at its next check
+  (every half hour). It starts nothing on a guess, because Threadbear would
+  quietly swap a model that isn't in a login's list for that login's default
+  (`group/harry[1m]`), which spends a different allowance.
+- **Set but wrong** (no `login`, no `pools`, a pool that isn't a string): the
+  same as no pool for every Claude login, with the reason in the notice.
+- **A Codex login, or the `magpie` login itself:** not sent through a pool.
+  The hub has no pool for a Codex account, and `magpie` already runs there, so
+  they start as Mike's alert would.
+
+Things to know:
+
+- A one-account pool has no fallback, so if that account's 5-hour window is
+  full, a job on it fails rather than spending another account's allowance.
+  That is what an alert about one login's week wants.
+- The pool's member is Opus. A model-week window (the Team-only "Weekly Fable")
+  can't be spent through it, so the agent is told to leave out jobs meant for
+  one.
+- claude-main and claude-1 are the same account and share a pool. claude-main
+  goes through the hub itself, so its own readings are whichever account
+  answered; an alert on it means little (below).
+- claude-4's plan isn't on the hub. Signing it in to Magpie would give it a
+  pool (`group/claude-info-personal-only`, say) and a line in `pools`; that is
+  Harry's call.
+
+Files: `runner/src/hwt/spare-week-via.ts` (the route, `viaApplies`, the words),
+`runner/src/spare-week.ts` (`via` in `summary`, `brief`, `check`,
+`retryStalled`, `findWork`; `wayFor`, `unusedWords`), one `// hwt:` line in
+`runner/src/main.ts`. Tests: `runner/test/unit/hwt-spare-week-via.test.ts`
+and the "through Magpie" tests in `runner/test/unit/spare-week.test.ts`.
+To take it out: remove `hwt.spareWeekVia` from `runner.json` (the alert
+goes back to the login itself), or drop `spare-week-via.ts` and its test, the
+`via` line in `main.ts` and the via parts of `spare-week.ts`.
+
+The Executor architecture guide (`skill-library/architecture`) and the
+systems index say the same: spare-week jobs run through the one-account
+pools, not on `claude-N`.
 
 Worth doing later, not built:
 

@@ -2784,6 +2784,10 @@ open takes you back to it. The thread is named after the login ("Ideas for
 claude-4's spare week", never an email, as two logins can share one) and
 opens with a short summary in plain words: how much would go unused, and
 when it resets, in your time. The agent's own instructions follow it.
+If your `runner.json` has `hwt.spareWeekVia` (Harry's fork), the thread and
+the jobs it starts run through Magpie, on a pool that spends only that
+login's allowance, so they have your instructions, memory and Executor.
+A login with no such pool is told to you, and nothing starts on it.
 
 Threadbear also does this by itself, with "Tell me when a week's about to
 go unused" in Settings › General › Usage (on to begin with). A day before

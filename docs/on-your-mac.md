@@ -1081,7 +1081,10 @@ same checks as waiting for a thread. The first match stops the remaining checks.
   the data folder, with how many times it has asked a thread again after its
   first try stopped with an error (twice at most). The thread is named after
   the login, not its email. Find work for it in the Usage panel starts the
-  same thread by hand.
+  same thread by hand. With `hwt.spareWeekVia` in `runner.json` (Harry's
+  fork only) the thread and its jobs run on the Magpie login, pinned to the
+  hub's one-account pool for that login's plan, and it reads that setting
+  from `runner.json` each time; it makes no network call of its own.
 - **Your email, if you set it up** (`runner/src/mail-watch.ts`, off unless
   you give it a command and not paused with `enabled: false`): every five
   minutes the main Mac's runner runs the command you put in `runner.json`'s

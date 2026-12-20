@@ -19,6 +19,10 @@
 // tokens would go unused", so not earlier than a day out, and never anything
 // that posts, sends, deploys or spends money.
 //
+// hwt (Harry, 20 Dec 2026): with runner.json `hwt.spareWeekVia` set, the thread and its jobs run on a
+// Magpie login, pinned to the one-account pool that spends that login's week, so they have his
+// instructions, memory and Executor; a login with no pool isn't started at all (hwt/spare-week-via.ts).
+//
 // Only the main Mac's runner (or one with no other runners) looks by itself:
 // every runner sees the same shared readings, and two runners each starting
 // a thread about the same login would be one too many. Nor does a runner
@@ -28,11 +32,13 @@ import fs from 'node:fs';
 import path from 'node:path';
 import type { Clock, TimerHandle } from './clock.ts';
 import type { Logger } from './log.ts';
-import type { Account, Pool, ThreadSummary, UsageWindow } from './protocol.ts';
+import { ErrorCode, RpcError, type Account, type Pool, type ThreadSummary, type UsageWindow } from './protocol.ts';
 import type { HistoryRow, Sample } from './usage-history.ts';
 import type { Runner } from './runner.ts';
 import { atomicWriteFileSync } from './fsutil.ts';
 import { resetTime } from './usage.ts';
+// hwt: where a job runs (Magpie's one-account pool for the login), docs/hwt-spare-week.md.
+import { routeFor, runsOn, startLine, viaApplies, viaLine, type Route, type RouteOutcome, type SpareWeekVia } from './hwt/spare-week-via.ts';
 
 const LOOKAHEAD_H = 24; // starts saying so this long before a reset
 const LAST_CALL_H = 8; // a second nudge this close to it
@@ -177,17 +183,25 @@ function when(iso: string | undefined, now: number): string {
 // What the person reads first in the thread, in plain words and their own time
 // ("resets 11 pm (in about 5 hours)"), before the agent's instructions. hwt, 19 Dec 2026:
 // the first message was all agent checklist, with ISO dates and the login's email.
-function summary(o: { account: Account; projections: readonly Projection[]; byHand: boolean; again?: boolean; now: number }): string {
+function summary(o: { account: Account; projections: readonly Projection[]; byHand: boolean; again?: boolean; via?: Route; now: number }): string {
   const { account: a, now } = o;
   const lead = o.again ? 'The first try at this stopped with an error before it could start, so Threadbear is asking again. ' : '';
-  const jobs = 'The agent in this thread will suggest 2 to 4 jobs that could use it, and ask before starting any.';
+  // hwt: where the agent runs, when it isn't on the login itself.
+  const jobs = `The agent in this thread${o.via ? ` (${runsOn(o.via, a.id)})` : ''} will suggest 2 to 4 jobs that could use it, and ask before starting any.`;
   if (!o.projections.length) return `${lead}${a.id}'s week may go partly unused. ${jobs}`;
-  const parts = o.projections.map((p) => {
-    const what = p.window.kind === 'weekly' ? 'weekly allowance' : `${p.window.title} allowance`;
-    const resets = p.window.resetsAt ? `resets ${resetTime(p.window.resetsAt, now)} (${around(Math.max(0, p.hoursLeft))})` : 'resets soon';
-    return `about ${Math.round(p.leftAtReset)}% of its ${what} would go unused, as it ${resets}`;
-  });
-  return `${lead}${o.byHand ? `You pressed Find work for it on ${a.id}` : `${a.id}'s week is about to go partly unused`}: ${parts.join('; ')}. ${jobs}`;
+  return `${lead}${o.byHand ? `You pressed Find work for it on ${a.id}` : `${a.id}'s week is about to go partly unused`}: ${unusedWords(o.projections, now)}. ${jobs}`;
+}
+
+// "about 95% of its weekly allowance would go unused, as it resets Mon 2:10 am (in about 8 hours)", a
+// part for each window.
+function unusedWords(projections: readonly Projection[], now: number): string {
+  return projections
+    .map((p) => {
+      const what = p.window.kind === 'weekly' ? 'weekly allowance' : `${p.window.title} allowance`;
+      const resets = p.window.resetsAt ? `resets ${resetTime(p.window.resetsAt, now)} (${around(Math.max(0, p.hoursLeft))})` : 'resets soon';
+      return `about ${Math.round(p.leftAtReset)}% of its ${what} would go unused, as it ${resets}`;
+    })
+    .join('; ');
 }
 
 function windowWords(p: Projection, now: number): string {
@@ -199,7 +213,7 @@ function windowWords(p: Projection, now: number): string {
 
 // The first message of the suggestion thread. Nothing in it is anyone's own
 // setup: the agent finds the work in this person's projects and threads.
-export function brief(o: { account: Account; pools: readonly Pool[]; projections: readonly Projection[]; stage?: Stage; byHand: boolean; again?: boolean; now: number }): string {
+export function brief(o: { account: Account; pools: readonly Pool[]; projections: readonly Projection[]; stage?: Stage; byHand: boolean; again?: boolean; via?: Route; now: number }): string {
   const { account: a, now } = o;
   const pools = o.pools.filter((p) => p.accountIds.includes(a.id)).map((p) => p.title);
   // The login's own name, not its email: two logins can share one (hwt, 19 Dec 2026).
@@ -213,6 +227,7 @@ export function brief(o: { account: Account; pools: readonly Pool[]; projections
   );
   lines.push('');
   lines.push(`The login: ${a.id} (${a.provider}${a.note ? `, "${a.note}"` : ''}${pools.length ? `, in ${pools.length > 1 ? 'pools' : 'pool'} ${pools.join(', ')}` : ''}).`);
+  if (o.via) lines.push(viaLine(o.via, a.id)); // hwt: this thread and its jobs run on Magpie
   for (const p of o.projections) lines.push(windowWords(p, now));
   if (!o.projections.length) lines.push("There's no projection for its week yet, so check how much it has left with list_accounts.");
   const read = a.usage?.readAt ? Date.parse(a.usage.readAt) : NaN;
@@ -225,7 +240,7 @@ export function brief(o: { account: Account; pools: readonly Pool[]; projections
     "1. Confirm the numbers with list_accounts. If it has much less room than this says, or is used up, there's nothing to suggest: say so in one line and end the turn with archive: true and needs \"nothing\".",
   );
   lines.push(
-    "2. Find candidate jobs that fit this login: what its note says it's for, and its pool's folders. Look at list_projects (goals, state and next steps an agent could pick up alone) and list_threads (done cards with follow-ups never ticked, things left to come back to; skip anything another thread is already on), and any report-only reviews or audits those projects point to.",
+    `2. Find candidate jobs that fit this login: what its note says it's for, and its pool's folders. Look at list_projects (goals, state and next steps an agent could pick up alone) and list_threads (done cards with follow-ups never ticked, things left to come back to; skip anything another thread is already on), and any report-only reviews or audits those projects point to.${o.via ? ' Through Magpie you have Executor, so jobs that need it fit too.' : ''}`,
   );
   lines.push(
     "3. Pick the best 2 to 4: token-hungry, able to run unattended, and worth having even if only read, like a deep review or test-gap pass on a repo that matters, fixing what an earlier report found, research that was asked about, rough options for something being explored, or a cleanup. Nothing that posts, sends, deploys to production or spends money. Size the list to the leftover: a big job at max effort uses very roughly 5 to 10% of a weekly limit.",
@@ -234,7 +249,7 @@ export function brief(o: { account: Account; pools: readonly Pool[]; projections
     `4. Ask, don't start: end_turn with one ask per job (options Start it and Skip, needs "you"). In the reply, a line per job on what it would do and why it's worth it now, with a link to where it came from, and say how much of ${name}'s week would otherwise go unused and when it resets.`,
   );
   lines.push(
-    `5. When I answer, start each job I picked with create_thread: account "${a.id}" (so it spends this week), effort "max", nested false, in the right folder, with a complete brief, as the new thread knows nothing else.${model ? ` A job meant to spend ${model.window.title} runs on that model, as only its work spends that week.` : ''}`,
+    `5. When I answer, start each job I picked with create_thread: ${o.via ? startLine(o.via, a.id) : `account "${a.id}" (so it spends this week)`}, effort "max", nested false, in the right folder, with a complete brief, as the new thread knows nothing else.${model ? (o.via ? ` Leave out jobs meant to spend ${model.window.title}: that pool runs one model only.` : ` A job meant to spend ${model.window.title} runs on that model, as only its work spends that week.`) : ''}`,
   );
   return lines.join('\n');
 }
@@ -272,19 +287,29 @@ export type SpareWeekDeps = {
   accounts: () => Account[];
   pools: () => Pool[];
   history: (since: number) => HistoryRow[];
-  start: (r: { text: string; title: string; accountId: string; cwd?: string; why: string; origin?: 'runner' }) => string;
+  // hwt: `model` is a Magpie pool's, for a thread that runs through one (spare-week-via.ts).
+  start: (r: { text: string; title: string; accountId: string; model?: string; cwd?: string; why: string; origin?: 'runner' }) => string;
   open: (threadId: string) => boolean;
   // wakeReason: why it's told, when not the last call's.
   send: (threadId: string, text: string, wakeReason?: string) => void;
   // hwt: whether an open suggestion thread's first try failed before it got going
   // (threadStalled), so it's sent the brief again.
   stalled?: (threadId: string) => boolean;
+  // hwt: runner.json `hwt.spareWeekVia`, when jobs run through Magpie's one-account pools, not on the
+  // login whose week it is (hwt/spare-week-via.ts). None: as Mike's.
+  via?: () => SpareWeekVia | undefined;
+  // hwt: read this login's model list again (the pool its jobs need isn't in it yet).
+  refreshModels?: (accountId: string) => void;
+  // hwt: tell the person something that has no thread to go in (a login that isn't on Magpie).
+  notice?: (message: string) => void;
 };
 
-export function spareWeekBinding(runner: Pick<Runner, 'create' | 'send'>): Pick<SpareWeekDeps, 'start' | 'send'> {
+export function spareWeekBinding(runner: Pick<Runner, 'create' | 'send' | 'notice' | 'probeModels'>): Pick<SpareWeekDeps, 'start' | 'send' | 'refreshModels' | 'notice'> {
   return {
-    start: (r) => runner.create({ text: r.text, title: r.title, cwd: r.cwd, accountId: r.accountId, origin: r.origin, wakeReason: r.origin === 'runner' ? 'Its weekly allowance is about to reset' : undefined, startedBy: { kind: 'runner', label: 'Threadbear', why: r.why } }).thread.id,
+    start: (r) => runner.create({ text: r.text, title: r.title, cwd: r.cwd, accountId: r.accountId, ...(r.model ? { model: r.model } : {}), origin: r.origin, wakeReason: r.origin === 'runner' ? 'Its weekly allowance is about to reset' : undefined, startedBy: { kind: 'runner', label: 'Threadbear', why: r.why } }).thread.id,
     send: (threadId, text, wakeReason) => void runner.send(threadId, text, [], { queue: true, origin: 'runner', wakeReason: wakeReason ?? 'Its weekly allowance resets within hours' }),
+    refreshModels: (accountId) => void runner.probeModels((a) => a.id === accountId).catch(() => undefined),
+    notice: (message) => runner.notice('warning', message),
   };
 }
 
@@ -341,6 +366,14 @@ export class SpareWeek {
     return this.d.pools().find((p) => p.accountIds.includes(accountId) && p.folders?.length)?.folders?.[0];
   }
 
+  // hwt: where this login's thread and its jobs run (hwt/spare-week-via.ts): its Magpie pool, or why
+  // not; undefined when runner.json doesn't ask for Magpie or the login isn't a Claude one the hub
+  // has a pool for (Codex, the Magpie login itself), so on the login itself, as Mike's.
+  private wayFor(account: Account, accounts: readonly Account[]): RouteOutcome | undefined {
+    const via = this.d.via?.();
+    return via && viaApplies(via, account) ? routeFor(via, account.id, accounts) : undefined;
+  }
+
   // The login's open suggestion thread, if there is one.
   private openThread(s: State, accountId: string): string | undefined {
     const id = s.threads[accountId];
@@ -365,17 +398,29 @@ export class SpareWeek {
     for (const [accountId, windows] of byLogin) {
       const account = accounts.find((a) => a.id === accountId)!;
       const stage: Stage = windows.some((w) => w.stage === 'last-call') ? 'last-call' : 'early';
-      const text = brief({ account, pools: this.d.pools(), projections: windows, stage, byHand: false, now });
-      const open = this.openThread(s, accountId);
-      if (open) {
-        // Still being talked about: the last call goes there, not to a
-        // second thread.
-        this.d.send(open, text);
-        told.add(open);
-        this.d.log.info('told the spare week thread again', { accountId, threadId: open, stage });
+      // hwt: through Magpie the thread and its jobs run on the login's one-account pool. A login with
+      // no pool is told to the person, once, and nothing starts; one whose pool isn't in the model
+      // list yet is read again and tried at the next check, not said until it has started.
+      const way = this.wayFor(account, accounts);
+      if (way && 'problem' in way) {
+        if (way.refresh) this.d.refreshModels?.(way.refresh);
+        this.d.log.warn('no way to spend a spare week through Magpie', { accountId, stage, problem: way.problem });
+        if (way.transient) continue;
+        this.d.notice?.(`${account.id}'s week is about to go partly unused: ${unusedWords(windows, now)}. Nothing was started: ${way.problem}`);
       } else {
-        s.threads[accountId] = this.d.start({ text, title: title(account), accountId, cwd: this.cwdFor(accountId), why: "a login's week going unused", origin: 'runner' });
-        this.d.log.info('started a spare week thread', { accountId, threadId: s.threads[accountId], stage });
+        const via = way?.route;
+        const text = brief({ account, pools: this.d.pools(), projections: windows, stage, byHand: false, via, now });
+        const open = this.openThread(s, accountId);
+        if (open) {
+          // Still being talked about: the last call goes there, not to a
+          // second thread.
+          this.d.send(open, text);
+          told.add(open);
+          this.d.log.info('told the spare week thread again', { accountId, threadId: open, stage });
+        } else {
+          s.threads[accountId] = this.d.start({ text, title: title(account), accountId: via?.accountId ?? accountId, ...(via ? { model: via.model } : {}), cwd: this.cwdFor(accountId), why: "a login's week going unused", origin: 'runner' });
+          this.d.log.info('started a spare week thread', { accountId, threadId: s.threads[accountId], stage, ...(via ? { via: via.pool } : {}) });
+        }
       }
       for (const w of windows) {
         const k = windowKey(accountId, w.window);
@@ -402,7 +447,9 @@ export class SpareWeek {
       const left = projections(account, this.samples(), now).filter((p) => p.leftAtReset >= MIN_LEFTOVER_LAST);
       if (!left.length) continue;
       const stage: Stage = left.some((p) => p.hoursLeft <= LAST_CALL_H) ? 'last-call' : 'early';
-      this.d.send(threadId, brief({ account, pools: this.d.pools(), projections: left, stage, byHand: false, again: true, now }), STALLED_WAKE);
+      const way = this.wayFor(account, accounts); // hwt: through Magpie, or not at all
+      if (way && 'problem' in way) continue;
+      this.d.send(threadId, brief({ account, pools: this.d.pools(), projections: left, stage, byHand: false, again: true, via: way?.route, now }), STALLED_WAKE);
       s.retries[threadId] = tries + 1;
       this.d.log.info('asked a stalled spare week thread again', { accountId, threadId, tries: tries + 1 });
     }
@@ -417,10 +464,17 @@ export class SpareWeek {
     const s = this.read();
     const open = this.openThread(s, accountId);
     if (open) return { threadId: open, started: false };
+    // hwt: through Magpie, or the person who pressed it is told why not (the app shows the message).
+    const way = this.wayFor(account, this.d.accounts());
+    if (way && 'problem' in way) {
+      if (way.refresh) this.d.refreshModels?.(way.refresh);
+      throw new RpcError(ErrorCode.badParams, way.transient ? `${way.problem} Try again in a minute.` : way.problem);
+    }
+    const via = way?.route;
     const now = this.d.clock.now();
     const projected = projections(account, this.samples(), now);
-    const text = brief({ account, pools: this.d.pools(), projections: projected, byHand: true, now });
-    const threadId = this.d.start({ text, title: title(account), accountId, cwd: this.cwdFor(accountId), why: 'Find work for it in Usage' });
+    const text = brief({ account, pools: this.d.pools(), projections: projected, byHand: true, via, now });
+    const threadId = this.d.start({ text, title: title(account), accountId: via?.accountId ?? accountId, ...(via ? { model: via.model } : {}), cwd: this.cwdFor(accountId), why: 'Find work for it in Usage' });
     s.threads[accountId] = threadId;
     this.write(s);
     this.d.log.info('started a spare week thread by hand', { accountId, threadId });

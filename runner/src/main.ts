@@ -41,6 +41,7 @@ import { commitBefore, commitOnMain, RemoteUpdateFixer, reportedOnDisk, UpdateFi
 import { followOriginOn } from './follow-origin.ts';
 import { bringInSetting, spareWeekOn } from './settings.ts';
 import { SpareWeek, looksByItself, spareWeekBinding, threadStalled } from './spare-week.ts';
+import { readSpareWeekVia } from './hwt/spare-week-via.ts';
 import { MailWatch, mailWatchSettings, mailWatchStatus, migrateMailWatchSetting, setMailWatchEnabled } from './mail-watch.ts';
 import { handoverResumes, Restarter, restartMethods } from './restart.ts';
 import { AppRestarts, type AppBuild } from './app-restarts.ts';
@@ -1726,6 +1727,8 @@ async function main(): Promise<void> {
         return false;
       }
     },
+    // hwt: jobs run on Magpie's one-account pools when runner.json says so (hwt/spare-week-via.ts).
+    via: () => readSpareWeekVia(cfg.home),
     ...spareWeekBinding(runner),
   });
   runner.spareWeek = spareWeek;
