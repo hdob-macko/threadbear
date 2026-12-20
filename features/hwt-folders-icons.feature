@@ -45,9 +45,11 @@ Feature: A task's icon on its row, and Settings › Folders & icons (hwt)
     Given the thread "Make uploads resume after a crash" has the task icon "make"
     And the runner takes 3 seconds to save icons
     When I open Settings on "folders-icons"
-    And I press "Rows show Folder icons only" in Settings
+    Then the row "Make uploads resume after a crash" shows the task icon "make"
+    When I press "Rows show Folder icons only" in Settings
     Then the row "Make uploads resume after a crash" shows no task icon while the save is on its way
     And Folders & icons says "Saved."
+    And the row "Make uploads resume after a crash" shows no task icon
     And Folders & icons says rows show "Folder icons only"
     And the runner's icon settings show folder icons only
     When I press "Rows show Task icons" in Settings

@@ -19,7 +19,7 @@ import { playInto, type Play } from './routes.ts';
 import { call, load, memoryBackend } from './convex-memory.ts';
 import type { makeHarness } from './fakes.ts';
 import { Relay } from '../../src/relay.ts';
-import type { RemoteThread } from '../../src/thread-index.ts';
+import { ThreadIndex, type RemoteThreads } from '../../src/thread-index.ts';
 import { nullLogger } from '../../src/log.ts';
 import { AGENT_MESSAGE_PREFIX } from '../../src/protocol.ts';
 import { phoneCommands } from '../../src/handover.ts';
@@ -88,12 +88,39 @@ async function hwtWays(play: (p: Play, h: Harness, threadId: string) => void | P
     const events = h.runner.events(id, {}).events as unknown as EventRow[];
     return { title: t.title, icon: t.startedBy?.icon ?? null, archived: Boolean(t.archivedAt), messages: messagesOf(events), notes: notesOf(events) };
   };
-  // The row another Mac's sidebar lists it by: what that Mac's thread index
-  // reads (sync:otherRunnersThreads, which leaves out deleted rows), asked
-  // as a second runner. Then what opening it there shows, through the relay
-  // as the Mac app reads it, with that row as its thread.
+  // What another Mac's sidebar lists: that Mac's own thread index
+  // (thread-index.ts), reading the backend as a current one does (the other
+  // runners, then their rows changed since, sync:otherRunnersList and
+  // sync:threadIndexSince), with its handling of deleted rows. Its writes of
+  // its own (empty) list go nowhere.
+  const otherMacLists = async (): Promise<RemoteThreads> => {
+    const answers: Promise<unknown>[] = [];
+    const index = new ThreadIndex({
+      post: async () => null,
+      subscribe: (fn, args, onUpdate, onError) => {
+        answers.push(post('query', fn, args).then(onUpdate, onError));
+        return () => {};
+      },
+      key: OWNER,
+      runnerId: OTHER_MAC,
+      home: h.home,
+      host: { list: () => [], onNotification: () => () => {} },
+      clock: h.clock,
+      log: nullLogger,
+      takesStartedBy: () => true,
+      takesSince: () => true,
+    });
+    index.start();
+    // Each answer can ask again: the runners, then their rows, then from the newest.
+    for (let i = 0; i < answers.length; i++) await answers[i];
+    const listed = index.current();
+    index.stop();
+    return listed;
+  };
+  // The row that Mac lists the thread by, and what opening it there shows,
+  // through the relay as the Mac app reads it, with that list as its own.
   const viaRelay = async (id: string): Promise<Seen> => {
-    const listed = (await call(b.ctx, mods.sync!.otherRunnersThreads!, { key: OWNER, runnerId: OTHER_MAC })) as { threads: RemoteThread[] };
+    const listed = await otherMacLists();
     const row = listed.threads.find((r) => r.threadId === id);
     assert.ok(row, `another Mac doesn't list thread ${id}`);
     const at = new Date(h.clock.now()).toISOString();
