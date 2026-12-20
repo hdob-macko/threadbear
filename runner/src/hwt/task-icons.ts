@@ -5,6 +5,7 @@
 // no change. The library, folder defaults and display mode live in runner.json
 // under `hwt.icons`; the Mac app reads them from its own runner.
 // Everything here is ours: upstream files only get small `// hwt:` hooks.
+import { isDeepStrictEqual } from 'node:util';
 import { peekRunnerJson, readRunnerJson, writeRunnerJson, type RunnerJson } from '../config.ts';
 import { ErrorCode, RpcError, type ThreadStartedBy, type ThreadSummary } from '../protocol.ts';
 
@@ -27,6 +28,10 @@ export type TaskIcons = {
   folders: Record<string, string>;
   library: Record<string, IconEntry>;
 };
+
+// What runner.json keeps: only what differs from the defaults, and the
+// default keys taken out of the library.
+type StoredIcons = Partial<TaskIcons> & { removed?: string[] };
 
 // The one copy of the defaults: the app's built-in copy
 // (shared/hwt-icons/defaults.json) is only for a runner that hasn't answered,
@@ -87,64 +92,107 @@ function bad(msg: string): RpcError {
   return new RpcError(ErrorCode.badParams, msg);
 }
 
+function isObject(v: unknown): v is Record<string, unknown> {
+  return Boolean(v) && typeof v === 'object' && !Array.isArray(v);
+}
+
 function cleanEntry(key: string, v: unknown): IconEntry {
-  if (!v || typeof v !== 'object' || Array.isArray(v)) throw bad(`icon ${key} must be an object`);
-  const o = v as Record<string, unknown>;
+  if (!isObject(v)) throw bad(`icon ${key} must be an object`);
   const s = (x: unknown, max: number) => (typeof x === 'string' ? x.trim().slice(0, max) : '');
-  const title = s(o.title, 60) || key;
-  const picture = s(o.picture, 1024);
-  const symbol = s(o.symbol, 80);
+  const title = s(v.title, 60) || key;
+  const picture = s(v.picture, 1024);
+  const symbol = s(v.symbol, 80);
   if (!picture && !symbol) throw bad(`icon ${key} needs a picture or a symbol`);
   return { title, ...(picture ? { picture } : {}), ...(symbol ? { symbol } : {}) };
 }
 
-// Checks and normalises a whole settings object (hwt.icons.save, runner.json).
-export function cleanTaskIcons(v: unknown): TaskIcons {
-  if (!v || typeof v !== 'object' || Array.isArray(v)) throw bad('icons must be an object');
-  const o = v as Record<string, unknown>;
-  const mode = o.mode === undefined ? 'task' : o.mode;
-  if (mode !== 'task' && mode !== 'folder') throw bad('mode must be "task" or "folder"');
-  const library: Record<string, IconEntry> = {};
-  if (o.library !== undefined) {
-    if (!o.library || typeof o.library !== 'object' || Array.isArray(o.library)) throw bad('library must be an object');
-    for (const [k, e] of Object.entries(o.library as Record<string, unknown>)) {
+// Checks and normalises the parts of a settings object that are there
+// (hwt.icons.save's icons, runner.json's hwt.icons); a part left out stays out.
+export function cleanTaskIcons(v: unknown): Partial<TaskIcons> {
+  if (!isObject(v)) throw bad('icons must be an object');
+  const out: Partial<TaskIcons> = {};
+  if (v.mode !== undefined) {
+    if (v.mode !== 'task' && v.mode !== 'folder') throw bad('mode must be "task" or "folder"');
+    out.mode = v.mode;
+  }
+  if (v.library !== undefined) {
+    if (!isObject(v.library)) throw bad('library must be an object');
+    const library: Record<string, IconEntry> = {};
+    for (const [k, e] of Object.entries(v.library)) {
       if (!isIconKey(k)) throw bad(`"${k}" isn't a usable icon key (a-z, 0-9, . _ -)`);
       library[k] = cleanEntry(k, e);
     }
+    out.library = library;
   }
-  const folders: Record<string, string> = {};
-  if (o.folders !== undefined) {
-    if (!o.folders || typeof o.folders !== 'object' || Array.isArray(o.folders)) throw bad('folders must be an object');
-    for (const [p, k] of Object.entries(o.folders as Record<string, unknown>)) {
+  if (v.folders !== undefined) {
+    if (!isObject(v.folders)) throw bad('folders must be an object');
+    const folders: Record<string, string> = {};
+    for (const [p, k] of Object.entries(v.folders)) {
       const dir = p.trim().replace(/\/+$/, '');
       if (!dir) continue;
       if (!isIconKey(k)) throw bad(`folder ${p} needs an icon key`);
       folders[dir] = k;
     }
+    out.folders = folders;
   }
-  const fb = o.folderFallback ?? '';
-  if (fb !== '' && !isIconKey(fb)) throw bad('folderFallback must be an icon key or ""');
-  return { mode, folderFallback: fb as string, folders, library };
+  if (v.folderFallback !== undefined) {
+    const fb = v.folderFallback ?? '';
+    if (fb !== '' && !isIconKey(fb)) throw bad('folderFallback must be an icon key or ""');
+    out.folderFallback = fb as string;
+  }
+  return out;
 }
 
-// Defaults, with the user's settings over them key by key. A broken
-// runner.json entry falls back to the defaults rather than failing reads.
-export function mergeTaskIcons(user: unknown): TaskIcons {
+// runner.json's list of default keys taken out of the library.
+function cleanRemoved(v: unknown): string[] {
+  if (!Array.isArray(v) || !v.every(isIconKey)) throw bad('removed must be a list of icon keys');
+  return v;
+}
+
+// The settings in use: the defaults, less the default keys stored as
+// removed, with the stored parts over them (library entries key by key). A
+// whole copy saved before only the differences were kept merges as it
+// always did. A broken runner.json entry, a bad `removed` included, falls
+// back to the defaults rather than failing reads.
+export function mergeTaskIcons(stored: unknown): TaskIcons {
   const d = defaultTaskIcons();
-  if (user === undefined || user === null) return d;
-  let u: TaskIcons;
+  if (stored === undefined || stored === null) return d;
+  let u: Partial<TaskIcons>;
+  let removed: string[];
   try {
-    u = cleanTaskIcons(user);
+    u = cleanTaskIcons(stored);
+    const r = (stored as StoredIcons).removed;
+    removed = r === undefined ? [] : cleanRemoved(r);
   } catch {
     return d;
   }
-  const raw = user as Record<string, unknown>;
+  for (const k of removed) delete d.library[k];
   return {
-    mode: u.mode,
-    folderFallback: raw.folderFallback === undefined ? d.folderFallback : u.folderFallback,
-    folders: raw.folders === undefined ? d.folders : u.folders,
+    mode: u.mode ?? d.mode,
+    folderFallback: u.folderFallback ?? d.folderFallback,
+    folders: u.folders ?? d.folders,
     library: { ...d.library, ...u.library },
   };
+}
+
+// What runner.json keeps for a whole settings object (what the panel shows):
+// only what differs from the defaults, so a default changed here later still
+// reaches a runner that has saved. A default key left out of the library goes
+// in `removed`, so it stays out; a save without a library removes nothing.
+function storedTaskIcons(icons: Partial<TaskIcons>): StoredIcons {
+  const d = defaultTaskIcons();
+  const out: StoredIcons = {};
+  if (icons.mode !== undefined && icons.mode !== d.mode) out.mode = icons.mode;
+  if (icons.folderFallback !== undefined && icons.folderFallback !== d.folderFallback) out.folderFallback = icons.folderFallback;
+  if (icons.folders !== undefined && !isDeepStrictEqual(icons.folders, d.folders)) out.folders = icons.folders;
+  const library = icons.library;
+  if (library !== undefined) {
+    const changed = Object.entries(library).filter(([k, e]) => !isDeepStrictEqual(e, d.library[k]));
+    if (changed.length) out.library = Object.fromEntries(changed);
+    const removed = Object.keys(d.library).filter((k) => !Object.hasOwn(library, k));
+    if (removed.length) out.removed = removed;
+  }
+  return out;
 }
 
 type WithHwt = RunnerJson & { hwt?: { icons?: unknown } };
@@ -153,10 +201,10 @@ export function getTaskIcons(home: string): TaskIcons {
   return mergeTaskIcons((peekRunnerJson(home) as WithHwt).hwt?.icons);
 }
 
-// Saves the whole settings as given (what the panel shows), so a removed
-// default stays removed.
+// Takes the whole settings and keeps only what differs from the defaults
+// (storedTaskIcons); answers with the settings now in use.
 export function saveTaskIcons(home: string, v: unknown): TaskIcons {
-  const icons = cleanTaskIcons(v);
+  const icons = storedTaskIcons(cleanTaskIcons(v));
   const json = readRunnerJson(home) as WithHwt;
   json.hwt = { ...(json.hwt ?? {}), icons };
   writeRunnerJson(home, json);
@@ -204,7 +252,8 @@ export function hwtTaskIconMethods(deps: {
   publish: (n: { method: string; params: unknown }) => void;
 }): Record<string, (p: Record<string, unknown>) => unknown> {
   return {
-    'hwt.icons.get': () => ({ icons: getTaskIcons(deps.home) }),
+    // The defaults too, for the app's "Reset to defaults".
+    'hwt.icons.get': () => ({ icons: getTaskIcons(deps.home), defaults: defaultTaskIcons() }),
     'hwt.icons.save': (p) => {
       const icons = saveTaskIcons(deps.home, p.icons);
       deps.publish({ method: 'hwt.icons.updated', params: { icons } });
