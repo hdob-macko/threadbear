@@ -2216,14 +2216,6 @@ impl ModelPickerView {
         let accent = cx.theme().primary;
         let on_starred = listing.active_provider.as_deref() == Some(STARRED_PROVIDER);
         let default_pool = data.logins.defaults.pool_id.clone();
-        let room = |count: usize, best: Option<f64>| match best {
-            Some(best) => format!(
-                "{count} {} \u{00B7} {} left",
-                if count == 1 { "login" } else { "logins" },
-                threadbear_core::new_thread::percent(best)
-            ),
-            None => format!("{count} {}", if count == 1 { "login" } else { "logins" }),
-        };
         let titles: Vec<&str> = data.logins.pools.iter().map(|p| p.title.as_str()).collect();
         let letters = threadbear_core::logins::pool_monograms(&titles);
         let mut items = Vec::new();
@@ -2236,13 +2228,7 @@ impl ModelPickerView {
                     &data.logins.accounts,
                     None,
                 );
-                let tip = format!(
-                    "Not in a pool: {}",
-                    room(
-                        logins.len(),
-                        threadbear_core::new_thread::best_room_of(&logins)
-                    )
-                );
+                let tip = format!("Not in a pool: {}", rail_room(&logins));
                 items.push(
                     div()
                         .flex_none()
@@ -2261,82 +2247,16 @@ impl ModelPickerView {
                 let Some(pool) = data.logins.pool(column) else {
                     continue;
                 };
-                let logins =
-                    threadbear_core::new_thread::pool_logins(pool, &data.logins.accounts, None);
-                let providers =
-                    threadbear_core::new_thread::pool_providers(pool, &data.logins.accounts)
-                        .iter()
-                        .map(|p| data.logins.provider_title(p))
-                        .collect::<Vec<_>>()
-                        .join(" + ");
                 let is_default = default_pool.as_deref() == Some(pool.id.as_str());
-                let tip = format!(
-                    "{}{}: {}{}",
-                    pool.title,
-                    if is_default {
-                        " (default for new threads)"
-                    } else {
-                        ""
-                    },
-                    room(
-                        logins.len(),
-                        threadbear_core::new_thread::best_room_of(&logins)
-                    ),
-                    if providers.is_empty() {
-                        String::new()
-                    } else {
-                        format!(" \u{00B7} {providers}")
-                    },
-                );
-                // The pool's own icon when it has one, else its provider's
-                // logo when it's named after one, else its letter.
-                let own_icon = pool.icon.as_deref().and_then(crate::icons::try_symbol);
-                let mark = match (own_icon, data.logins.pool_mark_provider(pool)) {
-                    (Some(icon), _) => icon.with_size(px(15.)).text_color(color).into_any_element(),
-                    (None, Some(provider)) => crate::icons::provider_mark(&provider)
-                        .with_size(px(16.))
-                        .text_color(color)
-                        .into_any_element(),
-                    (None, None) => div()
-                        .h(px(18.))
-                        .min_w(px(18.))
-                        .px(px(2.))
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .rounded(px(5.))
-                        .border_1()
-                        .border_color(color)
-                        .text_size(px(10.5))
-                        .font_weight(FontWeight::BOLD)
-                        .text_color(color)
-                        .child(
-                            data.logins
-                                .pools
-                                .iter()
-                                .position(|p| p.id == pool.id)
-                                .and_then(|at| letters.get(at).cloned())
-                                .unwrap_or_else(|| {
-                                    threadbear_core::logins::pool_monogram(&pool.title)
-                                }),
-                        )
-                        .into_any_element(),
-                };
-                let mark = div()
-                    .relative()
-                    .child(mark)
-                    .when(is_default, |s| {
-                        s.child(
-                            div()
-                                .absolute()
-                                .right(px(-4.))
-                                .bottom(px(-3.))
-                                .size(px(6.))
-                                .rounded_full()
-                                .bg(accent),
-                        )
-                    })
-                    .into_any_element();
+                let letter = data
+                    .logins
+                    .pools
+                    .iter()
+                    .position(|p| p.id == pool.id)
+                    .and_then(|at| letters.get(at).cloned())
+                    .unwrap_or_else(|| threadbear_core::logins::pool_monogram(&pool.title));
+                let tip = pool_tab_tip(data, pool, is_default);
+                let mark = pool_tab_mark(data, pool, letter, color, is_default.then_some(accent));
                 (format!("Pool: {}", pool.title), tip, mark)
             };
             let pool_id = column.clone();
@@ -2578,31 +2498,7 @@ impl ModelPickerView {
                 n => Some(format!("{n} unpooled logins")),
             }
         };
-        let heading = |text: SharedString, hint: Option<String>, top: f32, cx: &App| {
-            h_flex()
-                .items_center()
-                .justify_between()
-                .gap(px(8.))
-                .px(px(10.))
-                .pt(px(top))
-                .pb(px(3.))
-                .child(
-                    div()
-                        .text_size(px(11.))
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(style::faint_text(cx))
-                        .child(text),
-                )
-                .when_some(hint, |s, hint| {
-                    s.child(
-                        div()
-                            .text_size(px(10.5))
-                            .text_color(style::faint_text(cx))
-                            .truncate()
-                            .child(hint),
-                    )
-                })
-        };
+        let heading = picker_heading;
         let mut list = v_flex().p(px(6.)).gap(px(1.));
         // With pools, Starred is every starred model once, under the pool it
         // would run on (`starred_by_pool`), and the search looks through
@@ -2614,16 +2510,7 @@ impl ModelPickerView {
                 } else {
                     "Nothing matches"
                 };
-                return list
-                    .child(
-                        div()
-                            .p(px(10.))
-                            .text_size(px(12.5))
-                            .line_height(px(style::natural_line(13.)))
-                            .text_color(cx.theme().muted_foreground)
-                            .child(empty),
-                    )
-                    .into_any_element();
+                return list.child(picker_empty(empty, cx)).into_any_element();
             }
             for (i, (column, rows)) in listing.starred_pools.iter().enumerate() {
                 let title = if column == UNPOOLED_COLUMN {
@@ -2653,30 +2540,10 @@ impl ModelPickerView {
             return list.into_any_element();
         }
         if query.trim().is_empty() && listing.active_provider.as_deref() == Some(STARRED_PROVIDER) {
+            // Without pools (with them, Starred is handled above).
             if listing.starred_rows.is_empty() {
-                let pool_label = if !pools {
-                    None
-                } else if listing.pool == UNPOOLED_COLUMN {
-                    Some("No pool".to_owned())
-                } else {
-                    data.logins.pool(&listing.pool).map(|p| p.title.clone())
-                };
-                let empty = match pool_label {
-                    Some(name) => format!(
-                        "No starred models in {name} yet. Pick a provider on the left and click the star on any model."
-                    ),
-                    None => "No starred models yet. Pick a provider on the left and click the star on any model.".to_owned(),
-                };
-                return list
-                    .child(
-                        div()
-                            .p(px(10.))
-                            .text_size(px(12.5))
-                            .line_height(px(style::natural_line(13.)))
-                            .text_color(cx.theme().muted_foreground)
-                            .child(empty),
-                    )
-                    .into_any_element();
+                let empty = "No starred models yet. Pick a provider on the left and click the star on any model.";
+                return list.child(picker_empty(empty, cx)).into_any_element();
             }
             for item in listing.starred_rows.iter().cloned() {
                 list = list.child(row_view(item.row, &item.provider, None, true, true, cx));
@@ -4330,6 +4197,133 @@ fn unpooled_provider_switch(
 ) -> Option<(String, String)> {
     let account = logins.accounts.iter().find(|a| a.provider_id() == column)?;
     Some((account.id.clone(), row.id.clone()))
+}
+
+/// A rail tab's tooltip tail: how many logins and the best room among them.
+fn rail_room(logins: &[&threadbear_core::logins::Account]) -> String {
+    let count = logins.len();
+    let noun = if count == 1 { "login" } else { "logins" };
+    match threadbear_core::new_thread::best_room_of(logins) {
+        Some(best) => format!(
+            "{count} {noun} \u{00B7} {} left",
+            threadbear_core::new_thread::percent(best)
+        ),
+        None => format!("{count} {noun}"),
+    }
+}
+
+/// A pool tab's tooltip in the model picker's rail: its name, whether new
+/// threads start there, its logins and room, and its providers.
+fn pool_tab_tip(data: &ChipData, pool: &threadbear_core::logins::Pool, is_default: bool) -> String {
+    let logins = threadbear_core::new_thread::pool_logins(pool, &data.logins.accounts, None);
+    let providers = threadbear_core::new_thread::pool_providers(pool, &data.logins.accounts)
+        .iter()
+        .map(|p| data.logins.provider_title(p))
+        .collect::<Vec<_>>()
+        .join(" + ");
+    format!(
+        "{}{}: {}{}",
+        pool.title,
+        if is_default {
+            " (default for new threads)"
+        } else {
+            ""
+        },
+        rail_room(&logins),
+        if providers.is_empty() {
+            String::new()
+        } else {
+            format!(" \u{00B7} {providers}")
+        },
+    )
+}
+
+/// A pool tab's mark: the pool's own icon when it has one, else its
+/// provider's logo when it's named after one, else `letter` in a tile; with
+/// a dot of `default_dot` when new threads start there.
+fn pool_tab_mark(
+    data: &ChipData,
+    pool: &threadbear_core::logins::Pool,
+    letter: String,
+    color: Hsla,
+    default_dot: Option<Hsla>,
+) -> AnyElement {
+    let own_icon = pool.icon.as_deref().and_then(crate::icons::try_symbol);
+    let mark = match (own_icon, data.logins.pool_mark_provider(pool)) {
+        (Some(icon), _) => icon.with_size(px(15.)).text_color(color).into_any_element(),
+        (None, Some(provider)) => crate::icons::provider_mark(&provider)
+            .with_size(px(16.))
+            .text_color(color)
+            .into_any_element(),
+        (None, None) => div()
+            .h(px(18.))
+            .min_w(px(18.))
+            .px(px(2.))
+            .flex()
+            .items_center()
+            .justify_center()
+            .rounded(px(5.))
+            .border_1()
+            .border_color(color)
+            .text_size(px(10.5))
+            .font_weight(FontWeight::BOLD)
+            .text_color(color)
+            .child(letter)
+            .into_any_element(),
+    };
+    div()
+        .relative()
+        .child(mark)
+        .when_some(default_dot, |s, dot| {
+            s.child(
+                div()
+                    .absolute()
+                    .right(px(-4.))
+                    .bottom(px(-3.))
+                    .size(px(6.))
+                    .rounded_full()
+                    .bg(dot),
+            )
+        })
+        .into_any_element()
+}
+
+/// A heading over a group in the model picker's list, with a hint at its
+/// right (No pool's "Pins to ...").
+fn picker_heading(text: SharedString, hint: Option<String>, top: f32, cx: &App) -> Div {
+    h_flex()
+        .items_center()
+        .justify_between()
+        .gap(px(8.))
+        .px(px(10.))
+        .pt(px(top))
+        .pb(px(3.))
+        .child(
+            div()
+                .text_size(px(11.))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(style::faint_text(cx))
+                .child(text),
+        )
+        .when_some(hint, |s, hint| {
+            s.child(
+                div()
+                    .text_size(px(10.5))
+                    .text_color(style::faint_text(cx))
+                    .truncate()
+                    .child(hint),
+            )
+        })
+}
+
+/// The model picker's list when there's nothing in it to pick.
+fn picker_empty(text: &'static str, cx: &App) -> Div {
+    div()
+        .p(px(10.))
+        .text_size(px(12.5))
+        .line_height(px(style::natural_line(13.)))
+        .text_color(cx.theme().muted_foreground)
+        .child(text)
 }
 
 #[cfg(test)]
