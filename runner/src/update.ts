@@ -12,6 +12,7 @@
 // release crashed at startup isn't tried again until main changes.
 import { spawn, spawnSync } from 'node:child_process';
 import { hwtSkipFollowChecks } from './hwt/follow-checks.ts'; // hwt:
+import { insideWindow, readUpdateWindow, untilOpen, UPDATE_NOW_MS, type WindowSetting } from './hwt/update-window.ts'; // hwt:
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -110,6 +111,12 @@ export type UpdateStatus = {
   // can't follow GitHub's, GitHub's been out of reach for a while, or the
   // runner has been hours behind. Goes in the heartbeat too (sync.ts).
   followProblem?: string;
+  // hwt: main is ahead, and the build waits for hwt.updateWindow in runner.json
+  // (hwt/update-window.ts) to open: the window, and when it opens. `windowProblem`:
+  // the setting can't be read, so nothing is held.
+  waitingForWindow?: string;
+  windowOpensAt?: string;
+  windowProblem?: string;
 };
 
 // tree is what a release of main would hold (RELEASE_PATHS); buildTree is
@@ -183,6 +190,8 @@ export type UpdateDeps = {
   readMainHead?: (checkout: string, ref?: string) => Promise<string | undefined>;
   // Whenever status() may have changed (runner.updates, main.ts).
   onChange?: () => void;
+  // hwt: runner.json's hwt.updateWindow, read each check (tests replace it).
+  updateWindow?: () => WindowSetting;
 };
 
 export type Decision = { action: 'build' } | { action: 'nothing'; why: string };
@@ -720,6 +729,11 @@ export class RunnerUpdater {
   private soonTimer?: TimerHandle;
   private again = false;
   private heldUnvouched?: string;
+  // hwt: the update window (hwt/update-window.ts), and `tb updates now`'s way past it.
+  private waitingForWindow?: string;
+  private windowOpensAt?: string;
+  private windowProblem?: string;
+  private forceUntil?: number;
 
   constructor(deps: UpdateDeps) {
     this.deps = deps;
@@ -793,6 +807,11 @@ export class RunnerUpdater {
     if (this.launcherKey) out.launcherKey = this.launcherKey;
     if (this.followsOrigin) out.followsOrigin = true;
     if (this.followProblem) out.followProblem = this.followProblem;
+    if (this.waitingForWindow && this.state === 'idle') {
+      out.waitingForWindow = this.waitingForWindow;
+      if (this.windowOpensAt) out.windowOpensAt = this.windowOpensAt;
+    }
+    if (this.windowProblem) out.windowProblem = this.windowProblem;
     if (this.state !== 'off') out.logFile = updateLogPath(this.deps.home);
     return out;
   }
@@ -813,6 +832,17 @@ export class RunnerUpdater {
     if (this.state === 'off' || !this.checkedAt) return;
     this.compareLauncher(path.join(updateDir(this.deps.home), 'src'));
     this.deps.onChange?.();
+  }
+
+  // hwt: `tb updates now` (runner.updateNow): build main now, update window or not.
+  // Good for one build, or an hour if there's nothing to build.
+  updateNow(): UpdateStatus {
+    if (this.state !== 'off' && !this.stopped) {
+      this.forceUntil = this.deps.clock.now() + UPDATE_NOW_MS;
+      this.deps.log.info('updating now, past the update window', { window: this.waitingForWindow });
+      this.soon();
+    }
+    return this.status();
   }
 
   private tick(): void {
@@ -933,6 +963,9 @@ export class RunnerUpdater {
         this.followProblem = joined(this.originTrouble, this.behindNote);
       }
       if (origin) this.deps.onChange?.();
+      // hwt: outside hwt.updateWindow, a main worth building waits for the window
+      // (backend deploy, build and switch all), unless `tb updates now` said go.
+      if (this.holdForWindow(main, release, wasFailed)) return { action: 'nothing', why: 'waiting for the update window' };
       if (main.commit !== this.backendTried) {
         this.backendTried = main.commit;
         const b = await (this.deps.deployBackend ?? runBackendDeploy)(dir, path.join(dir, release.prefix), home, main.commit, backendLogPath(home));
@@ -1134,7 +1167,45 @@ export class RunnerUpdater {
     return 'requested';
   }
 
+  // hwt: whether main waits for the update window; sets the state and reason when it does.
+  private holdForWindow(main: MainInfo, release: ReleaseJson, wasFailed: boolean): boolean {
+    const setting = (this.deps.updateWindow ?? (() => readUpdateWindow(this.deps.home)))();
+    const problem = setting && 'problem' in setting ? setting.problem : undefined;
+    if (problem !== this.windowProblem && problem) this.deps.log.warn('update window ignored', { problem });
+    this.windowProblem = problem;
+    if (this.waitingForWindow && this.reason?.startsWith('waiting for the update window')) this.reason = undefined;
+    this.waitingForWindow = undefined;
+    this.windowOpensAt = undefined;
+    const w = setting && 'window' in setting ? setting.window : undefined;
+    const now = this.deps.clock.now();
+    if (this.forceUntil !== undefined && now >= this.forceUntil) this.forceUntil = undefined;
+    if (!w || this.forceUntil !== undefined || insideWindow(w, now)) return false;
+    // Only when there'd be a build: up to date, a pending restart or a release
+    // waiting to start say so as before.
+    const treeOf = this.deps.treeOf ?? releaseTreeAt;
+    const running = { id: release.id, tree: release.tree ?? (release.dirty ? undefined : treeOf(path.join(updateDir(this.deps.home), 'src'), release.prefix ?? '', release.commit)) };
+    const file = readJsonSync<UpdateFile>(updateFilePath(this.deps.home));
+    const pre = decideUpdate({
+      mainTree: main.tree,
+      mainBuildTree: main.buildTree,
+      running,
+      current: currentLink(this.deps.home),
+      pendingRestart: Boolean(this.deps.pendingRestart()),
+      failed: file?.failed?.machine ? undefined : file?.failed,
+      crashedTrees: new Set(),
+    });
+    if (pre.action !== 'build') return false;
+    const opens = now + untilOpen(w, now);
+    this.waitingForWindow = w.label;
+    this.windowOpensAt = new Date(opens).toISOString();
+    this.state = wasFailed ? 'failed' : 'idle';
+    if (!wasFailed) this.reason = `waiting for the update window (${w.label}) to update to main at ${main.short}; tb updates now updates straight away`;
+    this.deps.log.debug('main held for the update window', { commit: main.short, window: w.label });
+    return true;
+  }
+
   private restartOnto(release: string, commit: string, reason: string): void {
+    this.forceUntil = undefined; // hwt: `tb updates now` is spent
     this.state = 'waiting';
     this.reason = undefined;
     this.through(commit);

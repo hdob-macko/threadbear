@@ -60,6 +60,9 @@ pub struct RunnerUpdates {
     /// A fork's own changes to the old Swift app not yet rebuilt in this one
     /// (protocol "Your changes to the old app"). Empty while there are none.
     pub swift_changes: Vec<SwiftChange>,
+    /// hwt: main is newer and waits for runner.json's hwt.updateWindow to
+    /// open ("22:00-07:00 Europe/London"); None while nothing's held.
+    pub waiting_for_window: Option<String>,
 }
 
 /// The runner reinstalling its LaunchAgent (protocol "Runner updates",
@@ -356,6 +359,7 @@ impl RunnerUpdates {
                 .flatten()
                 .filter_map(SwiftChange::decode)
                 .collect(),
+            waiting_for_window: text(v, "waitingForWindow"),
         })
     }
 
@@ -1249,6 +1253,10 @@ pub fn build_line(u: &RunnerUpdates) -> Option<String> {
     match u.state.as_str() {
         "building" => Some(format!("Building the runner from main{at}{what}.")),
         "waiting" => Some(format!("The runner from main{at} is built and starting.")),
+        // hwt: held for the update window (runner/src/hwt/update-window.ts).
+        "idle" => u.waiting_for_window.as_ref().map(|w| {
+            format!("The runner from main{at} is waiting for the update window ({w}). tb updates now updates straight away.")
+        }),
         "failed" => Some(format!(
             "The runner couldn't update to main{at}{}",
             u.reason
@@ -2067,6 +2075,17 @@ mod tests {
             ..Default::default()
         };
         assert!(quiet_dot(&nothing, Some(&old), &[]));
+    }
+
+    #[test]
+    fn a_runner_held_for_the_update_window_says_so() {
+        let u = RunnerUpdates::decode(&json!({ "state": "idle", "commit": "abc1234", "waitingForWindow": "22:00-07:00 Europe/London" })).unwrap();
+        assert_eq!(
+            build_line(&u).as_deref(),
+            Some("The runner from main at abc1234 is waiting for the update window (22:00-07:00 Europe/London). tb updates now updates straight away.")
+        );
+        let idle = RunnerUpdates::decode(&json!({ "state": "idle" })).unwrap();
+        assert_eq!(build_line(&idle), None);
     }
 
     #[test]

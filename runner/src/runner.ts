@@ -262,6 +262,10 @@ export type RunnerUpdates = {
   tour?: import('./whats-new-tour.ts').ReleaseTour;
   // This machine isn't following GitHub's main properly (follow-origin.ts).
   followProblem?: string;
+  // hwt: main is ahead and waits for runner.json's hwt.updateWindow to open
+  // (hwt/update-window.ts): the window, and when it next opens.
+  waitingForWindow?: string;
+  windowOpensAt?: string;
   webRuntimeProblem?: string;
   // Behind, with nothing to do yet (waiting on cef-rs): the panel only.
   webRuntimeNote?: string;

@@ -29,6 +29,9 @@ export const DEV_HELP = `Working on Threadbear itself:
                                   (docs/bringing-in-updates.md); check fetches upstream now
   tb updates approve <commit>     terminal only: approve a local main commit for self-update
                                   when main moved while a restricted thread was running
+  tb updates now                  build and switch to main now, outside the update window
+                                  (runner.json hwt.updateWindow); the switch still waits for
+                                  busy threads, as every update does
   tb updates publish [--json]     Mike's runner: tags and signs today's release now, asking for
                                   Touch ID at once (the newest commit green on every check);
                                   renews the weekly signing key first if it's due
@@ -115,9 +118,24 @@ export async function runDev(client: RunnerClient, cmd: string, args: string[], 
       return 0;
     }
     case 'updates': {
-      if (args[0] && args[0] !== 'check' && args[0] !== 'publish') {
-        console.error('Usage: tb updates [check|publish] [--json]');
+      if (args[0] && args[0] !== 'check' && args[0] !== 'publish' && args[0] !== 'now') {
+        console.error('Usage: tb updates [check|publish|now] [--json]');
         return 2;
+      }
+      // hwt: past hwt.updateWindow (hwt/update-window.ts).
+      if (args[0] === 'now') {
+        const r = await client.call<{ update: NonNullable<RunnerStatus['update']> }>('runner.updateNow').catch(quietlyTooOld);
+        if (!r) {
+          console.error("This runner predates tb updates now; it picks it up on its next update.");
+          return 1;
+        }
+        if (f.json) return printJson(r.update);
+        if (r.update.state === 'off') {
+          console.error(`This runner doesn't follow main${r.update.reason ? ` (${r.update.reason})` : ''}.`);
+          return 1;
+        }
+        process.stdout.write("Looking at main now, update window or not. A new release restarts the runner once no thread is busy; tb status says how it's going.\n");
+        return 0;
       }
       if (args[0] === 'publish') {
         const p = await client.call<{ tag?: string; upstream: UpstreamStatus }>('upstream.publish').catch(quietlyTooOld);
@@ -613,7 +631,12 @@ function formatUpdate(u: NonNullable<RunnerStatus['update']>, now: number): stri
     case 'failed':
       return `${label}: the build of main${at} failed${checked}: ${u.reason ?? 'unknown error'}${u.logFile ? ` (output in ${u.logFile})` : ''}`;
     default:
-      return `${label}: up to date${at}${checked}`;
+      // hwt: held for hwt.updateWindow (hwt/update-window.ts).
+      if (u.waitingForWindow) {
+        const opens = u.windowOpensAt ? `, which opens in ${duration(Math.max(0, Date.parse(u.windowOpensAt) - now))}` : '';
+        return `${label}: main${at} is newer, waiting for the update window (${u.waitingForWindow})${opens}${checked}. tb updates now updates straight away.`;
+      }
+      return `${label}: up to date${at}${checked}${u.windowProblem ? ` (${u.windowProblem})` : ''}`;
   }
 }
 

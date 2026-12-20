@@ -44,6 +44,12 @@ type RunnerUpdates = {
   // This machine can't follow GitHub's main properly (followOrigin), and the
   // other runners saying that of themselves, on the main Mac's runner.
   followProblem?: string
+  // Our fork's (hwt): main is newer and waits for runner.json's
+  // hwt.updateWindow to open (docs/hwt-update-window.md): the window, as
+  // "22:00-07:00 Europe/London", and when it next opens (ISO). Only with
+  // state "idle"; `reason` says the same in a sentence.
+  waitingForWindow?: string
+  windowOpensAt?: string
   // This release's CEF pin is over 14 days behind stable, or the daily
   // check has failed for 3 days. Also on runner.status as webRuntimeProblem.
   webRuntimeProblem?: string

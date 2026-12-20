@@ -2005,6 +2005,9 @@ async function main(): Promise<void> {
     const reinstall = reinstaller.status();
     if (reinstall) out.reinstall = reinstall;
     if (u.followProblem) out.followProblem = u.followProblem;
+    // hwt: main held for hwt.updateWindow (hwt/update-window.ts).
+    if (u.waitingForWindow) out.waitingForWindow = u.waitingForWindow;
+    if (u.windowOpensAt) out.windowOpensAt = u.windowOpensAt;
     const webRuntimeProblem = webRuntimeUpdates.problem();
     if (webRuntimeProblem) out.webRuntimeProblem = webRuntimeProblem;
     const webRuntimeNote = webRuntimeUpdates.note();
@@ -2314,6 +2317,8 @@ async function main(): Promise<void> {
   methods['upstream.status'] = () => ({ upstream: upstream.status() });
   // The Updates panel's Update it (docs/protocol/updates.md, "Runner updates").
   methods['runner.reinstall'] = () => ({ reinstall: reinstaller.request() ?? null });
+  // hwt: `tb updates now`, past hwt.updateWindow (hwt/update-window.ts).
+  methods['runner.updateNow'] = () => ({ update: updater.updateNow() });
   // Other runners' threads, for the Mac app's sidebar (step 6 part 2).
   // `forTools`: a draining runner's agent tools (handover.ts primaryRemote),
   // given what this runner's own tools get, the wait for the rows included.
