@@ -335,11 +335,11 @@ test("a gateway refusing a key a pool fails the turn without signing the login o
   const text = 'API Error: 403 The gateway key "event-inbox-worker" may not use group/harry; it may use group/worker, claude/*, codex/*. Change the key or pick another model.';
   n.handle({ type: 'assistant', error: 'authentication_failed', isApiErrorMessage: true, message: { id: 'synthetic-2', model: '<synthetic>', role: 'assistant', content: [{ type: 'text', text }] } });
   const [res] = n.handle({ type: 'result', subtype: 'success', is_error: true, result: text, duration_ms: 5 });
-  assert.equal((res as any).result.outcome, 'failed');
-  assert.equal((res as any).result.errorKind, undefined);
+  assert.equal(res && 'result' in res ? res.result.outcome : undefined, 'failed');
+  assert.equal(res && 'result' in res ? res.result.errorKind : undefined, undefined);
   // A real refusal still counts, and the words must be the turn's own error.
   const [real] = normalizer().handle({ type: 'result', subtype: 'success', is_error: true, result: 'API Error: 403 authentication_error: OAuth token has expired', duration_ms: 5 });
-  assert.equal((real as any).result.errorKind, 'auth');
+  assert.equal(real && 'result' in real ? real.result.errorKind : undefined, 'auth');
 });
 
 test("a turn that couldn't reach the API fails as network; an answer from the API doesn't", () => {
