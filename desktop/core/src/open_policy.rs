@@ -2131,7 +2131,10 @@ mod tests {
         fs::write(&path, b"first").unwrap();
         let metadata = fs::metadata(&path).unwrap();
         let version = media_version(&metadata);
-        std::thread::sleep(std::time::Duration::from_millis(3));
+        // Linux stamps ctime from a clock that moves once a tick (4 ms at
+        // HZ=250, 10 ms at HZ=100): wait past one, or both writes carry the
+        // same ctime.
+        std::thread::sleep(std::time::Duration::from_millis(20));
         fs::write(&path, b"other").unwrap();
         File::open(&path)
             .unwrap()
