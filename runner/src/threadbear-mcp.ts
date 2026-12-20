@@ -3042,7 +3042,7 @@ export function buildThreadbearTools(
         const id = await resolve(asked);
         const stops = (snooze !== undefined && snooze.trim().toLowerCase() !== 'off') || archived === true;
         if (id === selfId && stops) throw new Error("Can't snooze or archive this thread from inside its own turn. Do it once the turn is over by calling end_turn with needs \"nothing\" and archive: true, or snooze: and when to wake (the times this takes, or words like \"when the phone arrives\"), again if you already have.");
-        const upd: Parameters<ThreadControl['update']>[0] = { threadId: id, byAgent: true, changedBy: { kind: 'agent', threadId: selfId } };
+        const upd: Parameters<ThreadControl['update']>[0] = { threadId: id, byAgent: true };
         if (title !== undefined) {
           upd.title = title;
           upd.titleBy = mikeAsked ? 'mike' : 'agent';
@@ -3100,7 +3100,8 @@ export function buildThreadbearTools(
         // Approval vouches only for the access shown (or explicitly raised
         // to), not any higher turn that starts while its card is waiting.
         if (current && id !== selfId) upd.controlCeiling = reasons.length ? higherOf(current.mode, higherOf(shownTarget.mode, upd.permissionMode ?? current.mode)) : current.mode;
-        return describe((await control.update(upd)).thread);
+        // Who asked, for the record of login changes (login-changes.ts).
+        return describe((await control.update({ ...upd, changedBy: { kind: 'agent', threadId: selfId } })).thread);
       }),
     ),
     tool(
