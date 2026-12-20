@@ -95,10 +95,18 @@ async function hwtWays(play: (p: Play, h: Harness, threadId: string) => void | P
   // its own (empty) list go nowhere.
   const otherMacLists = async (): Promise<RemoteThreads> => {
     const answers: Promise<unknown>[] = [];
+    // A read that fails only gets logged there, and the index keeps the rows
+    // it had: the scenario would pass on those, so any failure fails it.
+    const failed: string[] = [];
     const index = new ThreadIndex({
       post: async () => null,
       subscribe: (fn, args, onUpdate, onError) => {
-        answers.push(post('query', fn, args).then(onUpdate, onError));
+        answers.push(
+          post('query', fn, args).then(onUpdate, (e: Error) => {
+            failed.push(`${fn}: ${e.message}`);
+            onError(e);
+          }),
+        );
         return () => {};
       },
       key: OWNER,
@@ -115,6 +123,7 @@ async function hwtWays(play: (p: Play, h: Harness, threadId: string) => void | P
     for (let i = 0; i < answers.length; i++) await answers[i];
     const listed = index.current();
     index.stop();
+    assert.deepEqual(failed, [], "another Mac's reads of the backend didn't all answer");
     return listed;
   };
   // The row that Mac lists the thread by, and what opening it there shows,
@@ -153,7 +162,12 @@ async function hwtWays(play: (p: Play, h: Harness, threadId: string) => void | P
       notes: page.messages.filter((m) => m.role === 'note').map((m) => m.text),
     };
   };
-  const ways = async (id: string) => ({ here: here(id), relay: await viaRelay(id), phone: await viaPhone(id) });
+  // And nothing the reads asked of the backend was turned down along the way.
+  const ways = async (id: string) => {
+    const seen = { here: here(id), relay: await viaRelay(id), phone: await viaPhone(id) };
+    assert.deepEqual(refused, [], 'the backend turned down a read');
+    return seen;
+  };
   return { h, refused, threadId: ids[0]!, ways, stop: () => sync.stop() };
 }
 
