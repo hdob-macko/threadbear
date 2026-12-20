@@ -39,14 +39,16 @@ Feature: A task's icon on its row, and Settings › Folders & icons (hwt)
     And the Folders & icons box holds the runner's settings
     And Folders & icons doesn't say it's showing the built-in icons
 
+  # The runner answers slowly, so the row has to change before it does.
   @hwt.settings.icons @gpui-pending
-  Scenario: Folder icons only changes the rows at once, and the runner keeps it
+  Scenario: Folder icons only changes the rows before the runner answers, and the runner keeps it
     Given the thread "Make uploads resume after a crash" has the task icon "make"
+    And the runner takes 3 seconds to save icons
     When I open Settings on "folders-icons"
     And I press "Rows show Folder icons only" in Settings
-    Then the row "Make uploads resume after a crash" shows no task icon
-    And Folders & icons says rows show "Folder icons only"
+    Then the row "Make uploads resume after a crash" shows no task icon while the save is on its way
     And Folders & icons says "Saved."
+    And Folders & icons says rows show "Folder icons only"
     And the runner's icon settings show folder icons only
     When I press "Rows show Task icons" in Settings
     Then the row "Make uploads resume after a crash" shows the task icon "make"
@@ -80,7 +82,9 @@ Feature: A task's icon on its row, and Settings › Folders & icons (hwt)
     When I press "Put the default icons back in the box (Save to keep them)" in Settings
     Then the Folders & icons box holds the defaults
     When someone else saves icon settings with the folder fallback "folder"
-    Then the Folders & icons box holds the defaults
+    Then Folders & icons says the folder fallback is "folder"
+    And I wait a moment
+    And the Folders & icons box still holds the defaults
 
   @hwt.settings.icons @gpui-pending
   Scenario: Reset to defaults puts them in the box, and Save keeps them

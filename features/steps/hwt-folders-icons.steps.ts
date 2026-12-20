@@ -6,9 +6,11 @@
 // What these read of the app's dump, which it doesn't give yet (the
 // scenarios are @gpui-pending until it does):
 // - on a sidebar row, `taskIcon`: the key of the task icon its tile draws
-//   (hwt_task_icons::resolve), or null for the normal tile;
+//   (hwt_task_icons::resolve), or null for the normal tile, always given:
+//   a row without the field fails "shows no task icon" rather than passing;
 // - `settingsWindow.foldersIcons` while that tab is open: FoldersIcons below,
-//   what the panel draws (settings_window/folders_icons.rs).
+//   what the panel last drew (settings_window/folders_icons.rs), so a
+//   change it shows has been through its refill of the box.
 // Buttons are pressed by their tooltip with Settings' own step ("I press
 // ... in Settings"); the panel's tooltips say what each does.
 import { Given, Then, When } from '@cucumber/cucumber';
@@ -20,6 +22,8 @@ type Icons = { mode: string; folderFallback: string; folders: Record<string, str
 type FoldersIcons = {
   // The words after "Rows show": "Task icons (folder icon if none)" or "Folder icons only".
   rowsShow: string;
+  // The words after "Folder fallback": "none (normal tile)" or the key.
+  fallback: string;
   folders: { path: string; key: string }[];
   library: { key: string; title: string }[];
   // The JSON box's text, and the line under it ("Saved.", or why not).
@@ -72,8 +76,14 @@ Then('the row {string} shows the task icon {string}', async function (this: Thre
   await this.until(`"${title}" drawing the task icon ${key}`, (d) => taskIcon(this, d, title) === key);
 });
 
+// Null, as the dump says it: a dump with no taskIcon can't tell, so it fails.
 Then('the row {string} shows no task icon', async function (this: ThreadbearWorld, title: string) {
-  await this.until(`"${title}" with its own tile, no task icon`, (d) => this.thread(d, title) && taskIcon(this, d, title) == null);
+  await this.until(`"${title}" with its own tile, no task icon`, (d) => taskIcon(this, d, title) === null);
+});
+
+// Before the runner has answered: the save's button still spinning.
+Then('the row {string} shows no task icon while the save is on its way', async function (this: ThreadbearWorld, title: string) {
+  await this.until(`"${title}" without its task icon while the save spins`, (d) => taskIcon(this, d, title) === null && button(panel(d), 'Folder icons only')?.loading === true);
 });
 
 Then('Folders & icons says rows show {string}', async function (this: ThreadbearWorld, words: string) {
@@ -111,6 +121,17 @@ Then('the Folders & icons box holds the defaults', async function (this: Threadb
       return false;
     }
   });
+});
+
+// Once, from the dump as it is now: for after the panel has shown a change
+// and had a moment more, so a refill that came late would have landed.
+Then('the Folders & icons box still holds the defaults', async function (this: ThreadbearWorld) {
+  const { defaults } = await runner(this);
+  assert.deepEqual(boxed(panel(await this.app.dump())), defaults, 'the box lost the edits not saved yet');
+});
+
+Then('Folders & icons says the folder fallback is {string}', async function (this: ThreadbearWorld, words: string) {
+  await this.until(`Folders & icons saying the folder fallback is ${words}`, (d) => panel(d)?.fallback === words);
 });
 
 Then('the Folders & icons box shows folder icons only', async function (this: ThreadbearWorld) {
