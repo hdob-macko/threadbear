@@ -3981,6 +3981,17 @@ their turns first, as in an update. If that happens three times in ten
 minutes it stops restarting for it and says so in the error bar, and carries
 on until an hour goes by without another.
 
+On this fork, `runner.json` can keep those switches to quiet hours:
+`"hwt": { "updateWindow": "22:00-07:00 Europe/London" }`. Outside the window
+the runner still looks at `main` but waits to build and switch until the
+window opens; `tb status` and the Updates panel say it's waiting for the
+update window, and `tb updates now` updates straight away for an urgent fix
+(docs/hwt-update-window.md). While the runner restarts, a thread you have open
+keeps its messages under the restarting bar and reloads in place when the
+runner is back; one you open meanwhile shows its spinner. "Couldn't load this
+thread" only comes up if the runner stays out of reach for a few minutes, or
+answers with an error.
+
 If the old runner is slow to answer during an update, the new one retries
 before starting. If it still cannot connect, it leaves the old runner and its
 active threads alone.

@@ -63,6 +63,20 @@ When('I open the thread {string}, which fails to load', async function (this: Th
   await this.app.do({ cmd: 'open', id: t.id }).catch(() => undefined);
 });
 
+// hwt: its read fails on the connection, as a runner mid-handover's does.
+When('I open the thread {string} while the runner is away', async function (this: ThreadbearWorld, title: string) {
+  const t = await this.until(`a thread called "${title}"`, (d) => this.thread(d, title));
+  await this.app.do({ cmd: 'open', id: t.id }).catch(() => undefined);
+});
+
+Then("the transcript doesn't say it couldn't be loaded while the app connects again", async function (this: ThreadbearWorld) {
+  const d = await this.until('the app connected again, never failing the read meanwhile', (d) => {
+    assert.ok(!(d.transcript?.state ?? '').startsWith('failed:'), `the transcript failed: ${d.transcript?.state}`);
+    return d.connection === 'connected' && d;
+  }, 30_000);
+  assert.ok(!(d.transcript?.state ?? '').startsWith('failed:'));
+});
+
 Then("the transcript says it couldn't be loaded", async function (this: ThreadbearWorld) {
   await this.until('the transcript failed', (d) => (d.transcript?.state ?? '').startsWith('failed:'));
 });

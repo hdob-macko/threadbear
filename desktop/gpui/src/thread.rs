@@ -26,7 +26,9 @@ use threadbear_core::reducer::{
     BackgroundTask, Event, EventsPage, FeedAction, ImageRef, PendingMessage, Row, RowContent,
     ThreadFeed, TranscriptChange, TranscriptModel,
 };
-use threadbear_core::thread_load::{Event as LoadEvent, Then as LoadThen, ThreadLoad, View};
+use threadbear_core::thread_load::{
+    Event as LoadEvent, Then as LoadThen, ThreadLoad, Unreachable, View, UNREACHABLE_RETRY,
+};
 
 /// Streamed text arrives faster than it's worth drawing: flushed at most this
 /// often, as ThreadSession does (30 Hz). Leading and trailing: news after a
@@ -366,6 +368,10 @@ pub struct ThreadPane {
     pub(crate) feed: ThreadFeed,
     /// How far its read has got (thread_load.rs): moved only by `move_load`.
     load: ThreadLoad,
+    /// hwt: since when its reads have failed on the connection, and which
+    /// read is the newest (a retry of an older one is let go).
+    unreachable: Unreachable,
+    load_gen: u64,
     error: Option<String>,
     /// The wait before a message still queued on an idle thread is let go
     /// (`check_queued`).
@@ -431,6 +437,8 @@ impl ThreadPane {
             summary,
             feed: ThreadFeed::new(TranscriptModel::new(None)),
             load: ThreadLoad::opening(),
+            unreachable: Unreachable::default(),
+            load_gen: 0,
             error: None,
             queued_check: None,
             subagent_id: None,
@@ -481,6 +489,8 @@ impl ThreadPane {
             summary,
             feed: ThreadFeed::new(TranscriptModel::new(None)),
             load: ThreadLoad::opening(),
+            unreachable: Unreachable::default(),
+            load_gen: 0,
             error: None,
             queued_check: None,
             subagent_id: Some(subagent_id),
@@ -685,9 +695,7 @@ impl ThreadPane {
                     Err(e) if e.code == -32006 && first => {
                         this.move_load(LoadEvent::NoRecord, cx);
                     }
-                    Err(e) if first => {
-                        this.move_load(LoadEvent::ReadFailed { message: e.message }, cx);
-                    }
+                    Err(e) if first => this.read_failed(e, cx),
                     Err(_) => {}
                 }
                 cx.notify();
@@ -793,6 +801,8 @@ impl ThreadPane {
     }
 
     pub fn load(&mut self, cx: &mut Context<Self>) {
+        // hwt: a retry still waiting (`read_failed`) is let go.
+        self.load_gen += 1;
         if self.subagent_id.is_some() {
             return self.load_subagent(cx);
         }
@@ -819,8 +829,10 @@ impl ThreadPane {
                     this.update(cx, |this, cx| {
                         // A reload over a transcript already shown keeps it,
                         // says so on the error line, and is tried again
-                        // when it's next shown from the kept ones.
-                        this.move_load(LoadEvent::ReadFailed { message: e.message }, cx);
+                        // when it's next shown from the kept ones; while the
+                        // runner can't be reached, without the error line
+                        // (`read_failed`).
+                        this.read_failed(e, cx);
                         threadbear_client::log::write(
                             "switch",
                             &format!(
@@ -938,12 +950,47 @@ impl ThreadPane {
         .detach();
     }
 
+    /// hwt: a read that failed. On the connection (the runner restarting for
+    /// an update, handing over, too busy to answer) and within
+    /// `UNREACHABLE_GRACE`, the pane keeps what it shows under the connection
+    /// bar and reads again by itself; otherwise, or past it, it's a failure
+    /// as before: "Couldn't load this thread." with Try again, or the error
+    /// line over rows already shown.
+    fn read_failed(&mut self, e: RpcError, cx: &mut Context<Self>) {
+        if !(e.is_connection() && self.unreachable.failed(std::time::Instant::now())) {
+            self.unreachable.reached();
+            self.move_load(LoadEvent::ReadFailed { message: e.message }, cx);
+            return;
+        }
+        self.move_load(LoadEvent::Unreachable, cx);
+        // A pane kept out of sight catches up when it's shown again; the one
+        // on show reads again soon, unless a newer read (the connection
+        // coming back) has begun by then.
+        if self.behind {
+            return;
+        }
+        let gen = self.load_gen;
+        cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(UNREACHABLE_RETRY).await;
+            this.update(cx, |this, cx| {
+                if this.load_gen == gen && !this.behind {
+                    this.load(cx);
+                }
+            })
+            .ok();
+        })
+        .detach();
+    }
+
     /// The only writer of `load` (thread_load.rs): moves it on, does what
     /// the move says to the error line, which sends and card buttons write
     /// too, and redraws the pane if anything changed (it's a cached view, so
     /// its parent redrawing doesn't). A sub-agent's read never cleared the
     /// error line.
     fn move_load(&mut self, event: LoadEvent, cx: &mut Context<Self>) -> LoadThen {
+        if event == LoadEvent::Landed || event == LoadEvent::NoRecord {
+            self.unreachable.reached();
+        }
         let was = self.load.clone();
         let (load, then) = std::mem::replace(&mut self.load, ThreadLoad::opening()).next(event);
         self.load = load;

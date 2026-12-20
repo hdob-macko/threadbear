@@ -47,6 +47,18 @@ Feature: Staying connected to the runner
     Then as the app connects again the transcript is a spinner while it's read
     And the transcript shows the thread "Morning brief"
 
+  # hwt (Harry, 20 Dec 2026): a runner update's handover on a busy Mac left
+  # "Couldn't load this thread. Not connected to the runner." and Try again up
+  # for tens of seconds. While the runner can't be reached, a thread opened
+  # waits under the connection bar and shows once it's back.
+  @foundation.rpc
+  Scenario: A thread opened while the runner restarts waits for it rather than failing
+    When the runner restarts and is gone for 6 seconds
+    And the app has lost the runner
+    And I open the thread "Morning brief" while the runner is away
+    Then the transcript doesn't say it couldn't be loaded while the app connects again
+    And the transcript shows the thread "Morning brief"
+
   # The runner restarts onto main several times a day. A message sent while it's
   # away waits in the transcript and goes once it's back, rather than bouncing
   # back into the box (Mike, 9 Nov).

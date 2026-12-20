@@ -21,6 +21,37 @@
 /// What the pane says when the runner has no record of a sub-agent (-32006).
 pub const NO_RECORD: &str = "There's no record of what this sub-agent did.";
 
+/// hwt (Harry, 20 Dec 2026): how long reads can fail on the connection (the
+/// runner restarting for an update, handing over, or too busy to answer)
+/// before the pane says it couldn't load the thread. A handover on a loaded
+/// Mac took tens of seconds, and "Couldn't load this thread. Not connected to
+/// the runner. Try again" came up for every one; meanwhile the pane keeps
+/// what it shows (or its spinner) under the connection bar.
+pub const UNREACHABLE_GRACE: std::time::Duration = std::time::Duration::from_secs(180);
+/// How often a pane on show reads again meanwhile: a runner that's up but
+/// was too busy to answer brings no reconnect to read it again.
+pub const UNREACHABLE_RETRY: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// hwt: since when a pane's reads have failed on the connection.
+#[derive(Clone, Debug, Default)]
+pub struct Unreachable {
+    since: Option<std::time::Instant>,
+}
+
+impl Unreachable {
+    /// A read failed on the connection at `now`: still within the grace, so
+    /// `Event::Unreachable` rather than `Event::ReadFailed`.
+    pub fn failed(&mut self, now: std::time::Instant) -> bool {
+        let since = *self.since.get_or_insert(now);
+        now.saturating_duration_since(since) < UNREACHABLE_GRACE
+    }
+
+    /// A read answered (or failed for some other reason): the wait starts over.
+    pub fn reached(&mut self) {
+        self.since = None;
+    }
+}
+
 /// Where a pane's read of its thread (or sub-agent) is.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ThreadLoad {
@@ -49,6 +80,11 @@ pub enum Event {
     TryAgain,
     /// The read failed.
     ReadFailed { message: String },
+    /// hwt: the read failed on the connection, within `UNREACHABLE_GRACE`:
+    /// what shows stays (rows, or the spinner), behind, with nothing on the
+    /// error line, and it's read again (`UNREACHABLE_RETRY`, or the
+    /// connection coming back).
+    Unreachable,
     /// The runner has no record of the sub-agent.
     NoRecord,
     /// The read's page is in and its rows are made.
@@ -130,6 +166,16 @@ impl ThreadLoad {
                 },
                 Then::SayOnErrorLine(message),
             ),
+
+            // hwt: the runner can't be reached just now: wait, don't fail.
+            (L::Reading { .. } | L::Failed { .. }, Event::Unreachable) => {
+                nothing(L::Reading { behind: true })
+            }
+            (L::NoRecord, Event::Unreachable) => nothing(L::NoRecord),
+            (L::Shown { .. }, Event::Unreachable) => nothing(L::Shown {
+                behind: true,
+                rereading: false,
+            }),
 
             (L::Reading { .. } | L::Failed { .. } | L::NoRecord, Event::NoRecord) => {
                 nothing(L::NoRecord)

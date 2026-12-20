@@ -31,6 +31,7 @@ fn event_kind(e: &Event) -> u8 {
         Event::SubscribeFailed => 6,
         Event::ConnectionBack => 7,
         Event::ShownAgain => 8,
+        Event::Unreachable => 9,
     }
 }
 
@@ -87,6 +88,7 @@ fn every_event() -> Vec<Event> {
         Event::SubscribeFailed,
         Event::ConnectionBack,
         Event::ShownAgain,
+        Event::Unreachable,
     ]
 }
 
@@ -257,6 +259,55 @@ fn every_state_with_every_event() {
             }
         }
     }
+}
+
+// hwt: a runner restarting for an update keeps the pane as it was, under the
+// connection bar, rather than "Couldn't load this thread" and Try again.
+#[test]
+fn an_unreachable_runner_keeps_what_shows_and_says_nothing() {
+    use Then::{ClearErrorLine, Nothing};
+    let cases = vec![
+        (reading(false), reading(true)),
+        (failed("x", false), reading(true)),
+        (ThreadLoad::NoRecord, ThreadLoad::NoRecord),
+        (shown(false, true), shown(true, false)),
+        (shown(true, false), shown(true, false)),
+    ];
+    for (from, to) in cases {
+        assert_eq!(
+            from.clone().next(Event::Unreachable),
+            (to, Nothing),
+            "{from:?}"
+        );
+    }
+    // Opening during a restart: a spinner, then the transcript once it's back.
+    let (l, _) = ThreadLoad::opening().next(Event::Read);
+    let (l, _) = l.next(Event::Unreachable);
+    assert_eq!(l.view(), View::Spinner);
+    assert!(l.shows_old());
+    let (l, _) = l.next(Event::Read);
+    let (l, then) = l.next(Event::Landed);
+    assert_eq!((l.view(), then), (View::Transcript, ClearErrorLine));
+    // A kept pane waiting catches up when it's shown again.
+    let (l, then) = reading(false)
+        .next(Event::Unreachable)
+        .0
+        .next(Event::ShownAgain);
+    assert_eq!((l, then), (reading(false), Then::CatchUp));
+}
+
+#[test]
+fn unreachable_lasts_the_grace_then_fails() {
+    let t0 = std::time::Instant::now();
+    let mut u = Unreachable::default();
+    assert!(u.failed(t0));
+    assert!(u.failed(t0 + UNREACHABLE_GRACE - std::time::Duration::from_secs(1)));
+    assert!(!u.failed(t0 + UNREACHABLE_GRACE));
+    u.reached();
+    assert!(
+        u.failed(t0 + UNREACHABLE_GRACE * 2),
+        "starts over once reached"
+    );
 }
 
 #[test]
