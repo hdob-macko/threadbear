@@ -17,8 +17,10 @@ for the byline; apps must not draw `hwt:*` as a symbol.
 `{ mode: "task" | "folder", folderFallback: "<key>" | "", folders: { "<dir>": "<key>" }, library: { "<key>": { title, picture?, symbol? } } }`.
 Missing keys take the defaults in `runner/src/hwt/task-icons.ts`
 (`/home/harry/event-inbox-worker` -> `event-inbox`, brand pictures in
-`shared/hwt-icons/`). A tile resolves: task key (mode task) -> longest folder
-match -> folderFallback (threads in no project) -> normal tile.
+`shared/hwt-icons/`). A tile resolves: task key (mode task) -> the longest
+matching folder's key -> folderFallback, only when that folder's key isn't in
+the library -> normal tile. A thread in no matching folder keeps the normal
+tile whatever folderFallback says.
 
 ## RPCs
 | Method | Params | Result |

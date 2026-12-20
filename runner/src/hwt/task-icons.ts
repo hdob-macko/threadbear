@@ -15,7 +15,9 @@ type IconEntry = { title: string; picture?: string; symbol?: string };
 type IconMode = 'task' | 'folder';
 export type TaskIcons = {
   mode: IconMode;
-  // Key for a folder with no entry of its own; "" keeps the normal tile.
+  // The key drawn for a thread whose folder matches but names a key the
+  // library doesn't have; "" keeps the normal tile. A thread in no matching
+  // folder keeps the normal tile whatever this says.
   folderFallback: string;
   // Folder path -> key. Longest matching prefix wins.
   folders: Record<string, string>;
@@ -151,53 +153,6 @@ export function withTaskIcon(startedBy: ThreadStartedBy | undefined, key: string
     return rest;
   }
   return { ...(startedBy ?? { kind: 'tool', label: 'Task' }), icon: HWT_ICON_PREFIX + key };
-}
-
-// What a tile shows for a thread: the task's key, else its folder's, else the
-// fallback for a thread in no project, else undefined (the normal tile).
-export function resolveIconKey(icons: TaskIcons, t: { startedBy?: ThreadStartedBy; cwd?: string; inProject?: boolean }): string | undefined {
-  const has = (k: string | undefined) => (k && icons.library[k] ? k : undefined);
-  if (icons.mode === 'task') {
-    const k = has(taskIconKey(t.startedBy));
-    if (k) return k;
-  }
-  if (t.cwd) {
-    const cwd = t.cwd.replace(/\/+$/, '');
-    let best: string | undefined;
-    for (const dir of Object.keys(icons.folders)) {
-      if ((cwd === dir || cwd.startsWith(dir + '/')) && (!best || dir.length > best.length)) best = dir;
-    }
-    const k = best ? has(icons.folders[best]) : undefined;
-    if (k) return k;
-  }
-  if (!t.inProject) return has(icons.folderFallback || undefined);
-  return undefined;
-}
-
-// Router/worker helper: a first guess from an Event Inbox item's source and
-// title, before the worker has found where the failure really is.
-export function guessIconKey(source: string | undefined, title: string | undefined): string {
-  const s = (source ?? '').toLowerCase();
-  const t = (title ?? '').toLowerCase();
-  const pairs: [RegExp, string][] = [
-    [/\bmake\b|scenario/, 'make'],
-    [/\bn8n\b/, 'n8n'],
-    [/fillout|\bform\b/, 'fillout'],
-    [/airtable/, 'airtable'],
-    [/\bzite\b/, 'zite'],
-    [/splose/, 'splose'],
-    [/stripe|payment|invoice|refund/, 'stripe'],
-    [/booking|appointment|calendar|diary/, 'calendar'],
-    [/aircall|\bsms\b|voicemail/, 'aircall'],
-    [/whatsapp/, 'whatsapp'],
-    [/github/, 'github'],
-  ];
-  for (const [re, k] of pairs) if (re.test(s)) return k;
-  for (const [re, k] of pairs) if (re.test(t)) return k;
-  if (/missive/.test(s)) return 'missive';
-  if (/gmail|email/.test(s)) return 'gmail';
-  if (/slack/.test(s)) return 'slack';
-  return 'event-inbox';
 }
 
 // The runner pieces the RPCs need (Runner fits).

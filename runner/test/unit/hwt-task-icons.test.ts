@@ -5,8 +5,8 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import {
-  cleanTaskIcons, defaultTaskIcons, getTaskIcons, guessIconKey, hwtTaskIconMethods, mergeTaskIcons,
-  resolveIconKey, saveTaskIcons, setThreadTaskIcon, taskIconKey, withTaskIcon, EVENT_INBOX_FOLDER, type IconRunner,
+  cleanTaskIcons, defaultTaskIcons, getTaskIcons, hwtTaskIconMethods, mergeTaskIcons,
+  saveTaskIcons, setThreadTaskIcon, taskIconKey, withTaskIcon, EVENT_INBOX_FOLDER, type IconRunner,
 } from '../../src/hwt/task-icons.ts';
 import type { ThreadStartedBy, ThreadSummary } from '../../src/protocol.ts';
 
@@ -35,19 +35,6 @@ test('withTaskIcon sets, keeps the byline, and clears', () => {
   const sym: ThreadStartedBy = { kind: 'tool', label: 'GitHub', icon: 'wrench' };
   assert.equal(taskIconKey(sym), undefined);
   assert.deepEqual(withTaskIcon(sym, ''), sym);
-});
-
-test('resolveIconKey: task, then folder, then fallback; projects keep their tile', () => {
-  const i = defaultTaskIcons();
-  const inbox = EVENT_INBOX_FOLDER;
-  assert.equal(resolveIconKey(i, { startedBy: { kind: 'tool', label: 'T', icon: 'hwt:fillout' }, cwd: inbox }), 'fillout');
-  assert.equal(resolveIconKey(i, { cwd: inbox + '/sub' }), 'event-inbox');
-  assert.equal(resolveIconKey(i, { cwd: '/Users/x/Projects' }), undefined);
-  assert.equal(resolveIconKey({ ...i, folderFallback: 'folder' }, { cwd: '/Users/x/Projects' }), 'folder');
-  assert.equal(resolveIconKey({ ...i, folderFallback: 'folder' }, { cwd: '/Users/x/Projects', inProject: true }), undefined);
-  assert.equal(resolveIconKey({ ...i, mode: 'folder' }, { startedBy: { kind: 'tool', label: 'T', icon: 'hwt:make' }, cwd: inbox }), 'event-inbox');
-  // Unknown key falls through to the folder.
-  assert.equal(resolveIconKey(i, { startedBy: { kind: 'tool', label: 'T', icon: 'hwt:nope' }, cwd: inbox }), 'event-inbox');
 });
 
 test('cleanTaskIcons rejects bad input', () => {
@@ -115,13 +102,4 @@ test('RPC methods: get, save broadcasts, threadIcon.set', () => {
   m['hwt.threadIcon.set']({ threadId: 't1', key: 'make' });
   assert.equal(f.rec.startedBy?.icon, 'hwt:make');
   assert.throws(() => m['hwt.threadIcon.set']({ threadId: 't1' }));
-});
-
-test('guessIconKey from an Event Inbox item', () => {
-  assert.equal(guessIconKey('fillout', 'A patient: error on the 07 Book F2F Appointment form'), 'fillout');
-  assert.equal(guessIconKey('make', '"Create Patient" has new incomplete executions'), 'make');
-  assert.equal(guessIconKey('slack-errors', 'GHC #fu-error: Follow-up appointment not created'), 'calendar');
-  assert.equal(guessIconKey('missive', 'IT issue · Missive'), 'missive');
-  assert.equal(guessIconKey('gmail', 'Email from someone'), 'gmail');
-  assert.equal(guessIconKey('aside', 'something'), 'event-inbox');
 });
