@@ -6,9 +6,9 @@ import { peekRunnerJson } from '../config.ts';
 import type { PersistedEvent } from '../protocol.ts';
 import type { Needs } from '../needs.ts';
 import type { Runner, ThreadState } from '../runner.ts';
+import { EVENT_INBOX_FOLDERS } from './task-icons.ts';
 
 const WINDOW = 15 * 60_000;
-const workerDir = /^\/home\/harry\/event-inbox-worker(?:-magpie)?$/;
 const connector = /\bexecutor[-_ ]worker\b/i;
 const blocked = /(?:won.t|wouldn.t|can.t|couldn.t|failed to|cannot|unable to) (?:load|list|connect)|(?:load|list|connection|connecting|loading|listing) (?:failed|failure)|loads no tools|tools (?:unavailable|missing|failed)|no tools (?:loaded|available)/i;
 const separate = /\b(?:approved?|approval|authori[sz]e|payment|delete|patient|password|verify|consent|resolved|fixed|completed|recovered|succeeded|retried|retrying)\b/i;
@@ -118,7 +118,7 @@ export class WorkerBlockers {
     const { rec, rt } = st;
     const turn = rt.turn;
     const end = turn?.endTurn;
-    if (!workerDir.test(rec.cwd) || rec.lastTurnCompletedSeq || rec.lastSeq > 160 || !idleEnough(st) || !turn || !end ||
+    if (!EVENT_INBOX_FOLDERS.includes(rec.cwd) || rec.lastTurnCompletedSeq || rec.lastSeq > 160 || !idleEnough(st) || !turn || !end ||
         turn.interruptRequested || end.archive || end.snooze || end.waitFor || end.waitForRuns || !groupingOn(runner)) return;
     const hit = candidate(runner.events(rec.id, { limit: 160 }).events, String(end.headline ?? ''), needs);
     if (!hit) return;
