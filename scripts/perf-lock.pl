@@ -34,10 +34,6 @@ use strict;
 use warnings;
 use Fcntl qw(:flock);
 use Errno qw(EAGAIN EWOULDBLOCK EINTR);
-use File::Path qw(make_path);
-use FindBin;
-use File::Spec;
-use File::Temp qw(tempdir);
 use IO::Select;
 use POSIX qw(WNOHANG dup2);
 use Sys::Hostname qw(hostname);
@@ -52,7 +48,6 @@ my $pidfile = shift(@ARGV) // die "perf-lock: missing pidfile or -\n";
 @ARGV or die "perf-lock: missing command\n";
 die "perf-lock: --desk needs a pidfile\n" if $desk && $pidfile eq '-';
 die "perf-lock: --build is for plain builds, never a Desk Runner run\n" if $desk && $build;
-$pidfile = File::Spec->rel2abs($pidfile) if $pidfile ne '-';
 my $home = $ENV{HOME} // die "perf-lock: no HOME\n";
 my $host = hostname();
 my $owner = $ENV{THREADBEAR_PERF_LOCK_OWNER} // '';
@@ -70,6 +65,16 @@ if ($sharing =~ /^\Q$host\E:(\d+):\Q$home\E$/ && $1 > 0 && kill(0, $1)) {
     exec { $ARGV[0] } @ARGV or die "perf-lock: exec: $!\n" if $build;
     die "perf-lock: this is inside a build that shares $host with other builds (remote.sh --build), so a measurement or a Desk Runner run can't start here. Run it through remote.sh without --build.\n";
 }
+# hwt: loaded only now, after the two execs above: these load Cwd, which can hold an exec in the
+# same process up for minutes on a busy Mac (perf-children.pl, at its own). The ones below are each
+# in a fork, which starts with no other threads.
+require FindBin;
+require File::Spec;
+require File::Path;
+File::Path->import('make_path');
+require File::Temp;
+File::Temp->import('tempdir');
+$pidfile = File::Spec->rel2abs($pidfile) if $pidfile ne '-';
 # How many builds may share this host; at 1 a build has it alone, as before.
 my $lanes = 1;
 if ($build && open(my $in, '<', "$home/.cache/threadbear-check/builds-at-once")) {

@@ -5,9 +5,7 @@
 use strict;
 use warnings;
 use Fcntl qw(:flock :DEFAULT);
-use File::Path qw(remove_tree);
 use File::Basename qw(dirname);
-use FindBin;
 use POSIX qw(dup2 WNOHANG);
 use IPC::Open3;
 use IO::Select;
@@ -17,6 +15,15 @@ use Time::Local qw(timegm);
 $SIG{CHLD} = 'DEFAULT';
 
 my ($mode, $dir) = splice @ARGV, 0, 2;
+# hwt: not for --child, as both load Cwd, which looks up the user's groups. macOS does that on a
+# background thread, and --child's exec can't start the command until that thread has ended: on a
+# busy Mac it got no turn for up to four minutes, and every `ps -ax` there waited for the exec
+# (docs/hwt-ps-limit.md). Nothing --child does before its exec may load Cwd, or use -r, -w or -x.
+if (($mode // '') ne '--child') {
+    require FindBin;
+    require File::Path;
+    File::Path->import('remove_tree');
+}
 my $log = dirname($dir) . '/perf-cleanup.log';
 my $last_note = time;
 # Cleanup's own timings use a clock that clock steps don't move and, on
@@ -439,6 +446,7 @@ close $owner or die "perf-children: guardian record: $!\n";
 my $guard = fork() // die "perf-children: fork: $!\n";
 if (!$guard) {
     $SIG{PIPE} = 'DEFAULT';
+    no warnings 'once'; # hwt: FindBin is loaded as this runs, above
     exec '/bin/bash', "$FindBin::Bin/hangup-guard.sh", @ARGV;
     die "perf-children: guard: $!\n";
 }
