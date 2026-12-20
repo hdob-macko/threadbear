@@ -194,6 +194,16 @@ export function checkSummary(t: Obj): string[] {
     const ok = w && typeof w === 'object' && isIso(w.until) && (w.accountId === undefined || isStr(w.accountId)) && Object.keys(w).every((k) => ['until', 'accountId'].includes(k));
     if (!ok) problems.push('waitingForRoom');
   }
+  if (t.lastLoginChange !== undefined) {
+    const c = t.lastLoginChange;
+    const by = c?.by as { kind?: unknown } | undefined;
+    const ok = c && typeof c === 'object' && isIso(c.at) && typeof c.fromAccountId === 'string' && typeof c.toAccountId === 'string'
+      && (c.fromModel === undefined || typeof c.fromModel === 'string') && (c.toModel === undefined || typeof c.toModel === 'string')
+      && (c.poolId === undefined || typeof c.poolId === 'string')
+      && by && typeof by === 'object' && ['mac', 'phone', 'agent', 'pool', 'runner'].includes(String(by.kind))
+      && Object.keys(c).every((k) => ['at', 'fromAccountId', 'toAccountId', 'fromModel', 'toModel', 'poolId', 'by'].includes(k));
+    if (!ok) problems.push('lastLoginChange');
+  }
   if (t.waitingForNetwork !== undefined) {
     const w = t.waitingForNetwork;
     if (!(w && typeof w === 'object' && isIso(w.since) && Object.keys(w).every((k) => k === 'since'))) problems.push('waitingForNetwork');
@@ -324,7 +334,7 @@ export function checkSummary(t: Obj): string[] {
   const allowed = new Set([
     'id', 'title', 'cwd', 'accountId', 'provider', 'model', 'permissionMode', 'status', 'live', 'needsYou', 'createdAt', 'updatedAt',
     'lastActivityAt', 'snoozedUntil', 'snoozedUntilRestart', 'snoozedUntilRelease', 'waitState', 'archivedAt', 'archivedBy', 'archiveVerdict', 'quietlyArchived', 'starredAt', 'preview', 'lastSeq', 'lastSeenSeq', 'nativeSessionId', 'contextTokens', 'costUsd',
-    'poolId', 'waitingForRoom', 'carryOnAtReset', 'waitingForNetwork', 'wakeWhen', 'waitingOn', 'awaitingAppRestart', 'awaitingRuns',
+    'poolId', 'waitingForRoom', 'carryOnAtReset', 'waitingForNetwork', 'lastLoginChange', 'wakeWhen', 'waitingOn', 'awaitingAppRestart', 'awaitingRuns',
     'effort', 'modelInUse', 'effortInUse', 'contextWindow', 'panels', 'actions', 'hooks', 'patches', 'background', 'subagents', 'projects', 'worktree',
     'needs', 'asks', 'asksSeq', 'highlightsAt', 'panelRequest', 'share', 'startedBy', 'asked', 'keywords', 'looseEnds',
   ]);

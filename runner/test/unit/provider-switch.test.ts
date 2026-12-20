@@ -292,3 +292,73 @@ test('switching providers carries attached pictures from the thread media folder
   assert.match(sent.text, /User: \[Picture 1\] Any idea why this leaked\?/);
   assert.match(sent.text, /\[End of handoff\. The new message follows\.\]\n\nOops, wrong model\. Compare with \[Picture 2\]\.$/);
 });
+
+// Who moved a thread to another login or model, kept and said in the
+// thread (login-changes.ts). On 19 Dec 2026 a thread whose first turn had
+// failed moved login with nothing to show for it: no session, so no handoff.
+const loginNotes = (h: { events(id: string): PersistedEvent[] }, id: string) =>
+  h.events(id).flatMap((e) => (e.type === 'system.note' && e.loginChange ? [e] : []));
+
+test('a login change on a thread whose first turn failed, with no session, is kept and said', async () => {
+  const h = makeHarness();
+  const { thread } = h.runner.create({ text: 'hello', accountId: 'claude-3' });
+  h.adapter.last.result('failed', undefined, 'API Error: 500');
+  await tick();
+  // As on 19 Dec: no session used and none running.
+  const st = h.runner.mustGet(thread.id);
+  st.rec.sessionUsed = false;
+  h.runner.releaseSession(st);
+  await tick();
+  assert.equal(st.rt.session, undefined);
+  assert.equal(h.runner.get(thread.id).lastLoginChange, undefined);
+  h.runner.update({ threadId: thread.id, accountId: 'claude-main', changedBy: { kind: 'phone' } });
+  assert.equal(h.runner.mustGet(thread.id).rec.handoff, undefined, 'no session, so nothing to hand over and no "takes over" line');
+  const t = h.runner.get(thread.id);
+  assert.equal(t.accountId, 'claude-main');
+  assert.deepEqual([t.lastLoginChange?.fromAccountId, t.lastLoginChange?.toAccountId, t.lastLoginChange?.by], ['claude-3', 'claude-main', { kind: 'phone' }]);
+  const said = loginNotes(h, thread.id);
+  assert.equal(said.length, 1);
+  assert.match(said[0].text, /^Login changed: three@example\.com → main@example\.com · from the phone or website · .+\.$/);
+  assert.equal(said[0].login, true, 'a login note, which the app never folds and phones get');
+  assert.deepEqual(said[0].loginChange?.by, { kind: 'phone' });
+});
+
+test('who changed it is told apart: the Mac app, tb, the main Mac, the phone, an agent, the runner', () => {
+  const h = makeHarness();
+  const { thread } = h.runner.create({ text: 'hello', accountId: 'claude-3' });
+  const other = 'b7c41e2a-0000-4000-8000-000000000000';
+  const moves: [Parameters<typeof h.runner.update>[0], RegExp][] = [
+    [{ threadId: thread.id, accountId: 'claude-main', changedBy: { kind: 'mac', device: 'threadbear-desktop' } }, / · from the Mac app · /],
+    [{ threadId: thread.id, accountId: 'claude-3', changedBy: { kind: 'mac', device: 'tb' } }, / · from tb on the command line · /],
+    [{ threadId: thread.id, accountId: 'claude-main', changedBy: { kind: 'mac', device: 'main Mac' } }, / · from the main Mac · /],
+    [{ threadId: thread.id, accountId: 'claude-3', changedBy: { kind: 'phone' } }, / · from the phone or website · /],
+    [{ threadId: thread.id, accountId: 'claude-main', byAgent: true, changedBy: { kind: 'agent', threadId: other } }, / · by an agent in thread b7c41e2a · /],
+    [{ threadId: thread.id, accountId: 'claude-3', byAgent: true, changedBy: { kind: 'agent', threadId: thread.id } }, / · by this thread's agent · /],
+    [{ threadId: thread.id, accountId: 'claude-main', byAgent: true }, / · by an agent · /],
+    [{ threadId: thread.id, accountId: 'claude-3' }, / · by Threadbear · /],
+  ];
+  for (const [p] of moves) h.runner.update(p);
+  const said = loginNotes(h, thread.id).map((e) => e.text);
+  assert.equal(said.length, moves.length, said.join(' | '));
+  moves.forEach(([, words], i) => assert.match(said[i], words, said[i]));
+  // The same login again is no change, and says nothing.
+  h.runner.update({ threadId: thread.id, accountId: 'claude-3', changedBy: { kind: 'phone' } });
+  assert.equal(loginNotes(h, thread.id).length, moves.length);
+});
+
+test('a model change is kept too, said as a note that folds, and the record keeps the last 20', () => {
+  const h = harness();
+  const { thread } = h.runner.create({ text: 'hello', accountId: 'codex-main' });
+  h.runner.update({ threadId: thread.id, model: 'gpt-6-luna', changedBy: { kind: 'mac', device: 'threadbear-desktop' } });
+  const [note] = loginNotes(h, thread.id);
+  assert.match(note.text, /^Model changed: GPT-6\.1-Sol → GPT-6-Luna · from the Mac app · /);
+  assert.equal(note.login, undefined, 'not a login note: it folds into the work');
+  assert.deepEqual([note.loginChange?.fromModel, note.loginChange?.toModel], [undefined, 'gpt-6-luna']);
+  for (let i = 0; i < 30; i++) h.runner.update({ threadId: thread.id, model: i % 2 ? 'gpt-6-luna' : 'gpt-6.1-sol', changedBy: { kind: 'phone' } });
+  const kept = h.runner.mustGet(thread.id).rec.loginChanges ?? [];
+  assert.equal(kept.length, 20);
+  assert.equal(kept.at(-1)?.toModel, 'gpt-6-luna', 'newest last');
+  // And saved with the thread.
+  h.runner.flush();
+  assert.equal(h.store.load(thread.id)?.loginChanges?.length, 20);
+});

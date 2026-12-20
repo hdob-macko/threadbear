@@ -286,8 +286,12 @@ fn which_notes_are_a_logins() {
     for text in [MOVED, MOVED_AGAIN, WAITING, "Won't carry on by itself. Send a message when you want it to.", "Moved to Codex: alex@example.net isn't in Claude.", "Still no room in Claude. Carrying on at 5:00 am.", "alex@example.net hit its usage limit. Carrying on at 6:10 pm when alex@example.net is back."] {
         assert!(RowContent::Note(text.to_owned()).is_login_note(), "{text}");
     }
+    // A login changed by hand says who did it (runner/src/login-changes.ts),
+    // and stays, so a thread on another login explains itself.
+    assert!(RowContent::Note("Login changed: alex@example.net → alex@example.org · from the phone or website · Sun 20 Dec, 5:24 pm.".to_owned()).is_login_note());
     // A move to another folder is one Mike (or the agent) asked for.
     for text in [
+        "Model changed: Opus → Sonnet · from the Mac app · Sun 20 Dec, 5:24 pm.",
         "Moved to /Users/alex/dev/app. The session carries on there.",
         "Moved to /Users/alex/dev/app on alex@example.org. The session carries on there, with the whole conversation.",
         "Resumed the session on alex@example.org, with the whole conversation.",

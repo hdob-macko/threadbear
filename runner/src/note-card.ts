@@ -245,7 +245,26 @@ function inbox(t: string): View | undefined {
   return undefined;
 }
 
+// "<from> → <to>[, <model> → <model>] · <who> · <when>." (login-changes.ts),
+// after its "Login changed: " or "Model changed: ".
+function changed(rest: string): { from: string; to: string; models: string; who: string; when: string } | undefined {
+  const [change, who, when] = rest.split(' · ');
+  if (change === undefined || who === undefined || when === undefined) return undefined;
+  const split = splitOnce(change, ' → ');
+  if (!split) return undefined;
+  const [from, after] = split;
+  const [to, models] = splitOnce(after, ', ') ?? [after, ''];
+  return { from, to, models, who, when };
+}
+
 function login(t: string): View | undefined {
+  // "Login changed: <login> → <login> · from the phone or website · <when>."
+  // (login-changes.ts): who moved it by hand.
+  if (t.startsWith('Login changed: ')) {
+    const c = changed(t.slice('Login changed: '.length));
+    if (!c) return undefined;
+    return view('login', false, 'Login changed', `now ${c.to}`, [fact('From', c.from), fact('To', c.to), fact('Model', c.models), fact('Who', c.who), fact('When', c.when)]);
+  }
   // "Moved to <login>: <old> hit its 5-hour limit, back at 6:10 pm."
   // (pools.ts moveLogin). Not a folder move ("Moved to <path>. The session
   // carries on there.") or the default folder's.
@@ -349,6 +368,10 @@ function review(t: string): View | undefined {
 }
 
 function model(t: string): View | undefined {
+  if (t.startsWith('Model changed: ')) {
+    const c = changed(t.slice('Model changed: '.length));
+    if (c) return view('model', false, 'Model changed', `now ${c.to}`, [fact('From', c.from), fact('To', c.to), fact('Who', c.who), fact('When', c.when)]);
+  }
   if (t.startsWith('Fast is unavailable') || t.startsWith('Claude reported that Fast was unavailable')) return view('model', false, 'Fast unavailable', 'usual speed');
   if (t.startsWith('Persistent mode is unavailable')) return view('model', false, 'Persistent unavailable', 'usual effort');
   let at = t.indexOf(' takes over from your next message');

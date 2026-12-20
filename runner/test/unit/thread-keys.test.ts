@@ -1915,3 +1915,24 @@ test("which page's Data view is open, and when its rows change, reaches the app 
     await server.close();
   }
 });
+
+// Who changed a thread's login (login-changes.ts) comes from the connection,
+// never from what the call says of itself: a thread's key is that thread's
+// agent, the token is this Mac, named by its hello.
+test("a login change says who from the connection: a thread's key, or the Mac app's token", async () => {
+  const { h, server, token, url } = await serve();
+  const me = thread(h, 'full');
+  try {
+    const c = await as(url, token, me.id);
+    await c.call('threads.update', { threadId: me.id, accountId: 'claude-main', changedBy: { kind: 'phone' } });
+    c.close();
+    assert.deepEqual(h.runner.get(me.id).lastLoginChange?.by, { kind: 'agent', threadId: me.id });
+    const app = await RunnerClient.connect(url, token);
+    await app.call('hello', { client: 'threadbear-desktop', version: '1' });
+    await app.call('threads.update', { threadId: me.id, accountId: 'claude-3', changedBy: { kind: 'agent', threadId: 'someone-else' } });
+    app.close();
+    assert.deepEqual(h.runner.get(me.id).lastLoginChange?.by, { kind: 'mac', device: 'threadbear-desktop' });
+  } finally {
+    await server.close();
+  }
+});

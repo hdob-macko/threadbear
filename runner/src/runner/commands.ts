@@ -96,7 +96,8 @@ export const commandsPart = {
             say(`There's no model called "${plan.args}" on ${account?.title ?? 'this login'}.${choices.length ? ` Pick one of: ${choices.join(', ')}.` : ''}`);
             break;
           }
-          this.update({ threadId: rec.id, model });
+          // Said just below, so no login note of its own; whoever typed it.
+          this.update({ threadId: rec.id, model, noted: true, changedBy: msg.notOwner ? { kind: 'agent' } : msg.origin === 'phone' ? { kind: 'phone' } : msg.origin ? { kind: 'runner' } : { kind: 'mac' } });
           say(`This thread is on ${this.modelLabel(rec)} from here.`);
           break;
         }

@@ -751,7 +751,10 @@ impl RowContent {
     /// tell me"). A move to another folder starts "Moved to" too and still
     /// folds: that one he asked for. "Won't carry on by itself." (his No on
     /// the limit box) stays with them, or the wait note above it would go
-    /// on promising a time (Codex's review, 13 Nov).
+    /// on promising a time (Codex's review, 13 Nov). "Login changed: a → b
+    /// · from the phone or website · …" (runner/src/login-changes.ts) says
+    /// who moved it by hand, with or without a session to hand over, so it
+    /// stays too.
     pub fn is_login_note(&self) -> bool {
         let RowContent::Note(text) = self else {
             return false;
@@ -759,7 +762,10 @@ impl RowContent {
         let moved = text.starts_with("Moved to ")
             && text.contains(": ")
             && !text.contains("The session carries on there");
-        moved || text.contains(" Carrying on at ") || text.starts_with("Won't carry on by itself")
+        moved
+            || text.contains(" Carrying on at ")
+            || text.starts_with("Won't carry on by itself")
+            || text.starts_with("Login changed: ")
     }
 
     /// The note an early Stop leaves when it keeps Mike's message (and its

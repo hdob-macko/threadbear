@@ -259,6 +259,31 @@ export type ContextUsage = {
   categories: { id?: string; name: string; tokens: number; kind: string }[];
 };
 
+// Who moved a thread to another login or model (docs/protocol/threads.md,
+// "Login changes"). Only the runner says it, from how the call reached it:
+// a caller's own `changedBy` is dropped (rpc-gate.ts, rpc.ts, sync.ts).
+// mac: this runner's own app (device "threadbear-desktop"), tb on the
+// command line ("tb"), or the main Mac's app through the relay ("main Mac").
+// phone: the phone app or the website (convex/phone.ts). agent: a thread's
+// own tools or key. pool: its pool picking another login by itself
+// (pools.ts, moveLogin). runner: the runner's own move otherwise.
+export type LoginChangeBy =
+  | { kind: 'mac'; device?: string }
+  | { kind: 'phone'; device?: string }
+  | { kind: 'agent'; threadId?: string }
+  | { kind: 'pool' }
+  | { kind: 'runner' };
+
+export type LoginChange = {
+  at: string;
+  fromAccountId: string;
+  toAccountId: string;
+  fromModel?: string;
+  toModel?: string;
+  poolId?: string;
+  by: LoginChangeBy;
+};
+
 // What started a thread's agent's work without Mike (ThreadSummary.outside).
 // `savedMode` is set on the summary when the hold caps the thread below Mike's
 // saved permissionMode (e.g. Full access held on Auto).
@@ -277,6 +302,9 @@ export type ThreadSummary = {
   // Its last turn couldn't reach the API; it carries on by itself once
   // the runner reaches it again (Runner.onNetworkLost).
   waitingForNetwork?: { since: string };
+  // The latest move to another login or model, and who made it
+  // (docs/protocol/threads.md, "Login changes").
+  lastLoginChange?: LoginChange;
   provider: Provider;
   model?: string;
   effort?: EffortLevel;
@@ -1000,7 +1028,7 @@ export type EventBody =
   // website can say what a thread did by itself. queuedUserInput: the note
   // recovery leaves for queued messages a restart stopped, true when any was
   // someone's own (restart.ts).
-  | { type: 'system.note'; text: string; wake?: true; login?: true; folder?: true; savedMessage?: true; boxLost?: true; outside?: true; elsewhere?: true; supersededReminder?: string; queuedUserInput?: boolean }
+  | { type: 'system.note'; text: string; wake?: true; login?: true; loginChange?: LoginChange; folder?: true; savedMessage?: true; boxLost?: true; outside?: true; elsewhere?: true; supersededReminder?: string; queuedUserInput?: boolean }
   | { type: 'error'; message: string; loginNotice?: string }
   // A command action that ran (patches.ts): its output, truncated like a
   // tool result. Outside any turn.

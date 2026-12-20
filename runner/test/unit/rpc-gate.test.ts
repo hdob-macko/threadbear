@@ -950,3 +950,14 @@ test('settings.update: no thread key, Full included, switches the email hold eit
     }
   assert.deepEqual(gate.check(ME.full, 'settings.update', { quietInbox: true }), { quietInbox: true }, 'a Full thread changes others as before');
 });
+
+// Who changed a thread's login is the runner's to say (login-changes.ts): a
+// thread's own claim is dropped, at any access, and rpc.ts says who from its key.
+test("a thread's own changedBy is dropped, Full access or not", () => {
+  const { gate } = world();
+  for (const m of MODES) {
+    const out = gate.check(ME[m], 'threads.update', { threadId: ME[m], accountId: 'claude-3', changedBy: { kind: 'phone' } });
+    assert.equal('changedBy' in out, false, m);
+    assert.equal(out.accountId, 'claude-3', m);
+  }
+});

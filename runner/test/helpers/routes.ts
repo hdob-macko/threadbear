@@ -99,6 +99,8 @@ export type Play = {
   stopForHandover(): Promise<void>;
   /** The thread's login ran out and the runner moved it to another (runner/pools.ts moveLogin). */
   loginMoved(): void;
+  /** Someone moved it to another login by hand, said with who (login-changes.ts). */
+  loginChanged(by: import('../../src/protocol.ts').LoginChangeBy): void;
   loseCodexLogin(): Promise<void>;
   /** The thread's folder was deleted, so it moves to the default folder (runner.ts leaveMissingFolder). */
   folderDeleted(): void;
@@ -287,7 +289,8 @@ export async function playInto(post: Post, runner: { key: string; runnerId: stri
       },
       stopForHandover: () => h.runner.stopThreadForHandover(h.runner.mustGet(thread.id)),
       loseCodexLogin: async () => {
-        h.runner.update({ threadId: thread.id, accountId: 'codex-main' });
+        // Setting up, not what's played: no login-change note of its own.
+        h.runner.update({ threadId: thread.id, accountId: 'codex-main', noted: true });
         const before = accounts.base;
         accounts.base = before.filter((a) => a.id !== 'codex-main');
         h.runner.rescanAccounts();
@@ -295,6 +298,9 @@ export async function playInto(post: Post, runner: { key: string; runnerId: stri
         await tick();
         accounts.base = before;
         h.runner.rescanAccounts();
+      },
+      loginChanged: (by) => {
+        h.runner.update({ threadId: thread.id, accountId: 'claude-main', changedBy: by });
       },
       loginMoved: () => {
         const st = h.runner.threads.get(thread.id)!;

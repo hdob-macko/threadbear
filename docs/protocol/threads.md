@@ -628,6 +628,65 @@ from anyone but Mike is dropped. Both fields are set afresh by each archive and 
 archived before 5 Nov have neither. `read_thread` and `list_threads` say
 them ("archived by the user: it worked").
 
+## Login changes
+
+A thread can move to another login or model without anything said in it: on
+19 Dec 2026 one whose first turn had failed moved login with no session to
+hand over, so no "takes over from your next message" line, and nothing said
+who asked. Now the runner keeps every such move, with who made it, and says
+it in the thread (runner/src/login-changes.ts).
+
+Whenever a thread's `accountId` or `model` actually changes, by
+`threads.update` (the Mac app, `tb`, the phone or website, another runner's
+relay, an agent's `update_thread` or `move_thread`, a `/model` command) or by
+its pool picking another login (Pools, "Moves in the transcript"), with or
+without a session, the runner appends to `loginChanges` in `thread.json`,
+keeping the last 20:
+
+```ts
+type LoginChange = {
+  at: string            // ISO
+  fromAccountId: string
+  toAccountId: string   // the same as fromAccountId for a model-only change
+  fromModel?: string    // absent: the login's default
+  toModel?: string
+  poolId?: string       // the pool it's in after the change
+  by: LoginChangeBy
+}
+type LoginChangeBy =
+  | { kind: 'mac'; device?: string }   // this runner's token: the app ("threadbear-desktop", its hello's
+                                       // client) or tb ("tb"); "main Mac" for the main Mac through the relay
+  | { kind: 'phone'; device?: string } // the phone or the website (convex/phone.ts)
+  | { kind: 'agent'; threadId?: string } // a thread's key or tools; threadId when the runner knows which
+  | { kind: 'pool' }                   // its pool picked another login by itself
+  | { kind: 'runner' }                 // the runner's own move otherwise
+```
+
+Who it was is the runner's to say, from how the call reached it: a thread's
+key is that thread (rpc.ts, from the connection's thread; rpc-gate.ts drops
+any `changedBy` the caller sent), the token is this Mac, a Convex command
+`from: "mac"` is the main Mac and any other is the phone or website (sync.ts).
+Only a runner handing over (Updates, "Handovers") passes one on. A
+`changedBy` anyone else sends is ignored.
+
+The thread's summary carries the latest as `lastLoginChange`, and the
+change is said in a `system.note` carrying it as `loginChange`:
+
+- "Login changed: claude-4 → claude-main · from the phone or website · Sun 20
+  Dec, 5:24 pm." for another login (with ", Opus → Sonnet" after the logins
+  when the model changed too), marked `login`, so the desktop never folds it
+  into the work (`is_login_note`) and it goes up to the backend for the
+  phone, the website and other Macs.
+- "Model changed: GPT-6.1-Sol → GPT-6-Luna · from the Mac app · …" for the
+  model alone, an ordinary note that folds.
+- A pool's own move keeps its "Moved to <login>: <why>." note and carries
+  the change on it, so there's no second line. A `/model` command (which
+  says it itself) and a call with `noted` are kept with no note.
+
+Both notes draw as a pill like any other (note_view.rs, note-card.ts):
+"Login changed" / "Model changed", "now <to>", with From, To, Model, Who and
+When in its box.
+
 ## Search
 
 Every search (the Mac's sidebar, `threads.search` and `list_threads`, the

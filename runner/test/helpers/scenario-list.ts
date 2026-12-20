@@ -161,6 +161,18 @@ export const SCENARIOS: Scenario[] = [
     },
   },
   {
+    // A thread whose first turn failed moved login with nothing to say so,
+    // or who asked (19 Dec 2026): every surface now shows who changed it
+    // (login-changes.ts). The note isn't in `shows`, as above.
+    name: 'a thread someone moved to another login by hand',
+    shows: ['Half way there.'],
+    play: (p) => {
+      p.say('Half way there.');
+      p.endTurn({ needs: 'nothing' });
+      p.loginChanged({ kind: 'phone' });
+    },
+  },
+  {
     // Its folder was deleted, and it carried on in the default folder by
     // itself: every surface says so (Yukihiro Shinoda's fork, 29 Nov 2026).
     name: 'a thread whose folder was deleted',

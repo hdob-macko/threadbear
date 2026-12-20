@@ -3042,7 +3042,7 @@ export function buildThreadbearTools(
         const id = await resolve(asked);
         const stops = (snooze !== undefined && snooze.trim().toLowerCase() !== 'off') || archived === true;
         if (id === selfId && stops) throw new Error("Can't snooze or archive this thread from inside its own turn. Do it once the turn is over by calling end_turn with needs \"nothing\" and archive: true, or snooze: and when to wake (the times this takes, or words like \"when the phone arrives\"), again if you already have.");
-        const upd: Parameters<ThreadControl['update']>[0] = { threadId: id, byAgent: true };
+        const upd: Parameters<ThreadControl['update']>[0] = { threadId: id, byAgent: true, changedBy: { kind: 'agent', threadId: selfId } };
         if (title !== undefined) {
           upd.title = title;
           upd.titleBy = mikeAsked ? 'mike' : 'agent';
@@ -3170,7 +3170,7 @@ export function buildThreadbearTools(
         // Held back by outside content as the `then` was written (below: or since).
         const markBefore = (await control.get(selfId)).outside?.source;
         const current = await sameCaller(caller);
-        const t = (await control.update({ threadId: id, cwd, accountId, byAgent: true, ...(current && id !== selfId ? { controlCeiling: approved ? higherOf(current.mode, shownAccess ?? current.mode) : current.mode } : {}) })).thread;
+        const t = (await control.update({ threadId: id, cwd, accountId, byAgent: true, changedBy: { kind: 'agent', threadId: selfId }, ...(current && id !== selfId ? { controlCeiling: approved ? higherOf(current.mode, shownAccess ?? current.mode) : current.mode } : {}) })).thread;
         const self = id === selfId;
         if (then?.trim()) {
           // Written by a thread outside content holds back: it holds that one

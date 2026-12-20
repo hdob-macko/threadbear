@@ -58,7 +58,7 @@ import { agentsStillWorking, ErrorCode, LIMITS, MISSING_LOGIN_PREFIX, PROTOCOL_V
 import { cliName, providerName, providersForHello } from './providers.ts';
 import { unsupportedResetMessage } from './reset-hint.ts';
 import { ceilingMode, leavesPlan, lowerMode, PLAN_EXIT_REFUSED, raises } from './access.ts';
-import type { ArchivedBy, ArchiveVerdict, UnarchiveVerdict, LibrarianStatus, LooseEnd, Project, Schedule } from './protocol.ts';
+import type { ArchivedBy, ArchiveVerdict, UnarchiveVerdict, LibrarianStatus, LoginChange, LoginChangeBy, LooseEnd, Project, Schedule } from './protocol.ts';
 import type { ProjectTask } from './project-tasks-store.ts';
 import { Projects } from './projects.ts';
 import type { Settings } from './settings.ts';
@@ -206,6 +206,7 @@ import { placeBucket, placeOf, type PlaceEvent } from './place.ts';
 import { reachedApi } from './net-wait.ts';
 import { allowed as waitMoveAllowed, waitStateOf, type WaitState } from './wait-state.ts';
 import { archivedNote, hibernatedNote, scheduledNote, unarchivedNote, unscheduledNote, wokenNote } from './place-notes.ts';
+import { loginChangedNote, recordLoginChange } from './login-changes.ts';
 import { mainCheckoutPath, VAULT_VIEW_ACTIVE_MS, type RuleProposalNote, type VaultBrief } from './memory-vault.ts';
 import { unliteral, partialNote, pickButton, ruleAsks, ruleAskSettled, ruleBinding, ruleBindingHolds, ruleCarded, ruleNewsLine, rulePick, sameAsk, settleRuleAsk, unclearNote, type AskViews, type RuleAsk, type RuleProposalHost } from './rule-cards.ts';
 
@@ -5768,6 +5769,10 @@ export class Runner {
     // move it makes never starts a turn by itself, as the thread may have
     // more access than the agent (send_message asks for that).
     byAgent?: boolean;
+    // Who asked, for the record of login changes (login-changes.ts): the
+    // runner's own stamp from how the call reached it, never a caller's.
+    // Absent: an agent's with byAgent, else the runner's own.
+    changedBy?: LoginChangeBy;
     // With poolId: the provider picked in the menu (its column), for a
     // pool with logins of both. Else the model's, else the thread's own.
     provider?: Provider;
@@ -5815,6 +5820,9 @@ export class Runner {
     }
     let release = false;
     let stop = false;
+    // What it was on, for the record of login changes below.
+    const wasAccountId = rec.accountId;
+    const wasModel = rec.model;
     const pool = typeof params.poolId === 'string' && params.accountId === undefined ? this.poolById(params.poolId) : undefined;
     if (typeof params.poolId === 'string' && params.accountId === undefined && !pool) {
       throw new RpcError(ErrorCode.badParams, `No pool called ${params.poolId}. Pools: ${this.pools().map((p) => p.id).join(', ') || 'none'}`);
@@ -5976,6 +5984,20 @@ export class Runner {
         });
         if (sayNextTurn()) nextTurn.push(model ? (account ? modelTitle(account, model) : model) : 'The default model');
       }
+    }
+    // Another login or model, with or without a session to hand over: kept,
+    // and said in the thread, with who asked (login-changes.ts).
+    if (rec.accountId !== wasAccountId || rec.model !== wasModel) {
+      const by: LoginChangeBy = params.changedBy ?? (params.byAgent ? { kind: 'agent' } : { kind: 'runner' });
+      this.noteLoginChange(st, {
+        at: this.isoNow(),
+        fromAccountId: wasAccountId,
+        toAccountId: rec.accountId,
+        ...(wasModel !== undefined ? { fromModel: wasModel } : {}),
+        ...(rec.model !== undefined ? { toModel: rec.model } : {}),
+        ...(rec.poolId ? { poolId: rec.poolId } : {}),
+        by,
+      }, { say: !params.noted });
     }
     if (effort !== rec.effort) {
       if (effort) rec.effort = effort;
@@ -6254,6 +6276,32 @@ export class Runner {
     rec.updatedAt = this.isoNow();
     this.markDirty(st);
     return { thread: this.summary(st), ...(internal?.thenPark ? { parked } : {}) };
+  }
+
+  // A move to another login or model: kept on the record, and with `say`
+  // a note in the thread, the change riding on it for the apps
+  // (login-changes.ts). A pool's own move says it in its own note
+  // (pools.ts, moveLogin), so passes `note` to carry the change instead.
+  noteLoginChange(st: ThreadState, change: LoginChange, o: { say: boolean; note?: string }): void {
+    const { rec, rt } = st;
+    recordLoginChange(rec, change);
+    if (!o.say) return;
+    const text = o.note ?? loginChangedNote({
+      change,
+      threadId: rec.id,
+      accountTitle: (id) => this.accounts.get(id)?.title ?? id,
+      modelTitle: (model, accountId) => {
+        const account = this.accounts.get(accountId);
+        const m = model ?? account?.defaultModel;
+        if (!m) return 'the default model';
+        return account ? modelTitle(account, m) : m;
+      },
+      now: this.clock.now(),
+      timeZone: Intl.DateTimeFormat().resolvedOptions().timeZone,
+    });
+    // A pool's own note is a login note however it reads (is_login_note).
+    const login = o.note !== undefined || change.fromAccountId !== change.toAccountId;
+    this.emit(st, { type: 'system.note', text, ...(login ? { login: true as const } : {}), loginChange: change }, rt.turn?.turnId);
   }
 
   // Stops the thread's CLI, moves its folder to trash/ in the data dir (so
@@ -7366,6 +7414,8 @@ export class Runner {
     if (rec.waitingForRoom) s.waitingForRoom = { ...rec.waitingForRoom };
     if (rec.carryOnAtReset === false) s.carryOnAtReset = false;
     if (rec.waitingForNetwork) s.waitingForNetwork = { since: rec.waitingForNetwork.since };
+    const lastLoginChange = rec.loginChanges?.at(-1);
+    if (lastLoginChange) s.lastLoginChange = { ...lastLoginChange, by: { ...lastLoginChange.by } };
     if (card) {
       s.needs = cleared ? 'nothing' : card.needs;
       if (afterJobs && !cleared) s.asksAfterJobs = true;

@@ -43,7 +43,7 @@ import type { AddTextAnswer, DropAnswer, ArchiveTextBackend, TextThreadAnswer } 
 import type { ArchiveLimits } from './archive-limits.ts';
 import { agentsStillWorking, ARCHIVE_VERDICTS, ErrorCode, isEffortLevel, isPermissionMode, isProvider, remoteCreateModeOf, sentByAgent } from './protocol.ts';
 import { askRuleOf, literal, unliteral, type AskViews } from './rule-cards.ts';
-import type { Account, ArchiveVerdict, UnarchiveVerdict, ApprovalDecision, ApprovalOption, AskAnswer, DesignReview, EffortLevel, ReviewDraft, ImageRef, LabReviewLedger, OpenAsk, PermissionMode, PersistedEvent, Pool, Project, Provider, Question, ReplyButton, Schedule, ThreadStartedBy, ThreadSummary } from './protocol.ts';
+import type { Account, ArchiveVerdict, UnarchiveVerdict, ApprovalDecision, ApprovalOption, AskAnswer, DesignReview, EffortLevel, ReviewDraft, ImageRef, LabReviewLedger, LoginChangeBy, OpenAsk, PermissionMode, PersistedEvent, Pool, Project, Provider, Question, ReplyButton, Schedule, ThreadStartedBy, ThreadSummary } from './protocol.ts';
 import { REMOTE_ALLOW_REFUSED, remoteAllowRefused, remoteCardShowsAll, summaryField } from './tools.ts';
 import type { Notification } from './runner.ts';
 import type { ScheduleBackend, StoredSchedule } from './schedules.ts';
@@ -950,6 +950,8 @@ export type CommandHost = {
     effort?: EffortLevel | null;
     carryOn?: boolean;
     byAgent?: boolean;
+    // Who asked, from how the command came (login-changes.ts).
+    changedBy?: LoginChangeBy;
   }): unknown;
   // Hibernate in Mike's words (threads.hibernateWhen): a `snooze: { said }` update from the main Mac.
   hibernateWhen?(p: { threadId: string; said: string }): unknown;
@@ -1825,7 +1827,8 @@ export function toMessageDoc(threadId: string, e: PersistedEvent, scrub: (text: 
     // email (outside, runner/outside.ts), so the phone and other Macs show it.
     // And that an ask was ticked off the card as handled in another thread
     // (elsewhere, cross-thread.ts): the card changes there too, so why does.
-    const text = e.login || e.folder || e.savedMessage || e.boxLost || e.outside || e.elsewhere || isPlaceNote(e.text) ? scrub(e.text).trim().slice(0, NOTE_CHARS) : '';
+    // And a move to another login or model, with who asked (login-changes.ts).
+    const text = e.login || e.loginChange || e.folder || e.savedMessage || e.boxLost || e.outside || e.elsewhere || isPlaceNote(e.text) ? scrub(e.text).trim().slice(0, NOTE_CHARS) : '';
     return text ? { threadId, seq: e.seq, role: 'note', text, noteCard: noteCard(text), ...turn, at: e.ts } : undefined;
   }
   if (e.type === 'plan.proposed') {
@@ -6816,6 +6819,9 @@ export class ConvexSync {
             throw new Error('Only the main Mac carries on or moves a login for an agent.');
           }
           const byAgent = a.by === 'agent';
+          // Who asked, for the record of login changes (login-changes.ts):
+          // said from how the command came, never from what it says of itself.
+          const changedBy: LoginChangeBy = byAgent ? { kind: 'agent' } : a.from === 'mac' ? { kind: 'mac', device: 'main Mac' } : { kind: 'phone' };
           const poolId = a.poolId === null || typeof a.poolId === 'string' ? a.poolId : undefined;
           const provider = poolId && isProvider(a.provider) ? a.provider : undefined;
           const model = a.model === null || typeof a.model === 'string' ? a.model : undefined;
@@ -6829,6 +6835,7 @@ export class ConvexSync {
             ...(effort !== undefined ? { effort } : {}),
             ...(a.carryOn === true && typeof a.accountId === 'string' ? { carryOn: true } : {}),
             ...(byAgent ? { byAgent: true } : {}),
+            changedBy,
           })) as { thread?: { accountId?: unknown; poolId?: unknown; model?: unknown; effort?: unknown } } | undefined;
           // What it became, which the Mac shows: this runner may have put
           // its own default in place of a model its login can't run.

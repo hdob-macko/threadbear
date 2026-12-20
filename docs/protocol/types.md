@@ -193,6 +193,8 @@ type ThreadSummary = {
                         // API; it carries on by itself once the runner
                         // reaches it again (Pools, "A turn that lost the
                         // network"). since: when the line first went
+  lastLoginChange?: LoginChange // its latest move to another login or model,
+                        // and who made it (Threads, "Login changes")
   provider: Provider    // always the account's provider
   model?: string        // undefined means the account's default
   effort?: EffortLevel  // undefined means the model's own level

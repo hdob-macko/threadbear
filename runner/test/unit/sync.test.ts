@@ -1650,6 +1650,20 @@ test('an update from the main Mac changes the thread\'s login and model and says
   assert.equal(fromPhone?.ok, true, 'phone can change login, model, effort or pool (API 107)');
   const refused = finished.find((f) => f.commandId === 'l3');
   assert.equal(refused?.ok, false, 'only the main Mac sends carryOn');
+  // Who asked is from how the command came, not what it says of itself
+  // (login-changes.ts): the main Mac's, then the phone's.
+  const kept = h.runner.mustGet(t.id).rec.loginChanges ?? [];
+  assert.deepEqual(kept.map((c) => [c.toAccountId, c.by]), [['claude-3', { kind: 'mac', device: 'main Mac' }], ['claude-main', { kind: 'phone' }]]);
+});
+
+test("a phone's update that says it's from someone else is still the phone's", async () => {
+  const { h, sync, push } = setupFull();
+  sync.start();
+  await sync.flushNow();
+  const t = h.runner.create({ text: 'one', cwd: h.cfg.defaults.cwd, accountId: 'claude-main' }).thread;
+  push([{ commandId: 'p1', kind: 'update', threadId: t.id, args: { accountId: 'claude-3', changedBy: { kind: 'agent', threadId: 'x' } }, createdAt: 1 }]);
+  await tick(20);
+  assert.deepEqual(h.runner.get(t.id).lastLoginChange?.by, { kind: 'phone' });
 });
 
 test('API 107: account descriptions/planEnded and thread poolId/effort/modelInUse are gated on MOBILE_PICKER_API_VERSION', () => {

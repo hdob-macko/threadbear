@@ -1399,6 +1399,11 @@ test('a turn that hits the limit marks the login, moves and carries on; the carr
   const carry = userMessages(h, thread.id).at(-1);
   assert.equal(carry.origin, 'runner');
   assert.match(notes(h, thread.id)[0], /^Moved to three@example\.com: main@example\.com hit its 5-hour limit, back at /);
+  // Kept as the pool's own move, on the note it already writes, no second
+  // one (login-changes.ts).
+  const moved = h.runner.get(thread.id).lastLoginChange;
+  assert.deepEqual([moved?.fromAccountId, moved?.toAccountId, moved?.by], ['claude-main', 'claude-3', { kind: 'pool' }]);
+  assert.deepEqual(h.events(thread.id).filter((e) => e.type === 'system.note' && e.loginChange).map((e) => e.type === 'system.note' && e.text.startsWith('Moved to ')), [true]);
   // The new login fails the same way straight away: both are marked, so
   // no loop back to main, a wait.
   s2.init();

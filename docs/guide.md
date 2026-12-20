@@ -229,7 +229,12 @@ few words and the time, in amber when something went wrong. Click it and
 the line opens into a box with the whole sentence, what it names (when,
 who asked, which login) and buttons for what you can do about it now, such
 as Wake now while the thread is still asleep or Should've shown me while
-Quiet inbox still has it archived. The iPhone and Android apps and the
+Quiet inbox still has it archived. Moving a thread to another login by
+hand, from anywhere, says so too, with who did it: "Login changed: claude-4 →
+claude-main · from the phone or website", or from the Mac app, tb, the main
+Mac, an agent (and which thread), its pool, or Threadbear itself. That's so
+even when the thread has nothing to hand over yet, such as one whose first
+turn failed. A change of model alone says "Model changed" the same way. The iPhone and Android apps and the
 website draw the same pills and boxes. On the website a box has Wake now,
 Should've shown me, Show schedules (on a schedule's note or message) and Open
 Usage (on a login's note) too, and on the iPhone and Android Wake now and

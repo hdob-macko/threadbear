@@ -11,6 +11,7 @@ import type { Logger } from './log.ts';
 import { AGENT_MESSAGE_PREFIX, ARCHIVE_VERDICTS, UNARCHIVE_VERDICTS, CLI_POLICIES, EFFORT_LEVELS, ErrorCode, PROVIDERS, RpcError, isEffortLevel, isPermissionMode, isProvider } from './protocol.ts';
 import { askRuleOf, type AskViews } from './rule-cards.ts';
 import type { Account, ArchiveVerdict, UnarchiveVerdict, ApprovalDecision, AskAnswer, CliPolicy, EffortLevel, ImageRef, PermissionMode, Provider, ShareAccess, ThreadStartedBy, ThreadSummary } from './protocol.ts';
+import { parseChangedBy } from './login-changes.ts';
 import { MAX_BYLINE } from './needs.ts';
 import { isMoved, mergeSummaries, type Bucket } from './handover.ts';
 import { AUTH_VERSION, authProof, isNonce, isThreadId, newNonce, proofMatches, threadKey, type AuthChannel } from './rpc-auth.ts';
@@ -1025,6 +1026,13 @@ export class RpcServer {
         // older one says an agent's move as `unconfine: false` (the sandbox
         // experiment's, taken out 16 Nov 2026), which still counts.
         if (p.byAgent === true || p.unconfine === false) upd.byAgent = true;
+        // Who asked, for the record of login changes (login-changes.ts),
+        // from the connection: a thread's key is that thread's agent (the
+        // gate dropped what it said of itself, rpc-gate.ts), a runner
+        // handing over passes on what it was told, and any other holder of
+        // the token is this Mac (its app, or tb). Nobody else's is believed.
+        const passedOn = conn.caller === undefined && (conn.drainLink === true || conn.client === 'threadbear-drain') ? parseChangedBy(p.changedBy) : undefined;
+        upd.changedBy = conn.caller !== undefined ? { kind: 'agent', threadId: conn.caller } : passedOn ?? { kind: 'mac', ...(conn.client ? { device: conn.client } : {}) };
         if (p.provider !== undefined && p.poolId !== undefined) {
           if (!isProvider(p.provider)) throw bad(`provider must be one of ${PROVIDERS.join(', ')}`);
           upd.provider = p.provider as Provider;

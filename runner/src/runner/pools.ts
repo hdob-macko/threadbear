@@ -832,6 +832,8 @@ export const poolsPart = {
     const { rec, rt } = st;
     const modelUnavailable = this.needsScheduledFallback(rec, to);
     const accountChanged = rec.accountId !== to.id;
+    const wasAccountId = rec.accountId;
+    const wasModel = rec.model;
     if (accountChanged) {
       if (rec.sessionUsed || rt.session) rec.handoff ??= { fromCwd: rec.moved?.fromCwd ?? rec.cwd, fromAccountId: rec.accountId };
       delete rec.moved;
@@ -866,7 +868,19 @@ export const poolsPart = {
       if (!rt.turn) this.releaseSession(st);
     }
     rec.updatedAt = this.isoNow();
-    this.emit(st, { type: 'system.note', text: note, login: true }, rt.turn?.turnId);
+    // Kept with the rest of its login changes, the pool as who made it
+    // (login-changes.ts); this note says it, so no second one.
+    if (rec.accountId !== wasAccountId || rec.model !== wasModel) {
+      this.noteLoginChange(st, {
+        at: this.isoNow(),
+        fromAccountId: wasAccountId,
+        toAccountId: rec.accountId,
+        ...(wasModel !== undefined ? { fromModel: wasModel } : {}),
+        ...(rec.model !== undefined ? { toModel: rec.model } : {}),
+        ...(rec.poolId ? { poolId: rec.poolId } : {}),
+        by: { kind: 'pool' },
+      }, { say: true, note });
+    } else this.emit(st, { type: 'system.note', text: note, login: true }, rt.turn?.turnId);
     this.markDirty(st);
   },
 

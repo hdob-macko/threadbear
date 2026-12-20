@@ -550,9 +550,36 @@ fn inbox(t: &str) -> Option<NoteView> {
     None
 }
 
+/// "<from> → <to>[, <model> → <model>] · <who> · <when>."
+/// (runner/src/login-changes.ts), after its "Login changed: " or "Model
+/// changed: ": from, to, the models if they changed too, who, when.
+fn changed(rest: &str) -> Option<(&str, &str, &str, &str, &str)> {
+    let mut parts = rest.split(" · ");
+    let (change, who, when) = (parts.next()?, parts.next()?, parts.next()?);
+    let (from, after) = change.split_once(" → ")?;
+    let (to, models) = after.split_once(", ").unwrap_or((after, ""));
+    Some((from, to, models, who, when))
+}
+
 fn login(t: &str) -> Option<NoteView> {
     use NoteKind::Login;
     use NoteTone::*;
+    // "Login changed: <login> → <login> · from the phone or website ·
+    // <when>." (login-changes.ts): who moved it by hand.
+    if let Some(rest) = t.strip_prefix("Login changed: ") {
+        let (from, to, models, who, when) = changed(rest)?;
+        let v = view(Login, Info, "Login changed", Some(format!("now {to}")), t);
+        return Some(with_facts(
+            v,
+            vec![
+                fact("From", from),
+                fact("To", to),
+                fact("Model", models),
+                fact("Who", who),
+                fact("When", when),
+            ],
+        ));
+    }
     // "Moved to <login>: <old> hit its 5-hour limit, back at 6:10 pm."
     // (pools.ts `moveLogin`). Not a folder move ("Moved to <path>. The
     // session carries on there.") or the default folder's.
@@ -796,6 +823,18 @@ fn review(t: &str) -> Option<NoteView> {
 fn model(t: &str) -> Option<NoteView> {
     use NoteKind::Model;
     use NoteTone::*;
+    if let Some((from, to, _, who, when)) = t.strip_prefix("Model changed: ").and_then(changed) {
+        let v = view(Model, Info, "Model changed", Some(format!("now {to}")), t);
+        return Some(with_facts(
+            v,
+            vec![
+                fact("From", from),
+                fact("To", to),
+                fact("Who", who),
+                fact("When", when),
+            ],
+        ));
+    }
     if t.starts_with("Fast is unavailable")
         || t.starts_with("Claude reported that Fast was unavailable")
     {

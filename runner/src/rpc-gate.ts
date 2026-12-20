@@ -159,6 +159,13 @@ export class CallerGate {
     if (method === 'artifacts.accessRequests' || method === 'artifacts.resolveAccessRequest') throw new RpcError(ErrorCode.notAllowed, 'Page access requests are answered in Threadbear.');
     if (method === 'artifacts.list' || method === 'artifacts.preview' || method === 'artifacts.recordOpen' || method === 'artifacts.forget') throw new RpcError(ErrorCode.notAllowed, 'The Live pages list is kept in Threadbear.');
     const known = this.authority(threadId);
+    // Who changed a thread's login or model is the runner's to say
+    // (login-changes.ts): whatever the caller sent is dropped here, and
+    // rpc.ts puts this thread down as who asked, from its key.
+    if (method === 'threads.update' && 'changedBy' in p) {
+      const { changedBy: _sent, ...rest } = p;
+      p = rest;
+    }
     // Any agent's move, Full's too: it never starts a turn by itself
     // (Runner.update's carry-on after a limit is Mike's pick from the menu).
     // A snooze too (`tb snooze` from a thread): its waking then follows the
