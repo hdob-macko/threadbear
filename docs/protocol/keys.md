@@ -147,7 +147,7 @@ schedule on it, and mint phone tokens. Now there are two kinds of key, and
   a machine, or mint a phone token. Off, the call is refused like any other
   owner-only action. The owner key does not need the flag. The command is
   marked `from: "runner"` with the sender's `senderRunnerId` (a runner key's
-  agent send and nothing else: `convex/commandSender.ts` `sentByRunnerKey`),
+  agent send and nothing else: `convex/runnerAccess.ts` `sentByRunnerKey`),
   never `from: "mac"`, which only the owner's commands carry. The phone
   neither lists nor takes it back.
 - **Thread ids.** A runner key reaches only thread ids whose row is its

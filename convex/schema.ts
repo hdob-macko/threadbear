@@ -1223,7 +1223,7 @@ export const appSchema = defineSchema({
     // The phone or browser token that queued it (phone.ts queue), so only that
     // token can cancel it, and its runner runs it only while that token is
     // still good (commandSender.ts senderGone). None on a runner's or the backend's own
-    // (commandSender.ts queuedByBackend), and on a phone's from before 7 Dec 2026,
+    // (runnerAccess.ts queuedByBackend), and on a phone's from before 7 Dec 2026,
     // which no token can cancel and no runner takes. The id as
     // plain text, not v.id('tokens'): an id field on a machine's table makes
     // the Machines page list the table it names (viewer.ts), and tokens has

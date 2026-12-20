@@ -7,8 +7,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
 import { convexPoster, forbiddenText } from '../../src/sync.ts';
-import { queuedByBackend, sentByRunnerKey } from '../../../convex/commandSender.ts';
-import { ACCESS, actsAs, badRunnerStats, BOX_CALLS, BOX_READS, callerFrom, isIsoTime, mayCall, mayClaim, mayFinish, mayTailnetSend, mayTake, tailnetSendLimits, mayTouch, mayUseStorage, mayWrite, sameKey, webLinksOnly, wholeIn, type Caller } from '../../../convex/runnerAccess.ts';
+import { ACCESS, actsAs, badRunnerStats, BOX_CALLS, BOX_READS, callerFrom, isIsoTime, mayCall, mayClaim, mayFinish, mayTailnetSend, mayTake, tailnetSendLimits, mayTouch, mayUseStorage, mayWrite, queuedByBackend, sameKey, sentByRunnerKey, webLinksOnly, wholeIn, type Caller } from '../../../convex/runnerAccess.ts';
 
 const OWNER_KEY = 'owner-key-of-the-deployment';
 const LAPTOP = 'laptop000001';

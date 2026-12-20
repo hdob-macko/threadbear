@@ -26,7 +26,7 @@ import { boxTokenGrant as boxTokenGrantMachine } from './boxTokenGrantMachine';
 import { artifactAccessRequest as artifactAccessRequestMachine } from './artifactAccessRequestMachine';
 import { steppingFor } from './stepping';
 import { wakeIfAsleep, wakeLevelOf } from './boxHooks';
-import { queuedByBackend } from './commandSender';
+import { queuedByBackend } from './runnerAccess';
 import { readGrant, requestsCompute } from './cloudControl';
 
 // A machine whose backfill's stepping stone is being deployed is left out (stepping.ts).

@@ -701,3 +701,24 @@ export const FORBIDDEN = 'forbidden';
 export function forbiddenMessage(what: string): string {
   return `This runner's key can't ${what}.`;
 }
+
+// A command a runner or the backend queued (relay.ts queueCommand and
+// boxes.ts mark theirs from: 'mac'; a box's save is the backend's own), so
+// no phone or browser token stands behind it. A phone's args never carry
+// `from` (phone.ts's validators), and every phone or browser command keeps
+// its token (issuerTokenId): one with neither is a phone's from before that
+// (7 Dec 2026), whose sender can't be checked. Here rather than in
+// commandSender.ts, which uses it, so the runner's tests can load it.
+export function queuedByBackend(c: { kind: string; args?: unknown }): boolean {
+  return (c.args as { from?: unknown } | undefined)?.from === 'mac' || c.kind === 'save' || sentByRunnerKey(c);
+}
+
+// hwt: one agent message a runner key (not the owner's) queued for a thread
+// it cannot list (relay.ts runnerSend, HWT_TAILNET_TRUST=send). Marked
+// from: 'runner', never 'mac': only the owner's commands say they came from
+// the main Mac, and the receiving runner gives those more (sync.ts apply). An
+// agent's send and nothing else, so the marker can't carry any other kind.
+export function sentByRunnerKey(c: { kind: string; args?: unknown }): boolean {
+  const a = c.args as { from?: unknown; by?: unknown } | undefined;
+  return c.kind === 'send' && a?.from === 'runner' && a.by === 'agent';
+}

@@ -613,7 +613,7 @@ export const runnerSend = mutation({
       threadId,
       kind: 'send',
       // Only the owner's commands say they came from the main Mac. A runner
-      // key's says 'runner' (commandSender.ts sentByRunnerKey), which queued()
+      // key's says 'runner' (runnerAccess.ts sentByRunnerKey), which queued()
       // takes as a send with no phone token behind it: without a marker it
       // refused them all (19 Dec 2026 live test), and 'mac' would give
       // another machine's agent the main Mac's standing.
