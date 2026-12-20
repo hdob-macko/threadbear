@@ -168,6 +168,7 @@ function harness(opts: HarnessOpts = {}) {
     publish: (n) => published.push(n),
     ...(opts.ownRunnerId ? { ownRunnerId: () => opts.ownRunnerId } : {}),
     ...(opts.isLocal ? { isLocal: opts.isLocal } : {}),
+    projectsWaitMs: 0,
     clock,
     log: nullLogger,
   });
@@ -1207,6 +1208,27 @@ test("another runner's new threads skip archived and temp-folder threads for the
   for (const [cwd, temp] of [['/tmp', true], ['/var/tmp/a', true], ['/private/tmp', true], ['C:\\Users\\a\\AppData\\Local\\Temp\\x', true], ['/home/harry/Projects', false], ['/Users/b/tmpl', false], ['/srv/tmp', false]] as const) {
     assert.equal(isTempFolder(cwd), temp, cwd);
   }
+});
+
+// hwt (20 Dec 2026): a new thread on another runner starts in its ~/Projects.
+test("another runner's new threads start in its ~/Projects once it says where that is", async () => {
+  const settle = () => new Promise((r) => setImmediate(r));
+  const h = harness();
+  assert.equal((await h.relay.logins('mac-mini')).defaults.cwd, '/Users/b/x', 'not known yet: the newest thread folder');
+  assert.deepEqual(h.calls.at(-1)!.args.args, { method: 'files.list', params: { path: '~/Projects' } });
+  await h.relay.logins('mac-mini');
+  assert.equal(h.calls.filter((c) => (c.args.args as { method?: string } | undefined)?.method === 'files.list').length, 1, 'asked once');
+  h.subs.get('relay:commandState')!.at(-1)!.onUpdate({ state: 'done', result: { path: '/Users/b/Projects', entries: [], truncated: false } });
+  await settle();
+  assert.equal((await h.relay.logins('mac-mini')).defaults.cwd, '/Users/b/Projects');
+  const none = harness();
+  await none.relay.logins('mac-mini');
+  none.subs.get('relay:commandState')!.at(-1)!.onUpdate({ state: 'failed', note: 'Not a folder' });
+  await settle();
+  assert.equal((await none.relay.logins('mac-mini')).defaults.cwd, '/Users/b/x', 'no ~/Projects there: the newest thread folder');
+  const off = harness({ online: false });
+  assert.equal((await off.relay.logins('mac-mini')).defaults.cwd, '/Users/b/x');
+  assert.equal(off.calls.filter((c) => c.fn === 'relay:queueCommand').length, 0, 'an offline runner is not asked');
 });
 
 test('an opened tool fills in from its body: its real call, result and diffs, in seqs of their own', () => {

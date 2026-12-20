@@ -105,6 +105,11 @@ const SWEEP_MS = 15_000;
 // How long an action waits to hear the other runner took it.
 const TAKE_MS = 20_000;
 const CALL_MS = 30_000;
+// hwt: another runner's ~/Projects, kept once it's said (PROJECTS_KEEP_MS),
+// asked again sooner when it had none, waited for this long by logins().
+const PROJECTS_WAIT_MS = 4_000;
+const PROJECTS_KEEP_MS = 6 * 3600_000;
+const PROJECTS_RETRY_MS = 10 * 60_000;
 // A hibernate in words waits for that runner's model to say when (the app waits 150 s).
 const HIBERNATE_MS = 120_000;
 // Pictures in one message to another runner: what a command may carry
@@ -457,6 +462,9 @@ export type RelayDeps = {
   // Deletes an archived thread of a virtual runner in the backend
   // (boxes:deleteThread, on the main Mac's key). Left out: not possible.
   deleteBoxThread?: (threadId: string) => Promise<unknown>;
+  // hwt: how long logins() waits for another runner to say where its
+  // ~/Projects is (PROJECTS_WAIT_MS); 0 uses only what's known already.
+  projectsWaitMs?: number;
   clock: Clock;
   log: Logger;
 };
@@ -2799,6 +2807,50 @@ export class Relay {
     return done.result;
   }
 
+  // hwt (20 Dec 2026): every one of Harry's machines keeps its work in
+  // ~/Projects (the Projects tree), and a thread started anywhere else lands
+  // in a scratch or worker folder. So another runner's new thread starts
+  // there when it has one, asked of it with files.list, the one thing a
+  // runner answers another (sync.ts). Undefined: offline, none, or no answer.
+  private projects = new Map<string, { folder?: string; until: number }>();
+  private projectsAsked = new Map<string, Promise<string | undefined>>();
+  private projectsFolder(runnerId: string): Promise<string | undefined> {
+    const known = this.projects.get(runnerId);
+    if (known && known.until > this.deps.clock.now()) return Promise.resolve(known.folder);
+    const asked = this.projectsAsked.get(runnerId);
+    if (asked) return asked;
+    if (!this.runner(runnerId)?.online) return Promise.resolve(undefined);
+    const p = this.listFolder(runnerId, '~/Projects')
+      .then(
+        (r) => {
+          const at = (r as { path?: unknown } | null | undefined)?.path;
+          return typeof at === 'string' && at.length > 0 && at.length <= 500 ? at : undefined;
+        },
+        () => undefined,
+      )
+      .then((folder) => {
+        this.projectsAsked.delete(runnerId);
+        this.projects.set(runnerId, { folder, until: this.deps.clock.now() + (folder ? PROJECTS_KEEP_MS : PROJECTS_RETRY_MS) });
+        return folder;
+      });
+    this.projectsAsked.set(runnerId, p);
+    return p;
+  }
+
+  private async projectsWithin(runnerId: string, ms: number): Promise<string | undefined> {
+    const p = this.projectsFolder(runnerId);
+    if (ms <= 0) return Promise.race([p, Promise.resolve(undefined)]);
+    let timer: TimerHandle | undefined;
+    const late = new Promise<undefined>((r) => {
+      timer = this.deps.clock.setTimeout(() => r(undefined), ms);
+    });
+    try {
+      return await Promise.race([p, late]);
+    } finally {
+      timer?.cancel();
+    }
+  }
+
   /** Another runner's logins for the new-thread pickers, from the backend's accounts rows. */
   async logins(runnerId: string): Promise<{ accounts: unknown[]; pools: unknown[]; usagePools?: unknown[]; defaults: Record<string, unknown> }> {
     // A box lists no logins of its own (its key can't, BOX_CALLS): it runs
@@ -2815,13 +2867,15 @@ export class Relay {
     const picked = own ? (login ? (matched.find((a) => !a.planEnded && !a.signedOut) ?? matched[0]) : (matched.find((a) => a.id === 'claude-main') ?? matched[0])) : undefined;
     const mine = own ? (picked ? [{ ...picked, id: 'claude-main' }] : []) : matched;
     const accounts = mine.map(({ runnerId: _r, ...a }) => ({ ...a, configDir: '' }));
-    // hwt: the folder offered is the newest open thread's that isn't a temp
-    // folder. On 20 Dec six archived Magpie test threads in /tmp made every
-    // new harry-main thread start in /tmp, though its runner.json says
-    // ~/Projects. With none, '' lets that runner use its own default folder.
+    // hwt: the folder offered is that runner's ~/Projects (projectsFolder),
+    // or the newest open thread's that isn't a temp folder. On 20 Dec six
+    // archived Magpie test threads in /tmp made every new harry-main thread
+    // start in /tmp, though its runner.json says ~/Projects. With neither,
+    // '' lets that runner use its own default folder.
     const threads = this.deps.remote().threads.filter((t) => t.runnerId === runnerId).sort((a, b) => b.lastActivityAt.localeCompare(a.lastActivityAt));
     const recent = threads[0];
-    const folder = threads.find((t) => !t.archivedAt && t.cwd && !isTempFolder(t.cwd))?.cwd ?? '';
+    const projects = box ? undefined : await this.projectsWithin(runnerId, this.deps.projectsWaitMs ?? PROJECTS_WAIT_MS);
+    const folder = projects ?? threads.find((t) => !t.archivedAt && t.cwd && !isTempFolder(t.cwd))?.cwd ?? '';
     const usagePools = !box && (this.src().apiVersion ?? 0) >= 101 ? await this.read('relay:remotePools', { runnerId }) : undefined;
     return { accounts, pools: [], ...(Array.isArray(usagePools) ? { usagePools } : {}), defaults: { cwd: folder, accountId: own ? (accounts[0]?.id ?? 'claude-main') : (recent?.accountId ?? accounts[0]?.id ?? ''), models: {}, efforts: {} } };
   }
