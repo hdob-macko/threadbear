@@ -1141,7 +1141,10 @@ impl Composer {
         } else {
             (
                 threadbear_core::new_thread::short_folder(&cwd),
-                format!("Starts in {}. Click to choose a folder", abbreviate_home(&cwd)),
+                format!(
+                    "Starts in {}. Click to choose a folder",
+                    abbreviate_home(&cwd)
+                ),
             )
         };
         let app = self.app.clone();
