@@ -50,6 +50,7 @@ import { userLine } from './user-name.ts';
 import type { RemoteThread, RemoteThreads } from './thread-index.ts';
 import type { SecretAnswer, SecretRequest } from './runner/approvals.ts';
 import { starterIn, type StartRequest } from './cross-runner.ts';
+import { senderPrefix } from './runner/nested.ts'; // hwt: send_message's not-found message
 import { SECRET_TIMEOUT_DEFAULT_MIN, SECRET_TIMEOUT_MAX_MIN } from './secrets.ts';
 import { cutSafely, firstLineSafely } from './safe-cut.ts';
 import { pickRunner } from './moves.ts';
@@ -141,8 +142,9 @@ export type RemoteControl = {
   move?: (p: { threadId: string; runnerId: string; runnerName: string; cwd?: string; accountId?: string }) => Promise<string>;
   // hwt: before a message to another runner's thread, watch it for the
   // reply (far-reports.ts addMessaged), as that runner's key can't message
-  // back. Answers an undo for a send that fails; undefined if not watched.
-  watchReply?: (p: { threadId: string; runnerId: string; runnerName: string; starter: string; by: PermissionMode; outside?: string }) => Promise<(() => void) | undefined>;
+  // back. Answers an undo for a send that fails; `elsewhere`, the thread
+  // here its replies already go to; undefined if not watched.
+  watchReply?: (p: { threadId: string; runnerId: string; runnerName: string; starter: string; by: PermissionMode; outside?: string }) => Promise<(() => void) | { elsewhere: string } | undefined>;
   // hwt: send to a full thread id this runner cannot list. The backend
   // allows it only when HWT_TAILNET_TRUST=send.
   trustSend?: (p: { threadId: string; text: string; ceiling?: PermissionMode; outside?: string; senderThreadId: string }) => Promise<{ queued?: boolean }>;
@@ -975,6 +977,20 @@ export function buildThreadbearTools(
   // One line whatever the title (an agent can rename its thread), and read
   // once, before any card, which shows it: what goes is what was allowed.
   const from = async (): Promise<string> => `${AGENT_MESSAGE_PREFIX}"${(await control.get(selfId)).title.replace(/\s+/g, ' ').trim()}" (${selfId.slice(0, 8)})]\n\n`;
+
+  // hwt: whether an agent in the thread with this short id messaged this
+  // one (its first line, senderPrefix), looking back 10 pages at most.
+  const messagedBy = async (id8: string): Promise<boolean> => {
+    let before: number | undefined;
+    for (let pages = 0; pages < 10; pages++) {
+      const page = await control.events(selfId, { beforeSeq: before, limit: 500 });
+      const evs = page.events as PersistedEvent[];
+      if (evs.some((e) => e.type === 'user.message' && senderPrefix(e.text) === id8)) return true;
+      if (!evs.length || page.firstSeq <= 1) return false;
+      before = page.firstSeq;
+    }
+    return false;
+  };
 
   // This thread's first message, which says who started it from another Mac
   // (cross-runner.ts startedHeader).
@@ -2897,8 +2913,18 @@ export function buildThreadbearTools(
           // an agent's message if the backend allows; otherwise the refusal
           // is said as itself, not as a missing id.
           if (opts.remote?.()?.trustSend && asked.length >= 36) return { id: asked, unlisted: true as const };
-          // hwt: a whole id it can't see may be on another machine this key can't reach.
-          if (asked.length >= 36) throw new Error(`No thread with id ${asked} here. If it's on another machine, this runner may not be able to reach it: when that thread messaged this one, the main Mac passes the reply you end this turn with back to it, so put your answer in your reply.`);
+          // hwt: a whole id it can't see may be on another machine this key
+          // can't reach. The main Mac passes the reply back only to a thread
+          // that messaged this one; a typo or a deleted thread is just not
+          // here (19 Dec review, finding 14).
+          if (asked.length >= 36) {
+            const sentHere = await messagedBy(asked.slice(0, 8)).catch(() => false);
+            throw new Error(
+              sentHere
+                ? `No thread with id ${asked} here: it's on another machine this runner can't reach. It messaged this thread, so the main Mac passes the reply you end this turn with back to it: put your answer in your reply.`
+                : `No thread with id ${asked} here, and no message in this thread came from it. list_threads shows the threads this runner can reach.`,
+            );
+          }
           throw e;
         });
         const id = hit.id;
@@ -2935,8 +2961,12 @@ export function buildThreadbearTools(
           // hwt: its reply comes back here by itself, at no more than this
           // thread has now, since that runner may not be able to message back.
           let undo: (() => void) | undefined;
+          // hwt: its replies already go to another thread here (19 Dec review, finding 8).
+          let elsewhere = '';
           try {
-            undo = await remote.watchReply?.({ threadId: id, runnerId: far.t.runnerId, runnerName: far.runner, starter: selfId, by: sender?.mode ?? 'full', ...(mark ? { outside: mark } : {}) });
+            const w = await remote.watchReply?.({ threadId: id, runnerId: far.t.runnerId, runnerName: far.runner, starter: selfId, by: sender?.mode ?? 'full', ...(mark ? { outside: mark } : {}) });
+            if (typeof w === 'function') undo = w;
+            else if (w) elsewhere = ` Its replies go back to thread ${w.elsewhere.slice(0, 8)} here, which messaged or started it first, not to this one: read_thread it there for the answer.`;
           } catch {
             undo = undefined;
           }
@@ -2952,8 +2982,8 @@ export function buildThreadbearTools(
             undo?.();
             throw e;
           }
-          if (r?.queued) return `Queued for ${id.slice(0, 8)} "${far.t.title}" on ${far.runner}, which hasn't picked it up yet (it may be busy restarting or asleep). It gets it when it next checks in.`;
-          return `Sent to ${id.slice(0, 8)} "${far.t.title}" on ${far.runner}.`;
+          if (r?.queued) return `Queued for ${id.slice(0, 8)} "${far.t.title}" on ${far.runner}, which hasn't picked it up yet (it may be busy restarting or asleep). It gets it when it next checks in.${elsewhere}`;
+          return `Sent to ${id.slice(0, 8)} "${far.t.title}" on ${far.runner}.${elsewhere}`;
         }
         const sent = (await control.send(id, head + text, [], { ceiling, sender: { threadId: selfId, mode: sender?.mode ?? 'full' }, ...(mark ? { outside: mark } : {}) })) as { turnId: string; held?: boolean };
         // A report to the thread that started this one, kept until its

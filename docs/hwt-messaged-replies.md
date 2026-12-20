@@ -20,9 +20,31 @@ the cloud box, can't message the Mac's threads back.
   backend lags the other runner, so a turn that had ended before the message
   can still be arriving (19 Dec 2026 review, finding 3).
 - Once that turn has ended, its reply goes to the starter as an agent's
-  message ("where this thread messaged it"), and the watch ends. If the turn
-  is no longer on the newest page of rows, it's read on from the line. If the
-  message never reaches a turn there, the watch is dropped after a week.
+  message ("where this thread messaged it"). If the turn is no longer on the
+  newest page of rows, it's read on from the line. If the message never
+  reaches a turn there, the watch is dropped after a week.
+- Each message the starter sends owes a reply (19 Dec 2026 review, finding
+  8). A second message while the first is still owed adds one to the watch
+  rather than finding it and getting nothing. One turn answers every message
+  that went into it, so two messages steered into the same running turn get
+  one reply; messages that start turns of their own get one each. The watch
+  ends once none is owed. A send that fails takes its message back off.
+  The counts only go up (sent, answered, failed), so a message sent while the
+  Mac is reading that thread isn't lost when the read is written back.
+- A thread here other than the watch's starter that messages the thread is
+  told in the send result that the replies go back to the starter (a watch is
+  never taken over), so it reads the thread there for its answer. A thread the
+  Mac started there already gets every turn's reply, so its own messages need
+  nothing more.
+- A watch that can't be made (the backend can't be read) is logged, and the
+  message goes without the line saying its reply comes back.
+
+## A thread id that isn't on this runner
+
+On the other runner, `send_message` to a whole thread id it can't find says
+the main Mac passes the reply back only when a message in this thread came
+from that thread (its first line names the id). Otherwise it just says the
+thread isn't here, as a typo or a deleted thread would be.
 
 ## Holds from outside content
 
@@ -53,5 +75,6 @@ sides.
 
 ## Tests
 
-`runner/test/unit/far-reports.test.ts` (the tests marked hwt) and
-`runner/test/unit/hwt-not-held.test.ts`.
+`runner/test/unit/far-reports.test.ts` (the tests marked hwt),
+`runner/test/unit/hwt-not-held.test.ts` and
+`runner/test/unit/hwt-messaged-sends.test.ts`.

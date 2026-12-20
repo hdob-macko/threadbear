@@ -63,14 +63,26 @@ type Rec = {
   // When replies were passed on lately, to cap them.
   sends?: number[];
   // hwt: watched because an agent here messaged it, not because this Mac
-  // started it. It owes the one turn its message went into: the one with
-  // the message's row (after afterSeq, the thread's newest row as it went),
-  // kept as owedTurn once found. The watch ends with that turn's reply.
+  // started it. It owes the turn its message went into: the one with the
+  // message's row (after afterSeq, the thread's newest row as it went),
+  // kept as owedTurn once found. Each message its starter sends owes a
+  // reply (asked; a send that failed, failed): one turn answers every one
+  // that went into it (answered), and the watch ends once none is owed.
   messaged?: true;
   afterSeq?: number;
   owedTurn?: string;
   owedSeq?: number;
+  asked?: number;
+  answered?: number;
+  failed?: number;
 };
+
+// hwt: replies a messaged watch still owes (a watch from before counts had one).
+const owedOf = (r: Rec) => (r.asked ?? 1) - (r.answered ?? 0) - (r.failed ?? 0);
+
+// hwt: what addMessaged answers: an undo for a send that then fails, or the
+// thread already watched for another thread here, whose replies go there.
+export type MessagedWatch = (() => void) | { elsewhere: string };
 
 // A message row as the backend keeps it (relay.ts RelayRow).
 export type FarRow = { seq: number; role: string; text: string; origin?: string; turn?: string; toolKind?: string; summary?: boolean; plan?: boolean };
@@ -211,23 +223,54 @@ export class FarReports {
 
   /**
    * hwt: an agent here is about to message another runner's thread, which
-   * can't message back (a runner key). Watches it for the one reply that
+   * can't message back (a runner key). Watches it for the reply that
    * follows: its newest row now is the line, read before the message goes.
-   * Answers an undo for a send that fails, or undefined when it's already
-   * watched (that watch keeps its starter, as add's does).
+   * Answers an undo for a send that fails. A thread already watched keeps
+   * its starter, as add's does: its next message from that starter owes
+   * one more reply, and another thread here is told where they go.
    */
-  async addMessaged(p: { threadId: string; runnerId?: string; runnerName: string; starter: string; by: PermissionMode; outside?: string }): Promise<(() => void) | undefined> {
-    if (this.read().has(p.threadId)) return undefined;
-    const rows = await this.deps.rows(p.threadId);
+  async addMessaged(p: { threadId: string; runnerId?: string; runnerName: string; starter: string; by: PermissionMode; outside?: string }): Promise<MessagedWatch> {
+    const had = this.read().get(p.threadId);
+    if (had) return this.again(had, p.starter);
+    let rows: FarRow[];
+    try {
+      rows = await this.deps.rows(p.threadId);
+    } catch (e) {
+      // Said here, as the send goes on without the watch (19 Dec review, finding 8).
+      this.deps.log.warn("couldn't watch another runner's thread for the reply to a message, so it won't come back by itself", { threadId: p.threadId, starter: p.starter, error: String((e as Error)?.message ?? e) });
+      throw e;
+    }
     const afterSeq = rows.reduce((m, r) => Math.max(m, r.seq), 0);
-    if (this.read().has(p.threadId)) return undefined;
+    const now = this.read().get(p.threadId);
+    if (now) return this.again(now, p.starter);
     // Holds are read from its first row, as add's: an email that held it
     // back before the message still holds back what it says now.
-    this.write({ ...p, notesSeq: 0, at: this.deps.now(), messaged: true, afterSeq });
-    return () => {
-      const now = this.read().get(p.threadId);
-      if (now?.messaged && now.starter === p.starter && !now.sentTurn) this.write(undefined, p.threadId);
-    };
+    this.write({ ...p, notesSeq: 0, at: this.deps.now(), messaged: true, afterSeq, asked: 1 });
+    return () => this.unsent(p.threadId, p.starter);
+  }
+
+  // hwt: a message to a thread already watched (19 Dec review, finding 8).
+  // Its starter's: one reply more is owed, or none if every turn's comes
+  // back already (this Mac started it). Another thread's: told where the
+  // replies go, as a watch can't be taken over.
+  private again(rec: Rec, starter: string): MessagedWatch {
+    if (rec.starter !== starter) return { elsewhere: rec.starter };
+    if (!rec.messaged) return () => {};
+    rec.asked = (rec.asked ?? 1) + 1;
+    rec.at = this.deps.now();
+    rec.nextAt = 0;
+    this.write(rec);
+    return () => this.unsent(rec.threadId, starter);
+  }
+
+  // hwt: a send that failed once its watch was armed owes nothing; a watch
+  // owing nothing that never passed a reply on goes.
+  private unsent(threadId: string, starter: string): void {
+    const rec = this.read().get(threadId);
+    if (!rec?.messaged || rec.starter !== starter) return;
+    rec.failed = (rec.failed ?? 0) + 1;
+    if (owedOf(rec) <= 0 && !rec.answered) this.write(undefined, threadId);
+    else this.write(rec);
   }
 
   /**
@@ -271,7 +314,20 @@ export class FarReports {
     const seqs = rows.filter((r) => r.turn === turn).map((r) => r.seq);
     const outside = (typeof rec.outside === 'string' && rec.outside ? rec.outside : undefined) ?? this.heldFor(rec, turn, Math.min(...seqs), Math.max(...seqs), true);
     this.deps.deliver(rec.starter, farReportText({ title: title ?? 'a thread', threadId: rec.threadId, runnerName: rec.runnerName, reply, messaged: true }), ceilingMode(rec.by), outside);
-    return false;
+    // This turn answers every message of its starter's that went into it.
+    // One sent since owes a reply of its own: the line moves past this turn
+    // and the watch goes on (19 Dec review, finding 8).
+    const id8 = rec.starter.slice(0, 8);
+    const after = rec.afterSeq ?? 0;
+    const into = rows.filter((r) => r.turn === turn && r.role === 'user' && r.seq > after && senderPrefix(r.text) === id8).length;
+    rec.answered = (rec.answered ?? 0) + Math.max(1, into);
+    rec.sentTurn = turn;
+    rec.afterSeq = Math.max(after, ...seqs);
+    delete rec.owedTurn;
+    delete rec.owedSeq;
+    delete rec.pending;
+    rec.at = now;
+    return owedOf(rec) > 0;
   }
 
   // hwt: the turn a messaged thread owes, rows enough for its reply and
@@ -284,7 +340,8 @@ export class FarReports {
     const after = rec.afterSeq ?? 0;
     const id8 = rec.starter.slice(0, 8);
     const take = (found: FarRow[]) => {
-      const r = rec.owedTurn ? undefined : found.find((x) => x.role === 'user' && x.seq > after && x.turn && senderPrefix(x.text) === id8);
+      // Not the turn last passed on: a row of it that reached the backend late is answered already.
+      const r = rec.owedTurn ? undefined : found.find((x) => x.role === 'user' && x.seq > after && x.turn && x.turn !== rec.sentTurn && senderPrefix(x.text) === id8);
       if (r) {
         rec.owedTurn = r.turn;
         rec.owedSeq = r.seq;
@@ -312,6 +369,25 @@ export class FarReports {
     return { turn, rows, ended: rows.some((r) => r.seq > owedSeq && r.turn && r.turn !== turn) };
   }
 
+  // hwt: a messaged watch as a look leaves it, with what was written while
+  // the look ran (19 Dec review, finding 8). A watch let go meanwhile (a
+  // send that failed) stays gone (tick); a message sent meanwhile still
+  // owes its reply, so the watch stays; one owing nothing goes. Sends and
+  // failed sends only ever go up, so the larger count stands.
+  private mergeOwed(rec: Rec, now: Rec, keep: boolean): boolean {
+    if (now.messaged && now.starter === rec.starter) {
+      const more = (now.asked ?? 1) > (rec.asked ?? 1);
+      rec.asked = Math.max(rec.asked ?? 1, now.asked ?? 1);
+      rec.failed = Math.max(rec.failed ?? 0, now.failed ?? 0);
+      if (more) {
+        rec.at = Math.max(rec.at, now.at);
+        rec.nextAt = 0;
+        keep = true;
+      }
+    }
+    return keep && owedOf(rec) > 0;
+  }
+
   watching(): string[] {
     return [...this.read().keys()];
   }
@@ -327,11 +403,15 @@ export class FarReports {
         if (!rec || (rec.nextAt ?? 0) > this.deps.now()) continue;
         const before = mark(rec);
         try {
-          const keep = await this.look(rec, before);
+          let keep = await this.look(rec, before);
           // What another process (a handover's other runner) passed on
           // meanwhile stands: this look's view of it is old.
           const now = this.read().get(id);
           if (now && mark(now) !== before && mark(now) !== mark(rec)) continue;
+          if (rec.messaged) {
+            if (!now) continue;
+            keep = this.mergeOwed(rec, now, keep); // hwt
+          }
           if (keep) this.write(rec);
           else this.write(undefined, rec.threadId);
         } catch (e) {

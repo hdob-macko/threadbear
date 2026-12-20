@@ -5,7 +5,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import path from 'node:path';
-import { FarReports, farReportText, replyOf, turnsOf, ROWS, type FarRow } from '../../src/far-reports.ts';
+import { FarReports, farReportText, replyOf, turnsOf, ROWS, type FarRow, type MessagedWatch } from '../../src/far-reports.ts';
 import { HWT_NOT_HELD } from '../../src/hwt/not-held.ts';
 import { AGENT_MESSAGE_PREFIX, sentByAgent } from '../../src/protocol.ts';
 import { senderPrefix } from '../../src/runner/nested.ts';
@@ -42,6 +42,10 @@ function fake(dir = tmpDir('far-reports')) {
     goneBefore: 0,
     // How many rows the newest page holds (the backend's: ROWS).
     newest: Infinity,
+    warnings: [] as string[],
+    // Run once as the newest page is read (another send meanwhile), then cleared.
+    duringRows: undefined as (() => Promise<unknown>) | undefined,
+    failRows: false,
   };
   const make = () =>
     new FarReports({
@@ -51,7 +55,14 @@ function fake(dir = tmpDir('far-reports')) {
         return s.row;
       },
       // The newest page has no notes, as the backend's (relay.ts, notes).
-      rows: async () => s.rows.filter((r) => r.role !== 'note').slice(-s.newest),
+      rows: async () => {
+        if (s.failRows) throw new Error('backend down');
+        const page = s.rows.filter((r) => r.role !== 'note').slice(-s.newest);
+        const during = s.duringRows;
+        s.duringRows = undefined;
+        await during?.();
+        return page;
+      },
       rowsAfter: async (_id, after) => {
         s.pagesRead++;
         // Rows the backend let go between the two reads.
@@ -66,7 +77,7 @@ function fake(dir = tmpDir('far-reports')) {
         sent.push({ to, text, ...(outside ? { outside } : {}) });
       },
       active: () => s.active,
-      log: { warn: () => {} },
+      log: { warn: (msg) => void s.warnings.push(msg) },
       now: () => s.now,
     });
   const set = (status: string, at: string, rows: FarRow[]) => {
@@ -572,13 +583,105 @@ test("a messaged thread's runner saying nothing holds it back lets the reply go 
   assert.equal(await run([{ seq: 801, role: 'user', text: `${AGENT_MESSAGE_PREFIX}"Router" (aaaaaaaa)]\n\n${HWT_NOT_HELD}`, turn: 't8' }]), 'outside');
 });
 
+const undoOf = (w: MessagedWatch): (() => void) => {
+  assert.equal(typeof w, 'function', 'watched');
+  return w as () => void;
+};
+
 test("a messaged watch is undone when the send fails, and never takes over another thread's watch", async () => {
   const f = fake();
   const fr = f.make();
   f.set('idle', '2026-11-20T10:00:00Z', turn(1, ['Old.']));
-  const undo = await fr.addMessaged({ threadId: 'fa06ffff-0000', runnerName: 'Cloud box', starter: 'starter1', by: 'full' });
-  undo!();
+  undoOf(await fr.addMessaged({ threadId: 'fa06ffff-0000', runnerName: 'Cloud box', starter: 'starter1', by: 'full' }))();
   assert.deepEqual(fr.watching(), []);
   fr.add({ threadId: 'fa07aaaa-0000', runnerName: 'Pixel', starter: 'starter1', by: 'full' });
-  assert.equal(await fr.addMessaged({ threadId: 'fa07aaaa-0000', runnerName: 'Pixel', starter: 'other', by: 'full' }), undefined);
+  // Another thread here is told where the replies go (19 Dec review, finding 8).
+  assert.deepEqual(await fr.addMessaged({ threadId: 'fa07aaaa-0000', runnerName: 'Pixel', starter: 'other', by: 'full' }), { elsewhere: 'starter1' });
+  // Its starter's message: every turn's reply comes back already.
+  undoOf(await fr.addMessaged({ threadId: 'fa07aaaa-0000', runnerName: 'Pixel', starter: 'starter1', by: 'full' }))();
+  assert.deepEqual(fr.watching(), ['fa07aaaa-0000']);
+});
+
+// 19 Dec review, finding 8: a second message from the same thread found the
+// watch, and the first reply ended it, so the second's answer never came.
+test('two messages from one thread there each get their answer: in turns of their own, or one turn for both', async () => {
+  // Their own turns, both sent before either is answered.
+  {
+    const { f, fr, watch } = messagedFake();
+    f.set('idle', '2026-11-20T10:00:00Z', turn(1, ['Old.']));
+    await watch();
+    await watch();
+    f.set('idle', '2026-11-20T10:01:00Z', [...turn(1, ['Old.']), ...asked(2, ['First answer.'])]);
+    await f.tick(fr);
+    await f.tick(fr);
+    assert.deepEqual(f.sent.map((x) => x.text.split('\n\n').at(-1)), ['First answer.']);
+    assert.deepEqual(fr.watching(), ['fa05eeee-0000'], 'the second is still owed');
+    f.set('idle', '2026-11-20T10:02:00Z', [...f.s.rows, ...asked(3, ['Second answer.'])]);
+    await f.tick(fr);
+    await f.tick(fr);
+    await f.tick(fr);
+    assert.deepEqual(f.sent.map((x) => x.text.split('\n\n').at(-1)), ['First answer.', 'Second answer.']);
+    assert.deepEqual(fr.watching(), [], 'none owed now');
+  }
+  // Both steered into one running turn there: one reply answers both.
+  {
+    const { f, fr, watch } = messagedFake();
+    f.set('running', '2026-11-20T10:00:00Z', turn(2, ['Working on it.']));
+    await watch();
+    await watch();
+    const into: FarRow[] = [
+      { seq: 215, role: 'user', text: ASKED, turn: 't2' },
+      { seq: 216, role: 'user', text: ASKED, turn: 't2' },
+      { seq: 220, role: 'assistant', text: 'Both answered.', turn: 't2' },
+    ];
+    f.set('idle', '2026-11-20T10:01:00Z', [...turn(2, ['Working on it.']), ...into]);
+    await f.tick(fr);
+    await f.tick(fr);
+    assert.deepEqual(f.sent.map((x) => x.text.split('\n\n').at(-1)), ['Both answered.']);
+    assert.deepEqual(fr.watching(), []);
+    // A later turn there goes nowhere, even one that row reached the backend late with.
+    f.set('idle', '2026-11-20T10:05:00Z', [...f.s.rows, { seq: 217, role: 'user', text: ASKED, turn: 't2' }, ...turn(3, ['Unrelated.'])]);
+    await f.tick(fr);
+    await f.tick(fr);
+    assert.equal(f.sent.length, 1);
+  }
+});
+
+test('a second message that fails to send owes nothing, and the watch ends with the first answer', async () => {
+  const { f, fr, watch } = messagedFake();
+  f.set('idle', '2026-11-20T10:00:00Z', turn(1, ['Old.']));
+  await watch();
+  undoOf(await watch())();
+  f.set('idle', '2026-11-20T10:01:00Z', [...turn(1, ['Old.']), ...asked(2, ['The answer.'])]);
+  await f.tick(fr);
+  await f.tick(fr);
+  assert.equal(f.sent.length, 1);
+  assert.deepEqual(fr.watching(), []);
+});
+
+test('a message sent while the thread is being looked at still gets its answer', async () => {
+  const { f, fr, watch } = messagedFake();
+  f.set('idle', '2026-11-20T10:00:00Z', turn(1, ['Old.']));
+  await watch();
+  f.set('idle', '2026-11-20T10:01:00Z', [...turn(1, ['Old.']), ...asked(2, ['First answer.'])]);
+  await f.tick(fr);
+  // The look that passes the first answer on: the second message goes as it reads.
+  f.s.duringRows = () => watch();
+  await f.tick(fr);
+  assert.equal(f.sent.length, 1);
+  assert.deepEqual(fr.watching(), ['fa05eeee-0000'], "the look's write kept the message sent meanwhile");
+  f.set('idle', '2026-11-20T10:02:00Z', [...f.s.rows, ...asked(3, ['Second answer.'])]);
+  await f.tick(fr);
+  await f.tick(fr);
+  await f.tick(fr);
+  assert.deepEqual(f.sent.map((x) => x.text.split('\n\n').at(-1)), ['First answer.', 'Second answer.']);
+  assert.deepEqual(fr.watching(), []);
+});
+
+test("a send whose thread can't be read for its line says so in the log, and watches nothing", async () => {
+  const { f, fr, watch } = messagedFake();
+  f.s.failRows = true;
+  await assert.rejects(watch(), /backend down/);
+  assert.deepEqual(fr.watching(), []);
+  assert.match(f.s.warnings.join('\n'), /couldn't watch another runner's thread for the reply/);
 });
