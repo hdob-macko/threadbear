@@ -29,6 +29,8 @@ import { tmpDir } from '../helpers/tmp.ts';
 import { makePng } from '../helpers/png.ts';
 import fs from 'node:fs';
 import path from 'node:path';
+// hwt: our fork's scenarios, run at the end of this file.
+import { HWT_SCENARIOS } from '../helpers/hwt-scenarios.ts';
 
 test('phone reads review previews and submits a revision-checked answer through Convex', () => phoneReviewScenario());
 test('phone receives named questions and sends both choices in one review', () => phoneReviewScenario(true));
@@ -677,3 +679,8 @@ test('the phone and website see the Tasks strip, and their ticks untick and clos
   assert.ok(notes.includes('Closed with this thread: #1 Release notes page.'));
   await sync.stop();
 });
+
+// hwt: what our fork's features show (heyWebTeam), the same here, on another
+// Mac and on the phone (helpers/hwt-scenarios.ts, kept there so this file
+// merges cleanly with Mike's).
+for (const s of HWT_SCENARIOS) test(`hwt: the same on every route: ${s.name}`, s.run);
