@@ -15,11 +15,11 @@ import type { LoginChange, LoginChangeBy } from './protocol.ts';
 import type { ThreadRecord } from './store.ts';
 import { shortWhen } from './place-notes.ts';
 
-export const LOGIN_CHANGES_KEPT = 20;
+const LOGIN_CHANGES_KEPT = 20;
 
 // How a login change's note starts. The app never folds it into a turn's
 // work (RowContent::is_login_note in desktop/core): keep the two in step.
-export const LOGIN_CHANGED_START = 'Login changed: ';
+const LOGIN_CHANGED_START = 'Login changed: ';
 
 // A changedBy passed on by another runner, checked field by field; anything
 // else is no answer.
@@ -51,7 +51,7 @@ export function recordLoginChange(rec: Pick<ThreadRecord, 'loginChanges'>, chang
 
 // "from the phone or website", "by an agent in thread 1a2b3c4d", ...
 // `threadId`: the thread the change is to, so its own agent reads as such.
-export function changedByWords(by: LoginChangeBy, threadId?: string): string {
+function changedByWords(by: LoginChangeBy, threadId?: string): string {
   switch (by.kind) {
     case 'mac':
       return by.device === 'tb' ? 'from tb on the command line' : by.device === 'main Mac' ? 'from the main Mac' : 'from the Mac app';
