@@ -1,5 +1,8 @@
 // Correlate reports, never claims, retries or permissions. Workers can only
 // discover a per-session MCP outage after the router has started the job.
+// What counts as the same outage, what the leader says, and how to turn it
+// off: docs/hwt-worker-grouping.md.
+import { peekRunnerJson } from '../config.ts';
 import type { PersistedEvent } from '../protocol.ts';
 import type { Needs } from '../needs.ts';
 import type { Runner, ThreadState } from '../runner.ts';
@@ -51,6 +54,8 @@ function candidate(events: PersistedEvent[], headline: string, needs: Needs) {
 
 type Hit = NonNullable<ReturnType<typeof candidate>>;
 type Vote = 'GROUP' | 'SEPARATE' | undefined;
+// Which model answered, for the leader's note (19 Dec review, finding 6).
+type Decision = { vote: Vote; by?: 'jev' | 'local' };
 // Decision models through the Magpie hub on this server (loopback, no key):
 // group/decisions (Jev on OpenRouter) first, then group/decide (local LFM3,
 // then Swift). Only the matched diagnostic phrases leave this runner, never
@@ -77,18 +82,33 @@ async function local(a: Hit, b: Hit): Promise<Vote> {
       { role: 'user', content: context(a, b) }] }, 6000);
   return String(j?.choices?.[0]?.message?.content ?? '').trim().match(/^(GROUP|SEPARATE)\b/)?.[1] as Vote;
 }
-async function classify(a: Hit, b: Hit): Promise<Vote> {
-  try { return await jev(a, b); } catch { return local(a, b); }
+async function classify(a: Hit, b: Hit): Promise<Decision> {
+  try { return { vote: await jev(a, b), by: 'jev' }; } catch { return { vote: await local(a, b), by: 'local' }; }
+}
+
+// On unless runner.json says `"hwt": { "workerGrouping": false }` (19 Dec
+// review, finding 6: nothing turned it off short of a code change).
+function groupingOn(runner: Runner): boolean {
+  try {
+    return (peekRunnerJson(runner.cfg.home) as { hwt?: { workerGrouping?: unknown } }).hwt?.workerGrouping !== false;
+  } catch {
+    return true;
+  }
 }
 
 // The leader's normal thread record also persists the incident membership.
-export type WorkerGroup = { at: number; hit: Hit; ids: string[]; seq: number; account: string; dir: string };
+// `turn` is the leader's report turn, which must still be its last; a record
+// from before 20 Dec has `seq` instead, the seq its turn.completed was
+// guessed to get (19 Dec review, finding 7).
+export type WorkerGroup = { at: number; hit: Hit; ids: string[]; turn?: string; seq?: number; account: string; dir: string };
 // A vote asked for one report, and what to do once it's in if the report's
 // turn ended first (`late`).
-type Request = { group: WorkerGroup; hit: Hit; vote?: Vote; settled?: true; late?: () => void };
+type Request = { group: WorkerGroup; hit: Hit; vote?: Vote; by?: Decision['by']; settled?: true; late?: () => void };
 export class WorkerBlockers {
   private votes = new WeakMap<ThreadState, Request>();
-  decide = classify;
+  // Reports grouped as their turn ended, counted once runner.ts archives them.
+  private joining = new WeakMap<ThreadState, { head: ThreadState; entry: Request }>();
+  decide: (a: Hit, b: Hit) => Promise<Vote | Decision> = classify;
   // Start the decision when the agent reports its result. Revalidate all
   // evidence at completion. Never block the runner waiting for a model: a
   // vote still out when the turn ends leaves the report visible, and it's
@@ -96,18 +116,19 @@ export class WorkerBlockers {
   // finding 4: a late veto was ignored).
   evaluate(runner: Runner, st: ThreadState, needs: Needs, now: number, prepare = false): string | undefined {
     const { rec, rt } = st;
-    const end = rt.turn?.endTurn;
-    if (!workerDir.test(rec.cwd) || rec.lastTurnCompletedSeq || rec.lastSeq > 160 || !idleEnough(st) || !end ||
-        rt.turn?.interruptRequested || end.archive || end.snooze || end.waitFor || end.waitForRuns) return;
+    const turn = rt.turn;
+    const end = turn?.endTurn;
+    if (!workerDir.test(rec.cwd) || rec.lastTurnCompletedSeq || rec.lastSeq > 160 || !idleEnough(st) || !turn || !end ||
+        turn.interruptRequested || end.archive || end.snooze || end.waitFor || end.waitForRuns || !groupingOn(runner)) return;
     const hit = candidate(runner.events(rec.id, { limit: 160 }).events, String(end.headline ?? ''), needs);
     if (!hit) return;
     const head = Array.from(runner.threads.values()).find(h => {
       const g = h.rec.workerGroup;
-      return g && h !== st && g.hit.cause === hit.cause && g.account === rec.accountId && g.dir === rec.cwd && leads(h, g, now);
+      return g && h !== st && g.hit.cause === hit.cause && g.account === rec.accountId && g.dir === rec.cwd && leads(runner, h, g, now);
     });
     const g = head?.rec.workerGroup;
     if (!head || !g) {
-      if (!prepare) rec.workerGroup = { at: now, hit, ids: [hit.inc], seq: rec.lastSeq + 1, account: rec.accountId, dir: rec.cwd };
+      if (!prepare) rec.workerGroup = { at: now, hit, ids: [hit.inc], turn: turn.turnId, account: rec.accountId, dir: rec.cwd };
       return;
     }
     if (g.ids.includes(hit.inc)) return;
@@ -115,8 +136,10 @@ export class WorkerBlockers {
     if (!entry || entry.group !== g || entry.hit.symptom !== hit.symptom) {
       const request: Request = { group: g, hit };
       this.votes.set(st, request);
-      const settle = (v: Vote) => {
-        request.vote = v;
+      const settle = (v: Vote | Decision) => {
+        const d: Decision = v && typeof v === 'object' ? v : { vote: v };
+        request.vote = d.vote;
+        if (d.by) request.by = d.by;
         request.settled = true;
         const late = request.late;
         request.late = undefined;
@@ -132,8 +155,22 @@ export class WorkerBlockers {
       return;
     }
     if (!groups(entry, hit)) return;
-    join(runner, head, g, hit, rec.id, entry.vote);
+    // Counted under the leader once it's put away (archived), not before: a
+    // turn that starts first keeps it out (19 Dec review, finding 14).
+    this.joining.set(st, { head, entry });
     return head.rec.id;
+  }
+
+  // runner.ts, as it archives a report evaluate grouped: the leader counts
+  // it now, if it still leads that group.
+  archived(runner: Runner, st: ThreadState): void {
+    const p = this.joining.get(st);
+    this.joining.delete(st);
+    if (!p || !st.rec.archivedAt) return;
+    const { head, entry } = p;
+    const g = entry.group;
+    if (runner.threads.get(head.rec.id) !== head || head.rec.workerGroup !== g || !leads(runner, head, g, runner.clock.now()) || g.ids.includes(entry.hit.inc)) return;
+    join(runner, head, g, entry.hit, st.rec.id, entry);
   }
 
   // The vote came in after the report's turn ended, which left it visible.
@@ -143,14 +180,14 @@ export class WorkerBlockers {
   private late(runner: Runner, st: ThreadState, head: ThreadState, entry: Request): void {
     const { group: g, hit } = entry;
     const { rec, rt } = st;
-    if (!groups(entry, hit) || runner.stopping || this.votes.get(st) !== entry) return;
+    if (!groups(entry, hit) || runner.stopping || this.votes.get(st) !== entry || !groupingOn(runner)) return;
     if (runner.threads.get(rec.id) !== st || rt.turn || rec.status !== 'idle' || !idleEnough(st) || !rec.lastTurnCompletedSeq || rec.lastSeq > 160 ||
         rec.accountId !== g.account || rec.cwd !== g.dir || runner.events(rec.id, { limit: 160 }).events.filter(e => e.type === 'user.message').length !== 1) return;
-    if (runner.threads.get(head.rec.id) !== head || head.rec.workerGroup !== g || !leads(head, g, runner.clock.now()) || g.ids.includes(hit.inc)) return;
+    if (runner.threads.get(head.rec.id) !== head || head.rec.workerGroup !== g || !leads(runner, head, g, runner.clock.now()) || g.ids.includes(hit.inc)) return;
     // Put away first: if that fails, the leader isn't told about it.
     runner.emit(st, { type: 'system.note', text: `Same Executor blocker reported in thread ${head.rec.id}. The Event Inbox task is unchanged.` });
     runner.update({ threadId: rec.id, archived: true, archivedBy: 'agent', noted: true });
-    join(runner, head, g, hit, rec.id, entry.vote);
+    join(runner, head, g, hit, rec.id, entry);
   }
 }
 // Exact listing failures have two independent signals even if local
@@ -159,15 +196,23 @@ function groups(entry: Request, hit: Hit) {
   return entry.vote === 'GROUP' || (!entry.vote && hit.cause === 'list');
 }
 // Whether a thread still leads its group: its first report's turn is its
-// last, and it's idle in the inbox inside the window.
-function leads(h: ThreadState, g: WorkerGroup, now: number) {
-  return now >= g.at && now - g.at < WINDOW && h.rec.accountId === g.account && h.rec.cwd === g.dir &&
-    h.rec.lastTurnCompletedSeq === g.seq && !h.rt.turn && h.rec.status === 'idle' && idleEnough(h);
+// last, and it's idle in the inbox inside the window. That turn by its id,
+// read from its turn.completed: anything a release emits between the hook
+// and turn.completed would put a guessed seq out (19 Dec review, finding 7).
+function leads(runner: Runner, h: ThreadState, g: WorkerGroup, now: number) {
+  if (!(now >= g.at && now - g.at < WINDOW && h.rec.accountId === g.account && h.rec.cwd === g.dir &&
+      !h.rt.turn && h.rec.status === 'idle' && idleEnough(h))) return false;
+  const done = h.rec.lastTurnCompletedSeq;
+  if (!g.turn) return done === g.seq;
+  const e = done ? runner.events(h.rec.id, { afterSeq: done - 1, limit: 1 }).events[0] : undefined;
+  return e?.type === 'turn.completed' && e.seq === done && e.turnId === g.turn;
 }
-// The leader's note, title and count for one more report.
-function join(runner: Runner, head: ThreadState, g: WorkerGroup, hit: Hit, id: string, vote: Vote) {
+// The leader's note, title and count for one more report, saying which
+// model voted to group it, if one did (19 Dec review, finding 6).
+function join(runner: Runner, head: ThreadState, g: WorkerGroup, hit: Hit, id: string, entry: Request) {
   const n = g.ids.length + 1;
-  const decision = vote === 'GROUP' ? 'model vote' : 'matching tool-list failures';
+  const who = entry.by === 'jev' ? 'Jev on OpenRouter' : entry.by === 'local' ? 'the local model' : 'a model';
+  const decision = entry.vote === 'GROUP' ? `${who} voted to group them` : 'matching tool-list failures';
   runner.emit(head, { type: 'system.note', text: `Same Executor failure, ${n} tasks affected (${decision}). ${hit.inc} is in archived thread ${id}. Each task stays separate in Event Inbox. Any reply here applies only to the original task.` });
   head.rec.title = `Executor worker ${hit.cause === 'list' ? 'tools unavailable' : 'connection failed'} · ${n} tasks blocked`;
   head.rec.titleSet = true;

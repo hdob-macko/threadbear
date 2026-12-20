@@ -1,5 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import path from 'node:path';
 import { makeHarness } from '../helpers/fakes.ts';
 import { evidence } from '../../src/hwt/worker-blockers.ts';
 
@@ -99,7 +101,7 @@ test('a vote in after the turn ends: a late veto keeps the report, a late group 
   await settle();
   assert.ok(h.runner.get(c).archivedAt);
   assert.match(h.runner.get(head).title, /2 tasks blocked/);
-  assert.ok(h.events(head).some(e => e.type === 'system.note' && e.text.includes(c) && e.text.includes('(model vote)')));
+  assert.ok(h.events(head).some(e => e.type === 'system.note' && e.text.includes(c) && e.text.includes('(a model voted to group them)')));
   assert.ok(h.events(c).some(e => e.type === 'system.note' && e.text.includes(`reported in thread ${head}`)));
 
   // Inference down, and only found out late: exact tool-list evidence still groups.
@@ -126,4 +128,69 @@ test('a late group leaves a report that has moved on since its turn ended', asyn
   assert.ok(!h.runner.get(b).archivedAt);
   assert.doesNotMatch(h.runner.get(head).title, /tasks blocked/);
   assert.ok(!h.events(head).some(e => e.type === 'system.note' && e.text.includes(b)));
+});
+
+// 19 Dec 2026 review, finding 6: no off switch, and the note called any
+// vote the local model's though Jev on OpenRouter answers first.
+test("runner.json's hwt.workerGrouping false leaves every report visible", async () => {
+  const {h,report,calls} = fixture();
+  fs.writeFileSync(path.join(h.runner.cfg.home, 'runner.json'), JSON.stringify({ hwt: { workerGrouping: false } }));
+  await report('first');
+  assert.ok(!h.runner.get(await report('b')).archivedAt);
+  assert.equal(calls(), 0, 'no model asked');
+  assert.equal(h.runner.list().length, 2);
+});
+
+test("the leader's note says which model voted to group a report", async () => {
+  for (const [by, words] of [['jev', 'Jev on OpenRouter voted to group them'], ['local', 'the local model voted to group them']] as const) {
+    const {h,report} = fixture();
+    h.runner.workerBlockers.decide = async () => ({ vote: 'GROUP', by });
+    const head = await report('first');
+    const b = await report('b');
+    assert.ok(h.runner.get(b).archivedAt);
+    assert.ok(h.events(head).some(e => e.type === 'system.note' && e.text.includes(b) && e.text.includes(`(${words})`)), words);
+  }
+});
+
+// Finding 7: the leader's turn was a guess at the seq its turn.completed
+// would get, so anything emitted between the hook and it stopped grouping.
+test('grouping holds when something is said between the report and its turn ending', async () => {
+  const {h,report} = fixture();
+  const wb = h.runner.workerBlockers;
+  const evaluate = wb.evaluate.bind(wb);
+  wb.evaluate = (runner, st, needs, now, prepare) => {
+    const r = evaluate(runner, st, needs, now, prepare);
+    if (!prepare) runner.emit(st, { type: 'system.note', text: 'Something a later release says here.' });
+    return r;
+  };
+  const head = await report('first');
+  assert.ok(h.runner.get(await report('b')).archivedAt);
+  assert.match(h.runner.get(head).title, /2 tasks blocked/);
+});
+
+// Finding 14: the leader said a report was in an archived thread before
+// the archive, which a card still open (or a queued message) stops.
+test("a grouped report that isn't put away isn't counted by its leader", async () => {
+  const {h,report} = fixture();
+  const wb = h.runner.workerBlockers;
+  const evaluate = wb.evaluate.bind(wb);
+  let hold = false;
+  wb.evaluate = (runner, st, needs, now, prepare) => {
+    const r = evaluate(runner, st, needs, now, prepare);
+    // A card that outlives the turn keeps it from being archived.
+    if (!prepare && r && hold) st.rt.approvals.set('card', {} as never);
+    return r;
+  };
+  const head = await report('first');
+  hold = true;
+  const b = await report('b');
+  assert.ok(!h.runner.get(b).archivedAt);
+  assert.ok(!h.events(head).some(e => e.type === 'system.note' && e.text.includes(b)));
+  assert.doesNotMatch(h.runner.get(head).title, /tasks blocked/);
+  h.runner.threads.get(b)!.rt.approvals.clear();
+  hold = false;
+  // The next one is counted as the second.
+  const c = await report('c');
+  assert.ok(h.runner.get(c).archivedAt);
+  assert.match(h.runner.get(head).title, /2 tasks blocked/);
 });

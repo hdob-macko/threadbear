@@ -5114,6 +5114,7 @@ export class Runner {
     if (archive && !rt.turn && !(reviewEnded && (rec.queue.length || rec.finished?.retryReview)) && !rec.archivedAt && !this.stopping) {
       this.emit(st, { type: 'system.note', text: groupedUnder ? `Same Executor blocker reported in thread ${groupedUnder}. The Event Inbox task is unchanged.` : 'Archived, as the agent was asked to once it had finished.' });
       this.update({ threadId: rec.id, archived: true, archivedBy: 'agent', noted: true });
+      if (groupedUnder) this.workerBlockers.archived(this, st); // hwt: the leader counts it once it's put away
     }
     if (waitFor && !rt.turn && !rec.archivedAt && !this.stopping) this.waitOn(st, waitFor, snooze, turn.endTurnBy, undefined, Array.isArray(turn.endTurn?.waitFor) ? turn.waitSeqs?.get(turn.endTurn.waitFor) : undefined);
     else if (forRuns && !rt.turn && !rec.archivedAt && !this.stopping) this.waitRuns(st, forRuns, snooze);
