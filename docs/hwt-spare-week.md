@@ -50,9 +50,10 @@ take it all out, drop `usage-twins.ts` and its test, the two `// hwt:` lines
 in `limit-recheck.ts`, the `stalled` dep in `main.ts`, and revert `spare-week.ts`.
 
 Not fixed: a Team-only "Weekly Fable" window that the old copying left on
-claude-4 stays until it resets (26 Dec 01:00Z) and could cause one stray nudge
-on 25 Dec; Skip it. Claude readings don't replace a login's whole window list
-(`full` is false for Claude), so it doesn't clear sooner.
+claude-4 stays until it resets (26 Dec 01:00Z). Claude readings don't replace a
+login's whole window list (`full` is false for Claude), so it doesn't clear
+sooner. Since claude-4 got a Magpie pool (20 Dec, below) it can't cause a nudge:
+a model's own week alone doesn't nudge a login that goes through a pool.
 
 ## Does the alert read Magpie? No. Do its jobs run through Magpie? Yes (20 Dec)
 
@@ -104,23 +105,25 @@ the `magpie` login's model list like any pool.
 | claude-main, claude-1 | harry@, the personal plan (not harry@'s Team seat) | `group/claude-harry-only`, "Claude harry@ only" |
 | claude-2 | team@, the Team seat | `group/claude-team-only`, "Claude team@ only" |
 | claude-3 | info@, the Team seat | `group/claude-info-only`, "Claude info@ only" |
-| claude-4 | info@'s personal Pro plan | none: that plan isn't signed in to Magpie |
+| claude-4 | info@, the personal Pro plan (not info@'s Team seat) | `group/claude-info-personal-only`, "Claude info@ personal only" |
 
 Each pool's member was confirmed against `magpie accounts claude --json` and
 `magpie group <id>` on the hub (harry-core) on 20 Dec, and each pool answered
 one tiny turn, with the hub's own usage log showing which account served it.
 The groups were made with `magpie group add`; before that the hub's config was
 copied to `/home/magpie/config-backups/before-one-account-pools-20261220-211911/`
-on harry-core. Undo: `magpie group rm claude-harry-only` (and `-team-only`,
-`-info-only`). The pools are `listed no`, like the 25 older ones: `listed`
-would also list a pool's member models on their own, which isn't wanted here.
+on harry-core (and to `before-claude4-pool-20261220-232228/` before claude-4's).
+Undo: `magpie group rm claude-harry-only` (and `-team-only`, `-info-only`,
+`-info-personal-only`). The pools are `listed no`, like the 25 older ones:
+`listed` would also list a pool's member models on their own, which isn't
+wanted here.
 
 What puts a pool in Threadbear's model menu is the `magpie` login's own list,
 `modelPicker.options` in its `settings.json` (`~/.claude-magpie/settings.json`
 on the Mac). It's kept by hand, not read live from the hub, so a new pool needs
 a row there (`group/claude-harry-only[1m]`, label "Claude harry@ only", and so
-on; the three are in, with a backup beside the file named
-`settings.json.bak-20261220-one-account-pools`). The runner reads the list
+on; all four are in, with backups beside the file named
+`settings.json.bak-20261220-one-account-pools` and `-claude4-pool`). The runner reads the list
 again when it starts and when the model picker opens, and
 `tb rpc accounts.refreshModels '{}'` does the same. The `magpie` logins on
 harry-core and harry-main use a gateway key that names its groups, so they
@@ -131,7 +134,8 @@ can't use these pools; the alert only runs on the main Mac's runner.
 ```json
 "hwt": { "spareWeekVia": { "login": "magpie", "pools": {
   "claude-main": "group/claude-harry-only", "claude-1": "group/claude-harry-only",
-  "claude-2": "group/claude-team-only", "claude-3": "group/claude-info-only" } } }
+  "claude-2": "group/claude-team-only", "claude-3": "group/claude-info-only",
+  "claude-4": "group/claude-info-personal-only" } } }
 ```
 
 What the alert does with it (`hwt/spare-week-via.ts`):
@@ -148,7 +152,8 @@ What the alert does with it (`hwt/spare-week-via.ts`):
   and retry say it isn't on Magpie and still send its jobs to the pool
   (`here` in `brief`; the thread's real login and model come from `where`).
   Find work for it only takes the person back to an open thread.
-- **Set, and the login has no pool (claude-4):** nothing starts. A notice in
+- **Set, and the login has no pool** (none today; claude-4 until 20 Dec):
+  nothing starts. A notice in
   the app says why ("claude-4's week is about to go partly unused ... Nothing
   was started: claude-4 isn't on Magpie ..."), and Find work for it says the
   same. It never falls back to the raw login. The notice goes at each of the
@@ -187,16 +192,28 @@ Things to know:
 - claude-main and claude-1 are the same account and share a pool. claude-main
   goes through the hub itself, so its own readings are whichever account
   answered; an alert on it means little (below).
-- claude-4's plan isn't on the hub. Signing it in to Magpie would give it a
-  pool (`group/claude-info-personal-only`, say), a picker row and a line in
-  `pools`; that is Harry's call.
+- claude-4's plan (info@'s personal Pro) was signed in to the hub on 20 Dec at
+  Harry's ask, as its own account beside info@'s Team seat: the hub lists it
+  as `info@thegenderhormoneclinic.com · pro` (member `#a8e3fd47ea068d3b`), the
+  Team seat as `... · The GHC · team` (`#0a246017d744bba0`). Magpie warns that
+  Anthropic may act on an account it sees used outside its own apps; Harry
+  took that risk. It is in none of the hub's account groups, so a key limited
+  to one of them never uses it; a key with no account limit (the Mac's
+  `macbook` key, which the `magpie` login uses) can. Like every hub account, it
+  can also take over for plain `claude/...` callers when the active account
+  runs out. Opus with `[1m]` works on it: the test turn was served by it.
 
-To add a login: on the hub, `magpie group add "Claude x@ only"
-models=claude/claude-opus-5-5#<account id> routing=order stays=session` (the
-account id is the one `magpie group <existing pool>` shows for that account;
-check it names the right plan), try one tiny turn and read the hub's usage log
-for the account that served it (its `req` is the pool), add the picker row,
-then add `"<login>": "<pool id>"` under `pools` in `runner.json`.
+To add a login: on the hub, `magpie accounts add claude` (it prints a sign-in
+link and waits; Aside's agent signs in and picks the plan, and the browser's
+last address, `http://localhost:<port>/callback?...`, goes back to it, pasted
+at its prompt or straight through an `ssh -N -L <port>:127.0.0.1:<port>
+harry-core` tunnel from the Mac the browser is on). Then `magpie group add
+"Claude x@ only" models=claude/claude-opus-5-5#<account> routing=order
+stays=session`, where `<account>` is the name `magpie accounts claude` shows
+(stored as the account id; check `magpie group <id>` names the right plan).
+Try one tiny turn and read the hub's usage log for the account that served it
+(its `req` is the pool), add the picker row, then add `"<login>": "<pool id>"`
+under `pools` in `runner.json`.
 
 Files: `runner/src/hwt/spare-week-via.ts` (the route, `viaApplies`,
 `spendableThroughPool`, `onRoute`, the words), `runner/src/spare-week.ts`
