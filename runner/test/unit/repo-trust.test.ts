@@ -23,10 +23,13 @@ import { nullLogger } from '../../src/log.ts';
 import { IS_WINDOWS } from '../../src/platform.ts';
 
 // Until the clock has moved on, so what's written next has a later ctime
-// than what was just recorded (a trust's time).
+// than what was just recorded (a trust's time, a window's start). Linux
+// stamps ctime from a clock that moves once a tick (4 ms at HZ=250), so a
+// file written just now can carry a time a few ms before Date.now(): wait
+// past a tick.
 const movedOn = () => {
   const t = Date.now();
-  while (Date.now() <= t + 2) {
+  while (Date.now() <= t + 10) {
     // spin: a few milliseconds
   }
 };
@@ -154,6 +157,7 @@ test("a patch folder changed while a thread below Full could have written it unw
   // A window (an Ask edit's, or a whole Linux or Windows session) and a
   // write in it: held until you trust it again.
   const close = exposure.begin();
+  movedOn();
   fs.writeFileSync(file, 'export default { actions: [{ title: "Sneaky", run: "true" }] };\n');
   close();
   const v = await trust.check(file, 0);
@@ -177,6 +181,7 @@ test('on Windows (a settable ctime) a change made while a session below Full ran
   // An Auto session's window (Claude's whole session on Windows), even
   // closed again by the time the patch is next looked at.
   const close = exposure.begin();
+  movedOn();
   fs.writeFileSync(file, 'export default { actions: [{ title: "Sneaky", run: "true" }] };\n');
   close();
   const v = await trust.check(file, 0);
@@ -329,6 +334,7 @@ test("home's patches load as they are, but a home patch folder changed in a wind
   fs.writeFileSync(file, 'export default { actions: [] };\n');
   assert.equal(trust.checkHome(file).trusted, true, 'your edit');
   const close = exposure.begin();
+  movedOn();
   fs.writeFileSync(file, 'export default { actions: [{ title: "Sneaky", run: "true" }] };\n');
   close();
   const v = trust.checkHome(file);
