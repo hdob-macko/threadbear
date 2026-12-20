@@ -1191,6 +1191,7 @@ impl Threadbear {
                     self.load_list(cx);
                     self.refresh_restart(cx);
                     self.load_projects(cx);
+                    crate::hwt_task_icons::load(self.client.clone(), cx); // hwt:
                     self.runner_settings_state
                         .on_connected("The runner disconnected before your change was saved.");
                     self.load_project_tasks(cx);

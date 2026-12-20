@@ -2290,7 +2290,6 @@ impl Threadbear {
     /// The projects' icons, for the tiles: on connect and whenever a
     /// project changes (`projects.updated`).
     pub(crate) fn load_projects(&mut self, cx: &mut Context<Self>) {
-        crate::hwt_task_icons::load(self.client.clone(), cx); // hwt:
         let client = self.client.clone();
         cx.spawn(async move |this, cx| {
             if let Ok(v) = call(client, "projects.list", json!({ "archived": true })).await {

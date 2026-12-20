@@ -246,7 +246,7 @@ impl SettingsWindow {
     }
 
     fn hwt_set_mode(&mut self, mode: &str, window: &mut Window, cx: &mut Context<Self>) {
-        let mut raw = ti::current().raw;
+        let mut raw = ti::current().raw.clone();
         if let Some(o) = raw.as_object_mut() {
             o.insert("mode".into(), json!(mode));
         }
