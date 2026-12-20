@@ -15,4 +15,9 @@ Brand marks from [simple-icons](https://github.com/simple-icons/simple-icons) (C
 | googlecalendar | #4285F4 | simple-icons (develop) icons/googlecalendar.svg, CC0 |
 | github | #6E7681 | simple-icons (develop) icons/github.svg, CC0 |
 
-Keys without a file here (event-inbox, zite, splose, missive, aircall, executor, folder) use SF Symbols.
+These are the `<key>-mark` entries' pictures. The library names most of them
+`<name>.png` (`fillout.png`), which the app draws from the `.svg` of that
+stem; `calendar-mark` names `googlecalendar.svg` itself. The main keys draw
+the square app icons in `full/` (full/SOURCES.md). Entries with no picture
+(event-inbox, folder, and the zite, splose, missive, aircall and executor
+marks) use SF Symbols.

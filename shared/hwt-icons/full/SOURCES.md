@@ -1,6 +1,10 @@
 # Full app-style task icons (28 Nov 2026)
 
-Square icons with backgrounds (preferred by Harry). The cut-out marks in `shared/hwt-icons/*.svg` stay as backups (`<key>-mark` in the library).
+Square icons with backgrounds, the ones Harry prefers. The app bundles them, and
+the default library draws them for the main keys by the name `full/<file>`
+(`fillout` draws `full/fillout.png`). The cut-out marks in
+`shared/hwt-icons/*.svg` are the backups, as the `<key>-mark` entries
+(docs/hwt-task-icons.md).
 
 | Key | Source | URL |
 |---|---|---|

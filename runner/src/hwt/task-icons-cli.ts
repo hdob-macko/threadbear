@@ -39,7 +39,7 @@ export async function hwtIconCommand(
     return 0;
   }
   console.log(`Mode: ${icons.mode === 'task' ? 'task icons, then folder icons' : 'folder icons only'}`);
-  console.log(`Folder fallback: ${icons.folderFallback || '(normal tile)'}`);
+  console.log(`Folder fallback, for a folder whose key isn't in the library: ${icons.folderFallback || '(normal tile)'}`);
   console.log('Folders:');
   for (const [dir, k] of Object.entries(icons.folders)) console.log(`  ${dir}  ->  ${k}`);
   console.log('Library:');
