@@ -30,8 +30,8 @@ export type TaskIcons = {
 };
 
 // What runner.json keeps: only what differs from the defaults, and the
-// default keys taken out of the library.
-type StoredIcons = Partial<TaskIcons> & { removed?: string[] };
+// default library keys and folders taken out.
+type StoredIcons = Partial<TaskIcons> & { removed?: string[]; removedFolders?: string[] };
 
 // The one copy of the defaults: the app's built-in copy
 // (shared/hwt-icons/defaults.json) is only for a runner that hasn't answered,
@@ -143,34 +143,43 @@ export function cleanTaskIcons(v: unknown): Partial<TaskIcons> {
   return out;
 }
 
-// runner.json's list of default keys taken out of the library.
+// runner.json's lists of the defaults taken out: library keys, and folders.
 function cleanRemoved(v: unknown): string[] {
   if (!Array.isArray(v) || !v.every(isIconKey)) throw bad('removed must be a list of icon keys');
   return v;
 }
+function cleanRemovedFolders(v: unknown): string[] {
+  if (!Array.isArray(v) || !v.every((p) => typeof p === 'string' && p !== '')) throw bad('removedFolders must be a list of folders');
+  return v as string[];
+}
 
-// The settings in use: the defaults, less the default keys stored as
-// removed, with the stored parts over them (library entries key by key). A
-// whole copy saved before only the differences were kept merges as it
-// always did. A broken runner.json entry, a bad `removed` included, falls
-// back to the defaults rather than failing reads.
+// The settings in use: the defaults, less the default keys and folders
+// stored as removed, with the stored parts over them (library entries and
+// folders key by key). A whole copy saved before only the differences were
+// kept merges its library as it always did, and gains a default folder it
+// didn't have (the Magpie worker's). A broken runner.json entry, a bad
+// `removed` or `removedFolders` included, falls back to the defaults rather
+// than failing reads.
 export function mergeTaskIcons(stored: unknown): TaskIcons {
   const d = defaultTaskIcons();
   if (stored === undefined || stored === null) return d;
   let u: Partial<TaskIcons>;
   let removed: string[];
+  let removedFolders: string[];
   try {
     u = cleanTaskIcons(stored);
-    const r = (stored as StoredIcons).removed;
-    removed = r === undefined ? [] : cleanRemoved(r);
+    const s = stored as StoredIcons;
+    removed = s.removed === undefined ? [] : cleanRemoved(s.removed);
+    removedFolders = s.removedFolders === undefined ? [] : cleanRemovedFolders(s.removedFolders);
   } catch {
     return d;
   }
   for (const k of removed) delete d.library[k];
+  for (const dir of removedFolders) delete d.folders[dir];
   return {
     mode: u.mode ?? d.mode,
     folderFallback: u.folderFallback ?? d.folderFallback,
-    folders: u.folders ?? d.folders,
+    folders: { ...d.folders, ...u.folders },
     library: { ...d.library, ...u.library },
   };
 }
@@ -178,13 +187,20 @@ export function mergeTaskIcons(stored: unknown): TaskIcons {
 // What runner.json keeps for a whole settings object (what the panel shows):
 // only what differs from the defaults, so a default changed here later still
 // reaches a runner that has saved. A default key left out of the library goes
-// in `removed`, so it stays out; a save without a library removes nothing.
+// in `removed`, a default folder left out of folders in `removedFolders`, so
+// it stays out; a save without a library or folders removes nothing.
 function storedTaskIcons(icons: Partial<TaskIcons>): StoredIcons {
   const d = defaultTaskIcons();
   const out: StoredIcons = {};
   if (icons.mode !== undefined && icons.mode !== d.mode) out.mode = icons.mode;
   if (icons.folderFallback !== undefined && icons.folderFallback !== d.folderFallback) out.folderFallback = icons.folderFallback;
-  if (icons.folders !== undefined && !isDeepStrictEqual(icons.folders, d.folders)) out.folders = icons.folders;
+  const folders = icons.folders;
+  if (folders !== undefined) {
+    const changed = Object.entries(folders).filter(([dir, k]) => !Object.hasOwn(d.folders, dir) || d.folders[dir] !== k);
+    if (changed.length) out.folders = Object.fromEntries(changed);
+    const removedFolders = Object.keys(d.folders).filter((dir) => !Object.hasOwn(folders, dir));
+    if (removedFolders.length) out.removedFolders = removedFolders;
+  }
   const library = icons.library;
   if (library !== undefined) {
     const changed = Object.entries(library).filter(([k, e]) => !isDeepStrictEqual(e, d.library[k]));

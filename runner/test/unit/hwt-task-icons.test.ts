@@ -85,6 +85,12 @@ test('merge: removed defaults stay out; a bad removed falls back to the defaults
   for (const removed of ['zite', [1], ['Bad Key'], { zite: true }, null]) {
     assert.deepEqual(mergeTaskIcons({ mode: 'folder', removed }), defaultTaskIcons(), `removed: ${JSON.stringify(removed)}`);
   }
+  const [worker, magpie] = EVENT_INBOX_FOLDERS;
+  const f = mergeTaskIcons({ removedFolders: [magpie, '/not/a/default'], folders: { '/w': 'make' } });
+  assert.deepEqual(f.folders, { [worker]: 'event-inbox', '/w': 'make' });
+  for (const removedFolders of [magpie, [1], [''], { [magpie]: true }, null]) {
+    assert.deepEqual(mergeTaskIcons({ mode: 'folder', removedFolders }), defaultTaskIcons(), `removedFolders: ${JSON.stringify(removedFolders)}`);
+  }
 });
 
 test('save keeps only what differs from the defaults, and reads back what was saved', () => {
@@ -107,17 +113,24 @@ test('save keeps only what differs from the defaults, and reads back what was sa
   // The panel saves what it shows: the same settings keep the same stored form.
   saveTaskIcons(h, getTaskIcons(h));
   assert.deepEqual(stored(h), kept);
-  // Folders and the fallback are kept only when they differ.
-  saveTaskIcons(h, { ...defaultTaskIcons(), folderFallback: 'folder', folders: { '/w/': 'make' } });
-  assert.deepEqual(stored(h), { folderFallback: 'folder', folders: { '/w': 'make' } });
-  assert.deepEqual(getTaskIcons(h).folders, { '/w': 'make' });
+  // Folders are kept key by key, like the library, and a default folder left
+  // out stays out; the fallback is kept only when it differs.
+  const [worker, magpie] = EVENT_INBOX_FOLDERS;
+  saveTaskIcons(h, { ...defaultTaskIcons(), folderFallback: 'folder', folders: { [worker]: 'event-inbox', '/w/': 'make' } });
+  assert.deepEqual(stored(h), { folderFallback: 'folder', folders: { '/w': 'make' }, removedFolders: [magpie] });
+  assert.deepEqual(getTaskIcons(h).folders, { [worker]: 'event-inbox', '/w': 'make' });
+  saveTaskIcons(h, { ...defaultTaskIcons(), folders: { [worker]: 'make', [magpie]: 'event-inbox' } });
+  assert.deepEqual(stored(h), { folders: { [worker]: 'make' } });
+  saveTaskIcons(h, { ...defaultTaskIcons(), folders: {} });
+  assert.deepEqual(stored(h), { removedFolders: [worker, magpie] });
+  assert.deepEqual(getTaskIcons(h).folders, {});
   // The defaults themselves keep nothing, so later changes to them come through.
   saveTaskIcons(h, defaultTaskIcons());
   assert.deepEqual(stored(h), {});
   assert.deepEqual(getTaskIcons(h), defaultTaskIcons());
 });
 
-test('save without a library removes nothing; an empty library removes every default', () => {
+test('save without a library or folders removes nothing; an empty library removes every default', () => {
   const h = home({});
   saveTaskIcons(h, { mode: 'folder' });
   assert.deepEqual(stored(h), { mode: 'folder' });
@@ -158,21 +171,24 @@ function wholeCopy(): TaskIcons {
   return { mode: 'task', folderFallback: '', folders: { '/home/harry/event-inbox-worker': 'event-inbox' }, library: lib };
 }
 
-test('a whole copy saved before merges as it did, and saves back to only its differences', () => {
+test('a whole copy saved before keeps its library, gains the Magpie folder, and saves back to its differences', () => {
   const copy = wholeCopy();
   assert.equal(Object.keys(copy.library).length, 32);
-  // It names every default key, so the defaults under it change nothing.
-  assert.deepEqual(mergeTaskIcons(copy), copy);
+  // It names every default key, so the defaults under its library change
+  // nothing; its folders, from before Magpie's, gain that worker's.
+  const now = { ...copy, folders: defaultTaskIcons().folders };
+  assert.deepEqual(mergeTaskIcons(copy), now);
   const h = home({ hwt: { icons: copy } });
-  assert.deepEqual(getTaskIcons(h), copy);
+  assert.deepEqual(getTaskIcons(h), now);
   saveTaskIcons(h, getTaskIcons(h));
   const s = stored(h);
   assert.equal(s.removed, undefined);
+  assert.equal(s.removedFolders, undefined);
   assert.equal(s.mode, undefined);
   assert.equal(s.folderFallback, undefined);
-  assert.deepEqual(s.folders, copy.folders);
+  assert.equal(s.folders, undefined);
   assert.deepEqual(Object.keys(s.library as object).sort(), ['aircall', 'airtable', 'calendar', 'executor', 'fillout', 'github', 'gmail', 'make', 'missive', 'n8n', 'slack', 'splose', 'stripe', 'whatsapp', 'zite']);
-  assert.deepEqual(getTaskIcons(h), copy);
+  assert.deepEqual(getTaskIcons(h), now);
 });
 
 function fakeRunner() {

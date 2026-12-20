@@ -43,7 +43,7 @@ enum Saving {
 
 const ABOUT: &str = "What each thread's tile shows. Event Inbox workers give their thread a task icon (Fillout, Make, Airtable…) and change it once they find where the failure is. Threads with no task icon use their folder's icon, else Threadbear's normal tile.";
 
-const HELP: &str = "Library entries: { \"title\", \"picture\", \"symbol\" }. A picture is one shipped with the app (full/fillout.png for the square app icons, fillout.png for the cut-out marks), a file you put in the hwt-icons folder, or a full path to a PNG or SVG on this Mac, 2 MB at most. The symbol (an SF Symbol) is drawn when there's no picture. folders: path → key. mode: task | folder. folderFallback: the key drawn when a folder's key isn't in the library, or \"\" for the normal tile. Save keeps only what differs from the runner's defaults, so new default icons still arrive; a default left out of library stays removed.";
+const HELP: &str = "Library entries: { \"title\", \"picture\", \"symbol\" }. A picture is one shipped with the app (full/fillout.png for the square app icons, fillout.png for the cut-out marks), a file you put in the hwt-icons folder, or a full path to a PNG or SVG on this Mac, 2 MB at most. The symbol (an SF Symbol) is drawn when there's no picture. folders: path → key. mode: task | folder. folderFallback: the key drawn when a folder's key isn't in the library, or \"\" for the normal tile. Save keeps only what differs from the runner's defaults, so new default icons still arrive; a default left out of library or folders stays removed.";
 
 const SAVING_TIP: &str = "Saving to the runner";
 const WAIT_TIP: &str = "Wait for the save on its way to finish";

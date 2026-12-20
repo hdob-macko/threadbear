@@ -41,18 +41,21 @@ from the runner's, or when a default names a picture the app doesn't bundle.
 ### What runner.json keeps
 `hwt.icons.save` takes the whole settings, as the panel shows them, but
 runner.json keeps only what differs from the defaults:
-- library entries that are new or changed;
+- library entries and folders that are new or changed;
 - `removed: [keys]`, the default keys left out of the library, only when a
-  library was sent (a save without one removes nothing);
-- mode, folderFallback and folders (as a whole) where they differ.
+  library was sent, and `removedFolders: [dirs]`, the default folders left
+  out, only when folders were sent (a save without them removes nothing);
+- mode and folderFallback where they differ.
 
-Reading merges the defaults, less `removed`, with the stored parts on top
-(library entries key by key). So a default changed in code later still
-reaches a runner that has saved, and a removed default stays removed. A
-whole copy saved before only the differences were kept (one with every key)
-merges as it always did, and saves back to its differences. A part left out
-of a save takes the default. A broken entry, a bad `removed` included, reads
-as the defaults.
+Reading merges the defaults, less `removed` and `removedFolders`, with the
+stored parts on top (library entries and folders key by key). So a default
+changed in code later still reaches a runner that has saved, and a removed
+default stays removed. A whole copy saved before only the differences were
+kept (one with every key) keeps its library as it was, gains the default
+folders it didn't have (Harry's, from before the Magpie worker, gains that
+folder), and saves back to its differences. A part left out of a save takes
+the default. A broken entry, a bad `removed` or `removedFolders` included,
+reads as the defaults.
 
 ## Pictures
 A library entry's `picture` is looked for in this order:
