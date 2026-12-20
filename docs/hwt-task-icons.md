@@ -108,8 +108,10 @@ edits not saved yet. Reset to defaults puts the runner's defaults in the box
   `tb new --task-icon` through a real server, gate and tb.
 - `features/hwt-folders-icons.feature`: the icon on a row and this panel,
   against the mock runner (`mock-runner/hwt-icons.mjs`, the runner's own icon
-  code). Pending until the app's automation dump gives a row's `taskIcon` and
-  a `settingsWindow.foldersIcons` section (the steps file gives their shape).
+  code), read from the app's automation dump: a sidebar row's `taskIcon` (the
+  key its tile draws, `hwt_task_icons::drawn_key`) and
+  `settingsWindow.foldersIcons` (what the panel last drew). They pass on a
+  Mac; Windows and Linux are marked pending, not tried there.
 
 ## Rules for Event Inbox workers
 Set an icon at start (the router guesses one from the item's source and

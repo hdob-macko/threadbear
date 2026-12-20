@@ -3,10 +3,10 @@
 // side is the mock's (mock.hwtIcons, mock-runner/hwt-icons.mjs), which
 // answers with the real runner's icon code.
 //
-// What these read of the app's dump, which it doesn't give yet (the
-// scenarios are @gpui-pending until it does):
-// - on a sidebar row, `taskIcon`: the key of the task icon its tile draws
-//   (hwt_task_icons::resolve), or null for the normal tile, always given:
+// What these read of the app's dump (automation builds):
+// - on a sidebar row, `taskIcon`: the library key of the icon its tile draws
+//   in place of the normal one, its task's or else its folder's
+//   (hwt_task_icons::drawn_key), or null for the normal tile, always given:
 //   a row without the field fails "shows no task icon" rather than passing;
 // - `settingsWindow.foldersIcons` while that tab is open: FoldersIcons below,
 //   what the panel last drew (settings_window/folders_icons.rs), so a

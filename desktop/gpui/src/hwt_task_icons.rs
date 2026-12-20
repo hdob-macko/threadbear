@@ -437,21 +437,42 @@ pub(crate) fn resolve(t: &ThreadSummary) -> Option<Look> {
     resolve_in(&current(), task_key(t), &t.cwd, look_of)
 }
 
+/// The library key of the icon a thread's tile draws in place of the normal
+/// one (its task's, else its folder's), None for the normal tile: a sidebar
+/// row's `taskIcon` in the automation dump (features/hwt-folders-icons.feature).
+#[cfg(feature = "automation")]
+pub(crate) fn drawn_key(t: &ThreadSummary) -> Option<String> {
+    resolve_with_key(&current(), task_key(t), &t.cwd, look_of).map(|(key, _)| key)
+}
+
 fn resolve_in(
     s: &Settings,
     task: Option<&str>,
     cwd: &str,
     look: impl Fn(&Entry) -> Option<Look>,
 ) -> Option<Look> {
+    resolve_with_key(s, task, cwd, look).map(|(_, l)| l)
+}
+
+/// What resolve_in draws, with the library key it came from.
+fn resolve_with_key(
+    s: &Settings,
+    task: Option<&str>,
+    cwd: &str,
+    look: impl Fn(&Entry) -> Option<Look>,
+) -> Option<(String, Look)> {
     if s.mode == "task" {
-        if let Some(l) = task.and_then(|k| s.entry(k)).and_then(&look) {
-            return Some(l);
+        if let Some((key, l)) = task.and_then(|k| s.entry(k).and_then(&look).map(|l| (k, l))) {
+            return Some((key.to_string(), l));
         }
     }
     let key = folder_key(s, cwd)?;
-    s.entry(key)
-        .or_else(|| s.entry(&s.folder_fallback))
-        .and_then(look)
+    // The folder's own key, or the fallback only when the library hasn't got it.
+    let (key, entry) = match s.entry(key) {
+        Some(e) => (key, e),
+        None => (s.folder_fallback.as_str(), s.entry(&s.folder_fallback)?),
+    };
+    look(entry).map(|l| (key.to_string(), l))
 }
 
 /// The tile's face for a thread with a task or folder icon: the brand mark on
@@ -500,8 +521,8 @@ mod tests {
     // By name: `super::*` would bring in GPUI's own `test` attribute (from
     // `gpui_kit::*`) in place of the standard one.
     use super::{
-        find_picture, folder_key, parse, resolve_in, task_key, write_bundled, Entry, Look, BUNDLED,
-        BUNDLED_DIR, MAX_PICTURE,
+        find_picture, folder_key, parse, resolve_in, resolve_with_key, task_key, write_bundled,
+        Entry, Look, BUNDLED, BUNDLED_DIR, MAX_PICTURE,
     };
     use serde_json::{json, Value};
     use std::path::{Path, PathBuf};
@@ -626,6 +647,39 @@ mod tests {
         assert_eq!(task_key(&thread("/w", Some("hwt:"))), None);
         assert_eq!(task_key(&thread("/w", Some("wrench"))), None);
         assert_eq!(task_key(&thread("/w", None)), None);
+    }
+
+    #[test]
+    fn the_key_drawn_is_the_one_its_look_came_from() {
+        let s = parse(
+            &json!({
+                "folderFallback": "folder",
+                "folders": { "/w": "inbox", "/w/deep": "missing" },
+                "library": {
+                    "make": { "title": "Make", "symbol": "gear" },
+                    "inbox": { "title": "Inbox", "symbol": "tray" },
+                    "folder": { "title": "Folder", "symbol": "folder" }
+                }
+            }),
+            true,
+        );
+        let key =
+            |task: Option<&str>, cwd: &str| resolve_with_key(&s, task, cwd, titled).map(|(k, _)| k);
+        assert_eq!(key(Some("make"), "/w").as_deref(), Some("make"));
+        assert_eq!(key(Some("nope"), "/w").as_deref(), Some("inbox"));
+        assert_eq!(key(None, "/w/deep/x").as_deref(), Some("folder"));
+        assert_eq!(key(None, "/elsewhere"), None);
+        // The same look resolve_in draws.
+        for (task, cwd) in [
+            (Some("make"), "/w"),
+            (None, "/w/deep/x"),
+            (None, "/elsewhere"),
+        ] {
+            assert_eq!(
+                resolve_with_key(&s, task, cwd, titled).map(|(_, l)| l),
+                resolve_in(&s, task, cwd, titled)
+            );
+        }
     }
 
     #[test]

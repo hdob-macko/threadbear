@@ -4521,6 +4521,7 @@ impl Threadbear {
                 "mark": mark,
                 "trailing": tail.text,
                 "tile": tile,
+                "taskIcon": crate::hwt_task_icons::drawn_key(t), // hwt: the task or folder icon drawn over the tile
                 "hoverButtons": hovered.then(|| mode.actions().iter().map(|a| self.row_action_tip(*a, t)).collect::<Vec<_>>()),
                 "runner": t.runner_id.as_deref().map(|id| self.runner_place_of(id)),
                 // Laid out within the part of the list that's showing (null

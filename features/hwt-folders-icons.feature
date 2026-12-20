@@ -6,30 +6,31 @@ Feature: A task's icon on its row, and Settings › Folders & icons (hwt)
   # Our fork's, not Mike's (docs/hwt-task-icons.md). The mock runner answers
   # the icon calls with the real runner's code (mock-runner/hwt-icons.mjs).
   #
-  # @gpui-pending: the app's automation can't see these yet. A row's dump
-  # gives `tile` from the normal tile (rows::tile), not the task icon drawn
-  # over it, and the Settings window's dump has nothing for this tab. The
-  # steps read `taskIcon` on a sidebar row and `settingsWindow.foldersIcons`
-  # (steps/hwt-folders-icons.steps.ts gives their shape); once the app's dump
-  # has them, take the tag off and run these.
+  # The steps read a sidebar row's `taskIcon` and `settingsWindow.foldersIcons`
+  # from the app's automation dump (steps/hwt-folders-icons.steps.ts).
+  #
+  # @windows-pending @linux-pending: these pass on a Mac (the Mac mini, 20 Dec
+  # 2026) and haven't been tried on Windows or Linux. The app is only used on
+  # Macs here, and a task icon's picture is looked for under $HOME
+  # (hwt_task_icons.rs icons_dir), which a Windows run may not set.
 
   Background:
     Given the app is connected to a runner with the demo threads
 
-  @hwt.sidebar.taskicon @gpui-pending
+  @hwt.sidebar.taskicon @windows-pending @linux-pending
   Scenario: A thread with a task icon shows it in its tile, and one without keeps its own
     Given the thread "Make uploads resume after a crash" has the task icon "make"
     Then the row "Make uploads resume after a crash" shows the task icon "make"
     And the row "Morning brief" shows no task icon
     And the row "Morning brief" has the tile "folder"
 
-  @hwt.sidebar.taskicon @gpui-pending
+  @hwt.sidebar.taskicon @windows-pending @linux-pending
   Scenario: A key the library hasn't got leaves the row's own tile
     Given the thread "Make uploads resume after a crash" has the task icon "not-in-library"
     Then the row "Make uploads resume after a crash" shows no task icon
     And the row "Make uploads resume after a crash" has the tile "P"
 
-  @hwt.settings.icons @gpui-pending
+  @hwt.settings.icons @windows-pending @linux-pending
   Scenario: The tab shows what rows show, the folder icons and the library, as the runner has them
     When I open Settings on "folders-icons"
     Then Folders & icons says rows show "Task icons (folder icon if none)"
@@ -40,7 +41,7 @@ Feature: A task's icon on its row, and Settings › Folders & icons (hwt)
     And Folders & icons doesn't say it's showing the built-in icons
 
   # The runner answers slowly, so the row has to change before it does.
-  @hwt.settings.icons @gpui-pending
+  @hwt.settings.icons @windows-pending @linux-pending
   Scenario: Folder icons only changes the rows before the runner answers, and the runner keeps it
     Given the thread "Make uploads resume after a crash" has the task icon "make"
     And the runner takes 3 seconds to save icons
@@ -55,7 +56,7 @@ Feature: A task's icon on its row, and Settings › Folders & icons (hwt)
     When I press "Rows show Task icons" in Settings
     Then the row "Make uploads resume after a crash" shows the task icon "make"
 
-  @hwt.settings.icons @gpui-pending
+  @hwt.settings.icons @windows-pending @linux-pending
   Scenario: A save the runner refuses is put back, saying why
     Given the thread "Make uploads resume after a crash" has the task icon "make"
     And the runner refuses to save icons, saying "The runner is busy."
@@ -66,7 +67,7 @@ Feature: A task's icon on its row, and Settings › Folders & icons (hwt)
     And the row "Make uploads resume after a crash" shows the task icon "make"
     And the runner's icon settings show task icons
 
-  @hwt.settings.icons @gpui-pending
+  @hwt.settings.icons @windows-pending @linux-pending
   Scenario: While a save is on its way, nothing else can be sent
     Given the runner takes 3 seconds to save icons
     When I open Settings on "folders-icons"
@@ -76,7 +77,7 @@ Feature: A task's icon on its row, and Settings › Folders & icons (hwt)
     And Folders & icons says "Saved."
     And in Folders & icons "Save" can be pressed again
 
-  @hwt.settings.icons @gpui-pending
+  @hwt.settings.icons @windows-pending @linux-pending
   Scenario: The box fills again when the runner's settings change, unless it holds edits not saved
     When I open Settings on "folders-icons"
     And someone else saves icon settings that show folder icons only
@@ -88,7 +89,7 @@ Feature: A task's icon on its row, and Settings › Folders & icons (hwt)
     And I wait a moment
     And the Folders & icons box still holds the defaults
 
-  @hwt.settings.icons @gpui-pending
+  @hwt.settings.icons @windows-pending @linux-pending
   Scenario: Reset to defaults puts them in the box, and Save keeps them
     Given someone else saves icon settings that show folder icons only
     When I open Settings on "folders-icons"

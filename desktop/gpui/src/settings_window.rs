@@ -3629,6 +3629,7 @@ impl SettingsWindow {
             "runners": self.runners_dump(cx),
             "devices": self.devices_dump(cx),
             "keyboard": self.keyboard_dump(cx),
+            "foldersIcons": self.hwt_icons_dump(cx), // hwt: Settings › Folders & icons
         })
     }
 }

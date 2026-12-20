@@ -565,5 +565,5 @@ heyWebTeam's own additions, not Mike's (docs/forking.md), so not in the counts a
 
 | ID | Feature | What it does | How in GPUI | Route | Size | Swift |
 |---|---|---|---|---|---|---|
-| `hwt.sidebar.taskicon` | Task icon on a row | An Event Inbox worker's row shows its task's icon (Fillout, Make...) in its tile, else its folder's, else the normal tile (docs/hwt-task-icons.md) | `hwt_task_icons.rs` draws it in place of the normal tile; the dump's `tile` doesn't say so yet | build | S | none |
-| `hwt.settings.icons` | Settings › Folders & icons | What rows show (task or folder icons), the folder icons and the icon library, edited as JSON and saved to the runner, which keeps only what differs from its defaults | `settings_window/folders_icons.rs`; the Settings window's dump has no section for it yet | build | M | none |
+| `hwt.sidebar.taskicon` | Task icon on a row | An Event Inbox worker's row shows its task's icon (Fillout, Make...) in its tile, else its folder's, else the normal tile (docs/hwt-task-icons.md) | `hwt_task_icons.rs` draws it in place of the normal tile; the automation dump gives the key it draws as the row's `taskIcon` | build | S | none |
+| `hwt.settings.icons` | Settings › Folders & icons | What rows show (task or folder icons), the folder icons and the icon library, edited as JSON and saved to the runner, which keeps only what differs from its defaults | `settings_window/folders_icons.rs`; the Settings window's automation dump gives what it drew as `foldersIcons` | build | M | none |

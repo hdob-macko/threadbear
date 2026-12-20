@@ -47,6 +47,76 @@ const HELP: &str = "Library entries: { \"title\", \"picture\", \"symbol\" }. A p
 
 const SAVING_TIP: &str = "Saving to the runner";
 const WAIT_TIP: &str = "Wait for the save on its way to finish";
+const RESET_TIP: &str = "Put the default icons back in the box (Save to keep them)";
+
+/// What one of the panel's buttons shows: its tip, whether its save is on its
+/// way (it spins), and whether it takes no clicks (greyed out). The panel
+/// draws it and the automation dump reports it from the same.
+struct ButtonLook {
+    tip: String,
+    sending: bool,
+    idle: bool,
+}
+
+/// A mode button. The mode showing can't be picked again; while a save is on
+/// its way nothing else is sent.
+fn mode_look(
+    saving: Option<Saving>,
+    showing_mode: &str,
+    label: &str,
+    mode: &'static str,
+) -> ButtonLook {
+    let showing = (mode == "folder") == (showing_mode == "folder");
+    let sending = saving == Some(Saving::Mode(mode));
+    let tip = if sending {
+        SAVING_TIP.to_string()
+    } else if saving.is_some() {
+        WAIT_TIP.to_string()
+    } else if showing {
+        format!("Rows already show {label}")
+    } else {
+        format!("Rows show {label}")
+    };
+    ButtonLook {
+        tip,
+        sending,
+        idle: !sending && (saving.is_some() || showing),
+    }
+}
+
+fn save_look(saving: Option<Saving>) -> ButtonLook {
+    let sending = saving == Some(Saving::Edit);
+    let tip = if sending {
+        SAVING_TIP
+    } else if saving.is_some() {
+        WAIT_TIP
+    } else {
+        "Save these icons to the runner"
+    };
+    ButtonLook {
+        tip: tip.to_string(),
+        sending,
+        idle: saving.is_some() && !sending,
+    }
+}
+
+/// The words after "Rows show".
+fn rows_show(mode: &str) -> &'static str {
+    if mode == "folder" {
+        "Folder icons only"
+    } else {
+        "Task icons (folder icon if none)"
+    }
+}
+
+/// The words after "Folder fallback".
+fn fallback_words(fallback: &str) -> String {
+    if fallback.is_empty() {
+        "none (normal tile)".to_string()
+    } else {
+        fallback.to_string()
+    }
+}
 
 impl SettingsWindow {
     pub(super) fn render_folders_icons(
@@ -64,24 +134,17 @@ impl SettingsWindow {
         let saving = self.hwt_icons.saving;
         let mut sections = Vec::new();
 
-        // What rows show. The mode showing can't be picked again; while a
-        // save is on its way nothing else is sent.
+        // What rows show (mode_look).
         let mut mode_button = |id: &'static str, label: &'static str, mode: &'static str| {
-            let showing = (mode == "folder") == (now.mode == "folder");
-            let sending = saving == Some(Saving::Mode(mode));
-            let tip = if sending {
-                SAVING_TIP.to_string()
-            } else if saving.is_some() {
-                WAIT_TIP.to_string()
-            } else if showing {
-                format!("Rows already show {label}")
-            } else {
-                format!("Rows show {label}")
-            };
-            let idle = !sending && (saving.is_some() || showing);
-            self.hwt_button(id, label, tip, (sending, idle), cx, move |this, _, cx| {
-                this.hwt_set_mode(mode, cx)
-            })
+            let look = mode_look(saving, &now.mode, label, mode);
+            self.hwt_button(
+                id,
+                label,
+                look.tip,
+                (look.sending, look.idle),
+                cx,
+                move |this, _, cx| this.hwt_set_mode(mode, cx),
+            )
         };
         let switch = h_flex()
             .gap(px(6.))
@@ -92,11 +155,7 @@ impl SettingsWindow {
                 "folder",
             ))
             .into_any_element();
-        let current_mode = if now.mode == "folder" {
-            "Folder icons only"
-        } else {
-            "Task icons (folder icon if none)"
-        };
+        let current_mode = rows_show(&now.mode);
         sections.push(section(
             "settings-hwt-mode",
             "Folders & icons",
@@ -116,11 +175,7 @@ impl SettingsWindow {
                     div().child("Folder fallback").into_any_element(),
                     div()
                         .text_color(secondary)
-                        .child(if now.folder_fallback.is_empty() {
-                            "none (normal tile)".to_string()
-                        } else {
-                            now.folder_fallback.clone()
-                        })
+                        .child(fallback_words(&now.folder_fallback))
                         .into_any_element(),
                     cx,
                 ),
@@ -203,26 +258,19 @@ impl SettingsWindow {
 
         // Edit: the whole setting as JSON (add, change or remove icons and folders).
         let editor = self.hwt_icons.editor.clone();
-        let sending = saving == Some(Saving::Edit);
-        let save_tip = if sending {
-            SAVING_TIP
-        } else if saving.is_some() {
-            WAIT_TIP
-        } else {
-            "Save these icons to the runner"
-        };
+        let save_state = save_look(saving);
         let save = self.hwt_button(
             "hwt-icons-save",
             "Save",
-            save_tip.to_string(),
-            (sending, saving.is_some() && !sending),
+            save_state.tip,
+            (save_state.sending, save_state.idle),
             cx,
             |this, _, cx| this.hwt_save(cx),
         );
         let reset = self.hwt_button(
             "hwt-icons-reset",
             "Reset to defaults",
-            "Put the default icons back in the box (Save to keep them)".to_string(),
+            RESET_TIP.to_string(),
             (false, false),
             cx,
             |this, window, cx| this.hwt_put(&ti::defaults(), window, cx),
@@ -290,6 +338,40 @@ impl SettingsWindow {
                     .on_click(cx.listener(move |this, _, window, cx| action(this, window, cx))),
             )
             .into_any_element()
+    }
+
+    /// The panel as it last drew, for the automation dump
+    /// (features/steps/hwt-folders-icons.steps.ts): what it showed from the
+    /// settings it last followed (so a change it shows has been through its
+    /// refill of the box), its box and the line under it, and its buttons.
+    /// Null unless it's the tab showing.
+    #[cfg(feature = "automation")]
+    pub(super) fn hwt_icons_dump(&self, cx: &App) -> Value {
+        let drawn = self
+            .hwt_icons
+            .filled_from
+            .as_ref()
+            .filter(|_| self.tab == super::Tab::FoldersIcons);
+        let Some(now) = drawn else {
+            return Value::Null;
+        };
+        let saving = self.hwt_icons.saving;
+        let button = |label: &str, look: ButtonLook| json!({ "label": label, "tip": look.tip, "disabled": look.idle, "loading": look.sending });
+        json!({
+            "rowsShow": rows_show(&now.mode),
+            "fallback": fallback_words(&now.folder_fallback),
+            "folders": now.folders.iter().map(|(path, key)| json!({ "path": path, "key": key })).collect::<Vec<_>>(),
+            "library": now.library.iter().map(|(key, e)| json!({ "key": key, "title": e.title })).collect::<Vec<_>>(),
+            "box": self.hwt_text(cx),
+            "status": self.hwt_icons.status,
+            "builtIn": !now.from_runner,
+            "buttons": [
+                button("Task icons", mode_look(saving, &now.mode, "Task icons", "task")),
+                button("Folder icons only", mode_look(saving, &now.mode, "Folder icons only", "folder")),
+                button("Save", save_look(saving)),
+                button("Reset to defaults", ButtonLook { tip: RESET_TIP.to_string(), sending: false, idle: false }),
+            ],
+        })
     }
 
     /// Fills the box again when the settings have changed since it was last
