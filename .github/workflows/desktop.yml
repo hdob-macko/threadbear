@@ -31,6 +31,7 @@ on:
       - runner/src/samples.ts
       - runner/src/wake-when.ts
       - runner/src/well-formed-json.ts
+      - runner/src/hwt/task-icons.ts # hwt: mock-runner/hwt-icons.mjs imports it
       - web/src/sections.ts
       - web/src/format.ts
       - mock-runner/**
@@ -48,6 +49,7 @@ on:
       - runner/src/samples.ts
       - runner/src/wake-when.ts
       - runner/src/well-formed-json.ts
+      - runner/src/hwt/task-icons.ts # hwt: mock-runner/hwt-icons.mjs imports it
       - web/src/sections.ts
       - web/src/format.ts
       - mock-runner/**

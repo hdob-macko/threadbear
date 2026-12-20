@@ -97,6 +97,17 @@ edits not saved yet. Reset to defaults puts the runner's defaults in the box
 - `tb icon <threadId|self> <key|none>` (`self` = `THREADBEAR_THREAD_ID`, which every Threadbear CLI has)
 - `tb icons list [--json]`
 
+## Tests
+- `runner/test/unit/hwt-task-icons.test.ts`: the defaults, merging, what
+  runner.json keeps, the RPC methods, and what a thread's own key may do with
+  them (rpc-gate's two hwt lines).
+- `runner/test/unit/hwt-task-icons-cli.test.ts`: `tb icon`, `tb icons` and
+  `tb new --task-icon` through a real server, gate and tb.
+- `features/hwt-folders-icons.feature`: the icon on a row and this panel,
+  against the mock runner (`mock-runner/hwt-icons.mjs`, the runner's own icon
+  code). Pending until the app's automation dump gives a row's `taskIcon` and
+  a `settingsWindow.foldersIcons` section (the steps file gives their shape).
+
 ## Rules for Event Inbox workers
 Set an icon at start (the router guesses one from the item's source and
 title), then change it once you know where the failure is: the failing system

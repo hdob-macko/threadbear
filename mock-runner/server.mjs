@@ -29,6 +29,8 @@ import { fileURLToPath } from 'node:url';
 import { reviewDraft, reviewReply, sameDraft } from '../runner/src/reviews.ts';
 import { authProof, isNonce, newNonce } from '../runner/src/rpc-auth.ts';
 import { wellFormedJson } from '../runner/src/well-formed-json.ts';
+// hwt: task icons (hwt-icons.mjs), answered in dispatch.
+import { hwtIconsMock } from './hwt-icons.mjs';
 
 // Outgoing JSON must have no lone UTF-16 surrogates (serde_json drops the
 // whole WebSocket message), and text cuts / streaming deltas shouldn't split
@@ -1176,8 +1178,11 @@ async function handle(client, { id, method, params = {} }) {
 
 let mockArtifacts;
 let mockAccessRequests = [];
+let hwtIcons; // hwt: made on first use, below
 
 async function dispatch(client, method, p) {
+  // hwt: task icons, as the real runner answers them (hwt-icons.mjs).
+  if (method.startsWith('hwt.') || method === 'mock.hwtIcons') return (hwtIcons ??= hwtIconsMock({ home: dataDir, threads, broadcast, broadcastSummary, rpcError }))(method, p);
   switch (method) {
     case 'mock.moveLivePage': {
       const file = [...livePages.values()].find((row) => row.title === 'Walk sharing RSVP')?.path;
