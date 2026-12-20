@@ -12,13 +12,13 @@ function fixture(vote: 'GROUP' | 'SEPARATE' | undefined = 'GROUP') {
   const h = makeHarness();
   let calls = 0;
   h.runner.workerBlockers.decide = async () => { calls++; return vote; };
-  async function report(id: string, opt: {manual?: boolean; other?: boolean; approval?: boolean; worked?: boolean; recovered?: boolean; error?: string; title?: string} = {}) {
+  async function report(id: string, opt: {manual?: boolean; other?: boolean; cwd?: string; approval?: boolean; worked?: boolean; recovered?: boolean; error?: string; title?: string} = {}) {
     const text = `Event Inbox: synthetic ${id}\n\n[Event Inbox worker run via harry-core router. Backend: Magpie. fireId: ${opt.manual ? 'manual' : 'auto:unclaimed'}:inc_${id}. Incident: inc_${id}.]\n\nEvent Inbox: unclaimed for 6 hours (auto, test). Item inc_${id}: synthetic`;
     const { thread } = h.runner.create({ text, accountId: 'claude-main' });
     const st = h.runner.threads.get(thread.id)!;
     const s = h.adapter.last;
     s.init();
-    st.rec.cwd = opt.other ? '/home/harry/event-inbox-worker' : dir;
+    st.rec.cwd = opt.cwd ?? (opt.other ? '/home/harry/event-inbox-worker' : dir);
     const call = (itemId: string, name: string, input: Record<string,unknown> = {}) => s.out({kind:'event',event:{type:'tool.call',itemId,name,kind:'mcp',title:name,input}});
     const result = (itemId: string, text: string) => s.out({kind:'event',event:{type:'tool.result',itemId,ok:true,text,truncated:false,images:[]}});
     call('search','ToolSearch'); result('search',opt.error ?? failure);
@@ -193,4 +193,38 @@ test("a grouped report that isn't put away isn't counted by its leader", async (
   const c = await report('c');
   assert.ok(h.runner.get(c).archivedAt);
   assert.match(h.runner.get(head).title, /2 tasks blocked/);
+});
+
+// The review's test gaps: only worker folders, and a leader Harry has taken
+// up stops collecting.
+test('reports outside the worker folders are never grouped, and no model is asked', async () => {
+  const {h,report,calls} = fixture();
+  const elsewhere = '/Users/harryobrien/Projects/ghc/some-repo';
+  const first = await report('first', { cwd: elsewhere });
+  assert.ok(!h.runner.get(await report('b', { cwd: elsewhere })).archivedAt);
+  assert.equal(calls(), 0);
+  assert.equal(h.runner.threads.get(first)!.rec.workerGroup, undefined);
+});
+
+test('a leader Harry renamed or replied to stops collecting reports', async () => {
+  {
+    const {h,report} = fixture();
+    const head = await report('first');
+    h.runner.update({ threadId: head, title: 'Mine now' });
+    assert.ok(!h.runner.get(await report('b')).archivedAt);
+    assert.equal(h.runner.get(head).title, 'Mine now');
+  }
+  {
+    const {h,report} = fixture();
+    const head = await report('first');
+    const session = h.adapter.last;
+    h.runner.send(head, 'Looking at it now.');
+    await new Promise(r => setImmediate(r));
+    session.text('ok', 'Thanks.');
+    session.result('completed');
+    await new Promise(r => setImmediate(r));
+    assert.equal(h.runner.get(head).status, 'idle', 'its reply turn ended');
+    assert.ok(!h.runner.get(await report('b')).archivedAt);
+    assert.doesNotMatch(h.runner.get(head).title, /tasks blocked/);
+  }
 });
