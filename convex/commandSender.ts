@@ -17,7 +17,17 @@ import type { Doc } from './_generated/dataModel';
 // its token (issuerTokenId): one with neither is a phone's from before that
 // (7 Dec 2026), whose sender can't be checked.
 export function queuedByBackend(c: { kind: string; args?: unknown }): boolean {
-  return (c.args as { from?: unknown } | undefined)?.from === 'mac' || c.kind === 'save';
+  return (c.args as { from?: unknown } | undefined)?.from === 'mac' || c.kind === 'save' || sentByRunnerKey(c);
+}
+
+// hwt: one agent message a runner key (not the owner's) queued for a thread
+// it cannot list (relay.ts runnerSend, HWT_TAILNET_TRUST=send). Marked
+// from: 'runner', never 'mac': only the owner's commands say they came from
+// the main Mac, and the receiving runner gives those more (sync.ts apply). An
+// agent's send and nothing else, so the marker can't carry any other kind.
+export function sentByRunnerKey(c: { kind: string; args?: unknown }): boolean {
+  const a = c.args as { from?: unknown; by?: unknown } | undefined;
+  return c.kind === 'send' && a?.from === 'runner' && a.by === 'agent';
 }
 
 export const SENDER_GONE_NOTE = 'The phone or browser that sent it was signed out before its runner took it.';

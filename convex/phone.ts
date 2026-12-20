@@ -9,6 +9,7 @@ import { components, internal } from './_generated/api';
 import { AUTH_SECRET, P256DH, endpointProblem } from './webPushEndpoint';
 import type { Doc, Id } from './_generated/dataModel';
 import { command as commandMachine, queued } from './machines';
+import { queuedByBackend } from './commandSender';
 import { messageButton, noteCard, projectTask, taskActivityItem, taskActivityPage, runnerDefaults, taskBadgeValidator, threadFields, usagePool, userPrefsPatch, userPrefsSnapshot, views } from './schema';
 import { checkPhoneToken, hasLiveKey, pageLimit, readRunnerOrder, readStarredModels, readUserPrefs, runnerStatsRows, saveRunnerOrder, saveStarredModels, saveUserPrefs, sha256, watchRunnersFor } from './lib';
 import { API_VERSION } from './version';
@@ -1422,8 +1423,9 @@ export const waiting = query({
     for (const state of ['pending', 'taken'] as const) {
       // Bounded: a phone can't usefully show more, and each row can carry a long message.
       for (const c of await ctx.db.query('commands').withIndex('by_thread_state', (q) => q.eq('threadId', threadId).eq('state', state)).take(WAITING_LIMIT)) {
-        // The main Mac's own sends to another runner's thread (relay.ts) aren't the phone's to list or take back.
-        if (c.kind !== 'send' || c.args?.from === 'mac') continue;
+        // The main Mac's own sends to another runner's thread (relay.ts), and
+        // another machine's agent's (relay.ts runnerSend), aren't the phone's to list or take back.
+        if (c.kind !== 'send' || queuedByBackend(c)) continue;
         const videos = Array.isArray(c.args?.videos) ? c.args.videos.length : 0;
         out.push({ commandId: c._id, state, text: typeof c.args?.text === 'string' ? c.args.text : '', photos: Array.isArray(c.args?.images) ? c.args.images.length : 0, ...(videos ? { videos } : {}), createdAt: c.createdAt });
       }
@@ -1445,7 +1447,7 @@ export const cancel = mutation({
   handler: async (ctx, { token, commandId }) => {
     const me = await checkPhoneToken(ctx, token);
     const c = await ctx.db.get(commandId);
-    if (!c || c.kind !== 'send' || c.args?.from === 'mac' || c.state !== 'pending') return false;
+    if (!c || c.kind !== 'send' || queuedByBackend(c) || c.state !== 'pending') return false;
     if (c.issuerTokenId !== me.id) throw new ConvexError({ kind: 'forbidden', message: 'Only the device that sent this message can take it back.' });
     if ((await commandMachine.send(ctx, commandId, { type: 'CANCEL' })).status !== 'done') return false;
     await ctx.db.patch(commandId, { note: 'Cancelled', args: finishedArgs(c.args) });

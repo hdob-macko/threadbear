@@ -58,7 +58,7 @@ export const artifactAccessRequest = artifactAccessRequestMachine;
 export async function queued(ctx: MutationCtx, fields: Omit<WithoutSystemFields<Doc<'commands'>>, 'state' | 'commandState' | 'commandStateTimers'>): Promise<Id<'commands'>> {
   // Every command has a token behind it or is the backend's own: one with
   // neither would be taken for a phone's from before issuerTokenId, and never run.
-  if (fields.issuerTokenId === undefined && !queuedByBackend(fields)) throw new Error(`a ${fields.kind} command with no token behind it must be marked from: 'mac'`);
+  if (fields.issuerTokenId === undefined && !queuedByBackend(fields)) throw new Error(`a ${fields.kind} command with no token behind it must be marked from: 'mac' (or 'runner' for a runner key's agent send)`);
   const wakeLevel = wakeLevelOf(fields.kind, fields.args);
   const r = await command.create(ctx, { ...fields, state: 'pending', ...(wakeLevel ? { wakeLevel } : {}) } as never, { type: 'QUEUE' });
   if (r.status !== 'done') throw new ConvexError({ kind: 'conflict', message: `the command couldn't be queued: ${r.reasons.join(' ')}` });

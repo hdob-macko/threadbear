@@ -7,6 +7,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
 import { convexPoster, forbiddenText } from '../../src/sync.ts';
+import { queuedByBackend, sentByRunnerKey } from '../../../convex/commandSender.ts';
 import { ACCESS, actsAs, badRunnerStats, BOX_CALLS, BOX_READS, callerFrom, isIsoTime, mayCall, mayClaim, mayFinish, mayTailnetSend, mayTake, tailnetSendLimits, mayTouch, mayUseStorage, mayWrite, sameKey, webLinksOnly, wholeIn, type Caller } from '../../../convex/runnerAccess.ts';
 
 const OWNER_KEY = 'owner-key-of-the-deployment';
@@ -118,6 +119,34 @@ test('tailnet trust lets a runner key send to another machine, and nothing else'
   assert.equal(mayTailnetSend({ owner: false, runnerId: MINI, box: { id: 'boxes:1', threadId: 'T1', keyHash: 'h' } }, 'send'), false);
   assert.equal(mayCall(mini, 'runnerSend'), true);
   assert.equal(mayCall(mini, 'queueCommand'), false);
+});
+
+test("a runner key's send is queued as the backend's, marked 'runner', and the marker carries nothing else", () => {
+  // 19 Dec 2026: runnerSend's live test was refused by queued(), as a
+  // non-owner send had neither a token nor a from marker.
+  const send = { kind: 'send', args: { text: 'hi', by: 'agent', ceiling: 'ask', outside: 'other-runner', from: 'runner', senderRunnerId: MINI } };
+  assert.equal(sentByRunnerKey(send), true);
+  assert.equal(queuedByBackend(send), true);
+  // Not a send, not an agent's, or no marker: no token-less pass.
+  for (const c of [
+    { kind: 'update', args: { by: 'agent', from: 'runner' } },
+    { kind: 'create', args: { from: 'runner' } },
+    { kind: 'send', args: { text: 'hi', from: 'runner' } },
+    { kind: 'send', args: { text: 'hi', by: 'runner', from: 'runner' } },
+    { kind: 'send', args: { text: 'hi', by: 'agent' } },
+  ]) {
+    assert.equal(sentByRunnerKey(c), false, JSON.stringify(c));
+    assert.equal(queuedByBackend(c), false, JSON.stringify(c));
+  }
+  // The owner's own stays 'mac'.
+  assert.equal(queuedByBackend({ kind: 'send', args: { text: 'hi', by: 'agent', from: 'mac' } }), true);
+  assert.equal(sentByRunnerKey({ kind: 'send', args: { text: 'hi', by: 'agent', from: 'mac' } }), false);
+});
+
+test("runnerSend marks a runner key's send 'runner' and only the owner's 'mac'", () => {
+  const src = fs.readFileSync(path.join(import.meta.dirname, '../../../convex/relay.ts'), 'utf8');
+  const fn = src.slice(src.indexOf('export const runnerSend'), src.indexOf('// ------------------------------------------------------------ pictures'));
+  assert.match(fn, /from: caller\.owner \? 'mac' : 'runner'/);
 });
 
 test("a runner key's message reaches no further than Ask and is always held back, whatever it asks for", () => {
