@@ -1574,8 +1574,8 @@ async function dispatch(client, method, p) {
       await new Promise((r) => setTimeout(r, 600));
       const open = findWorkThreads.get(accountId);
       if (open && threads.has(open) && !threads.get(open).summary.archivedAt) return { threadId: open, started: false, thread: threads.get(open).summary };
-      const email = accounts.find((a) => a.id === accountId)?.email ?? accountId;
-      const { thread } = await dispatch(client, 'threads.create', { text: `I pressed Find work for it on ${email} in Usage. Its week will go partly unused, so suggest worthwhile work to spend it on.`, title: `Ideas for ${email}'s spare week`, accountId });
+      // hwt: named by the login, not its email, as the real runner does (spare-week.ts): two logins can share one.
+      const { thread } = await dispatch(client, 'threads.create', { text: `I pressed Find work for it on ${accountId} in Usage. Its week will go partly unused, so suggest worthwhile work to spend it on.`, title: `Ideas for ${accountId}'s spare week`, accountId });
       findWorkThreads.set(accountId, thread.id);
       return { threadId: thread.id, started: true, thread };
     }
