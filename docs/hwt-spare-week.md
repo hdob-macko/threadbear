@@ -112,8 +112,19 @@ one tiny turn, with the hub's own usage log showing which account served it.
 The groups were made with `magpie group add`; before that the hub's config was
 copied to `/home/magpie/config-backups/before-one-account-pools-20261220-211911/`
 on harry-core. Undo: `magpie group rm claude-harry-only` (and `-team-only`,
-`-info-only`). The pools are `listed no`, like the 25 older ones: that flag
-doesn't hide a pool from the gateway's model list or Threadbear's menu.
+`-info-only`). The pools are `listed no`, like the 25 older ones: `listed`
+would also list a pool's member models on their own, which isn't wanted here.
+
+What puts a pool in Threadbear's model menu is the `magpie` login's own list,
+`modelPicker.options` in its `settings.json` (`~/.claude-magpie/settings.json`
+on the Mac). It's kept by hand, not read live from the hub, so a new pool needs
+a row there (`group/claude-harry-only[1m]`, label "Claude harry@ only", and so
+on; the three are in, with a backup beside the file named
+`settings.json.bak-20261220-one-account-pools`). The runner reads the list
+again when it starts and when the model picker opens, and
+`tb rpc accounts.refreshModels '{}'` does the same. The `magpie` logins on
+harry-core and harry-main use a gateway key that names its groups, so they
+can't use these pools; the alert only runs on the main Mac's runner.
 
 `runner.json`, in Harry's own file (read each time, so no restart):
 
@@ -161,8 +172,15 @@ Things to know:
   goes through the hub itself, so its own readings are whichever account
   answered; an alert on it means little (below).
 - claude-4's plan isn't on the hub. Signing it in to Magpie would give it a
-  pool (`group/claude-info-personal-only`, say) and a line in `pools`; that is
-  Harry's call.
+  pool (`group/claude-info-personal-only`, say), a picker row and a line in
+  `pools`; that is Harry's call.
+
+To add a login: on the hub, `magpie group add "Claude x@ only"
+models=claude/claude-opus-5-5#<account id> routing=order stays=session` (the
+account id is the one `magpie group <existing pool>` shows for that account;
+check it names the right plan), try one tiny turn and read the hub's usage log
+for the account that served it (its `req` is the pool), add the picker row,
+then add `"<login>": "<pool id>"` under `pools` in `runner.json`.
 
 Files: `runner/src/hwt/spare-week-via.ts` (the route, `viaApplies`, the words),
 `runner/src/spare-week.ts` (`via` in `summary`, `brief`, `check`,
