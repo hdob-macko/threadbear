@@ -1,6 +1,6 @@
 import fs from 'node:fs';
 import path from 'node:path';
-import { spawn, execFile, execFileSync } from 'node:child_process';
+import { spawn, execFileSync } from 'node:child_process';
 import type { SpawnOptions, SpawnedProcess } from '@anthropic-ai/claude-agent-sdk';
 import type { Logger } from './log.ts';
 import { atomicWriteFileSync, readJsonSync } from './fsutil.ts';
@@ -8,6 +8,7 @@ import { IS_WINDOWS } from './platform.ts';
 import { unwrapped } from './background.ts';
 import { parseProcesses, powershellPath, win32Helper } from './win32-helper.ts';
 import crypto from 'node:crypto';
+import { HOLD_OFF_MS, lookFailed, lookLimit, psOf, psText, TABLE_LIMIT_MS, type Unsure } from './hwt/ps-limit.ts'; // hwt: every ps has a limit
 
 // A CLI can update outside Threadbear, by swapping a symlink or writing
 // in place. Follow the link so a login scan sees either kind of change.
@@ -23,7 +24,8 @@ export function cliBinaryKey(bin: string): string {
 // A process group, with its leader's start time so a recycled pid is never
 // mistaken for it. lstart is '' when the leader had already exited when the
 // group was noted. started is its clock-proof start on Linux (see Started).
-type Group = { pgid: number; lstart: string } & Started;
+// unread (hwt): ps didn't say when the leader started, so the next scan asks again.
+type Group = { pgid: number; lstart: string; unread?: true } & Started;
 // threadId: the thread (or a job's label) the process was started for, which
 // the RPC server asks about (peer.ts).
 // job: on Windows, the Job Object the CLI and everything it starts are in
@@ -32,7 +34,8 @@ type Group = { pgid: number; lstart: string } & Started;
 // been ended (a failure is tried again at the next start).
 // alsoJobs: a job a first try took the CLI into before failing (still the
 // thread's, for the RPC's look).
-export type Entry = { pid: number; command: string; startedAt: string; lstart?: string; started?: string; groups?: Group[]; threadId?: string; job?: string; alsoJobs?: string[]; exited?: boolean };
+// unread (hwt): as a group's, for the CLI itself.
+export type Entry = { pid: number; command: string; startedAt: string; lstart?: string; started?: string; groups?: Group[]; threadId?: string; job?: string; alsoJobs?: string[]; exited?: boolean; unread?: true };
 
 // Windows' stand-in for a CLI's process group: a Job Object, made by the
 // runner's helper (win32-helper.ps1) as the CLI starts. Ending it ends
@@ -82,6 +85,7 @@ export function newJobName(): string {
 }
 
 const SCAN_MS = 5000;
+const SCANS_FAILED_TO_SAY = 3; // hwt: about 45 s of them
 
 // Every CLI the runner starts gets its own process group (detached), so the
 // CLI and anything it spawned in that group (MCP servers) can be stopped
@@ -96,6 +100,9 @@ export class ProcessRegistry {
   private entries = new Map<number, Entry>();
   private scanTimer?: NodeJS.Timeout;
   private scanning = false;
+  // hwt: groups that were to be stopped while ps couldn't say whose they are now (hold).
+  private held = new Map<number, Group>();
+  private heldTimer?: NodeJS.Timeout;
   // Authorization entries come only from a live, challenge-authenticated peer.
   foreignEntries?: (fresh?: boolean) => Promise<Entry[]>;
 
@@ -133,7 +140,7 @@ export class ProcessRegistry {
     // nobody reads a finished draining runner's list.
     // A file of its own (no other runner writes it), and the list is only
     // deleted once that's written (Codex's third review).
-    const left = [...this.lingering].filter((e) => e.job);
+    const left = [...[...this.lingering].filter((e) => e.job), ...this.heldEntries()]; // hwt: and the groups it couldn't place
     if (left.length) {
       const file = path.join(path.dirname(this.file), `${JOB_LEFTOVERS}${crypto.randomBytes(8).toString('hex')}.json`);
       try {
@@ -143,6 +150,7 @@ export class ProcessRegistry {
         return false;
       }
     }
+    this.letGoOfHeld(); // hwt: or a later look would write the list again
     try {
       fs.rmSync(this.file, { force: true });
     } catch {
@@ -154,7 +162,7 @@ export class ProcessRegistry {
   private save(): boolean {
     try {
       // Exited CLIs whose jobs haven't been ended yet too, for the next start.
-      const left = [...this.lingering].filter((e) => e.job);
+      const left = [...[...this.lingering].filter((e) => e.job), ...this.heldEntries()]; // hwt: and the groups still to be placed
       atomicWriteFileSync(this.file, JSON.stringify([...this.entries.values(), ...left], null, 1));
       return true;
     } catch (e) {
@@ -186,8 +194,9 @@ export class ProcessRegistry {
     const spawnedAt = Date.now();
     // Synchronous, so the runner hasn't seen the CLI exit yet and the pid is
     // still the CLI's: what this reads is the CLI's start.
-    const info = processInfo(pid);
-    const start = info ? startOf(info) : IS_WINDOWS ? { lstart: approxStartTime(spawnedAt) } : {};
+    const info = processLook(pid);
+    // hwt: ps didn't say: the next scan asks again.
+    const start = info === 'unsure' ? { unread: true as const } : info ? startOf(info) : IS_WINDOWS ? { lstart: approxStartTime(spawnedAt) } : {};
     // The name is recorded straight away, so a runner that stops before the
     // helper answers still leaves it for the next start (Codex's fourth
     // review). Safe to end: the helper refuses a process that started after
@@ -301,18 +310,25 @@ export class ProcessRegistry {
 
   // The thread whose CLI ran a tool command in this process group (noted by
   // scan), or whose CLI leads it. For a process that's lost its parents.
-  // A noted group counts only while it's the same group (sameGroup): once
+  // A noted group counts only while it's the same group (groupLook): once
   // everything in it has gone its number is free, and an app opened from the
   // Dock leads a group numbered after itself. On 19 Dec 2026 the Mac app got
   // a long-gone tool command's number this way, was taken for that thread,
   // and was refused leaving Plan first as if it were an agent.
+  // hwt: throws when a thread's group had this number and ps can't say whether it's
+  // still that one. "No thread" would give the connection the owner's access; thrown, it's
+  // closed, and the client tries again (peer.ts).
   threadOfGroup(pgid: number): string | undefined {
+    let unsure = false;
     for (const e of this.entries.values()) {
       if (!e.threadId) continue;
       if (e.pid === pgid) return e.threadId;
       const noted = e.groups?.find((g) => g.pgid === pgid);
-      if (noted && sameGroup(noted)) return e.threadId;
+      const look = noted ? groupLook(noted) : false;
+      if (look === true) return e.threadId;
+      if (look === 'unsure') unsure = true;
     }
+    if (unsure) throw new Error(`ps didn't say whether process group ${pgid} is still the one a thread's command ran in`);
     return undefined;
   }
 
@@ -413,9 +429,64 @@ export class ProcessRegistry {
     return (this.entries.get(pid)?.groups ?? []).map((g) => g.pgid);
   }
 
-  // Groups the CLI's tool commands ran in that are still running.
+  // Groups the CLI's tool commands ran in that are still running, to be stopped.
+  // hwt: one ps can't place just now isn't among them, as its number may be another's by
+  // now; it's kept, and stopped once ps has said it's still that group (settleHeld).
   toolGroups(pid: number): number[] {
-    return (this.entries.get(pid)?.groups ?? []).filter((g) => sameGroup(g)).map((g) => g.pgid);
+    const still: number[] = [];
+    for (const g of this.entries.get(pid)?.groups ?? []) {
+      const look = groupLook(g);
+      if (look === true) still.push(g.pgid);
+      else if (look === 'unsure') this.hold(g);
+    }
+    return still;
+  }
+
+  // hwt: groups to be stopped that ps couldn't place. They stay in the list on disk (as an
+  // entry of their own, with no CLI) for the next start's sweep, and this runner asks again
+  // at each scan's interval until ps has answered for them.
+  private hold(g: Group): void {
+    this.held.set(g.pgid, g);
+    this.log.warn("ps didn't say whose process group this is now; asking again before stopping it", { pgid: g.pgid });
+    this.save();
+    this.heldTimer ??= setInterval(() => this.settleHeld(), SCAN_MS).unref();
+  }
+
+  // hwt: takes on the groups another list was holding (a dead draining runner's, whose list
+  // main.ts is about to remove).
+  takeHeld(from: ProcessRegistry): void {
+    for (const g of from.held.values()) this.hold(g);
+    from.letGoOfHeld();
+  }
+
+  private letGoOfHeld(): void {
+    this.held.clear();
+    clearInterval(this.heldTimer);
+    this.heldTimer = undefined;
+  }
+
+  private heldEntries(): Entry[] {
+    return this.held.size ? [{ pid: 0, command: '', startedAt: new Date().toISOString(), groups: [...this.held.values()] }] : [];
+  }
+
+  settleHeld(): void {
+    const ours: number[] = [];
+    let settled = false;
+    for (const g of [...this.held.values()]) {
+      const look = groupLook(g);
+      if (look === 'unsure') continue;
+      settled = this.held.delete(g.pgid);
+      if (look) ours.push(g.pgid);
+    }
+    if (ours.length) {
+      this.log.warn('stopping process groups that were waiting for ps', { groups: ours });
+      for (const g of ours) killGroup(g, 'SIGTERM');
+      setTimeout(() => {
+        for (const g of ours) if (groupAlive(g)) killGroup(g, 'SIGKILL');
+      }, 3000).unref();
+    }
+    if (settled) this.save();
+    if (this.held.size === 0) this.letGoOfHeld();
   }
 
   // Notes the process groups of every live CLI's descendants.
@@ -426,6 +497,7 @@ export class ProcessRegistry {
     this.scanning = true;
     try {
       const table = await psTable();
+      this.scanFailed = 0; // hwt
       const kids = new Map<number, number[]>();
       const pgidOf = new Map<number, number>();
       for (const r of table) {
@@ -436,7 +508,7 @@ export class ProcessRegistry {
       }
       const found = new Map<Entry, Set<number>>();
       for (const e of this.entries.values()) {
-        const known = new Set((e.groups ?? []).map((g) => g.pgid));
+        const known = new Set((e.groups ?? []).filter((g) => !g.unread).map((g) => g.pgid)); // hwt: one ps didn't answer for is looked at again
         const fresh = new Set<number>();
         const stack = [...(kids.get(e.pid) ?? [])];
         const seen = new Set<number>();
@@ -450,22 +522,38 @@ export class ProcessRegistry {
         }
         if (fresh.size) found.set(e, fresh);
       }
-      if (found.size === 0) return;
+      // hwt: a CLI ps didn't answer for when it started. Its pid is still its own: node has
+      // yet to see it exit, or it would be out of the map.
+      let read = false;
+      for (const e of this.entries.values()) {
+        if (!e.unread) continue;
+        const info = processLook(e.pid);
+        if (info === 'unsure') continue;
+        delete e.unread;
+        if (info) Object.assign(e, startOf(info));
+        read = true;
+      }
+      if (found.size === 0 && !read) return;
       for (const [e, pgids] of found) {
         if (!this.entries.has(e.pid)) continue; // exited while ps ran
         for (const pgid of pgids) {
-          e.groups ??= [];
-          const info = processInfo(pgid);
-          e.groups.push({ pgid, ...(info ? startOf(info) : { lstart: '' }) });
+          const info = processLook(pgid);
+          // hwt: found below the CLI just now, so it's the CLI's whether or not its number was noted before.
+          e.groups = (e.groups ?? []).filter((g) => g.pgid !== pgid);
+          e.groups.push({ pgid, ...(info && info !== 'unsure' ? startOf(info) : { lstart: '' }), ...(info === 'unsure' ? { unread: true as const } : {}) });
         }
       }
       this.save();
     } catch (e) {
-      this.log.debug('process scan failed', { error: String(e) });
+      // hwt: nothing is known from a scan that failed, so every group noted before stays. Said
+      // once when it goes on, as tool commands started meanwhile aren't noted.
+      if (++this.scanFailed === SCANS_FAILED_TO_SAY) this.log.warn("can't list this machine's processes, so new tool commands aren't noted until ps answers", { error: String(e), scans: this.scanFailed });
+      else this.log.debug('process scan failed', { error: String(e) });
     } finally {
       this.scanning = false;
     }
   }
+  private scanFailed = 0;
 
   // Stops groups recorded by a previous runner that are still alive and
   // waits until they're gone, so a resumed session never runs beside the
@@ -508,7 +596,7 @@ export class ProcessRegistry {
     );
   }
 
-  async sweepOrphans(graceMs = 3000): Promise<number> {
+  async sweepOrphans(graceMs = 3000, askAgainMs = HOLD_OFF_MS): Promise<number> { // hwt: askAgainMs
     const previous = readJsonSync<Entry[]>(this.file) ?? [];
     // And the jobs finished draining runners couldn't end.
     // Their files go only once what's still to do is saved in this list.
@@ -519,7 +607,10 @@ export class ProcessRegistry {
     } catch {
       // no run folder yet
     }
-    for (const f of handedFiles) for (const e of readJsonSync<Entry[]>(f) ?? []) if (e && typeof e.job === 'string') previous.push({ ...e, exited: true });
+    for (const f of handedFiles) for (const e of readJsonSync<Entry[]>(f) ?? []) {
+      if (e && typeof e.job === 'string') previous.push({ ...e, exited: true });
+      else if (e?.pid === 0) previous.push(e); // hwt: groups a finished draining runner couldn't place (heldEntries)
+    }
     // What the previous runner's CLIs left, whatever became of the CLIs. A
     // job that can't be ended now is kept for the next start. The names only
     // ever reach jobs called threadbear-job-<random>, the runner's own.
@@ -529,12 +620,26 @@ export class ProcessRegistry {
       if (!ended[i]) this.lingering.add({ ...e, exited: true });
     });
     const targets: number[] = [];
+    let ask: [Group & { startedAt?: string }, string?][] = []; // hwt: asked again when ps didn't say
     for (const e of previous) {
       if (!e || typeof e.pid !== 'number' || e.exited) continue;
       // Its job has ended, and with it the CLI: its pid may be anyone's now.
       if (e.job && ended[jobbed.indexOf(e)] === 'ended') continue;
-      if (sameGroup({ pgid: e.pid, lstart: e.lstart ?? '', started: e.started, startedAt: e.startedAt }, e.lstart || e.started ? undefined : path.basename(e.command ?? ''))) targets.push(e.pid);
-      for (const g of e.groups ?? []) if (sameGroup(g)) targets.push(g.pgid);
+      ask.push([{ pgid: e.pid, lstart: e.lstart ?? '', started: e.started, startedAt: e.startedAt }, e.lstart || e.started ? undefined : path.basename(e.command ?? '')]);
+      for (const g of e.groups ?? []) ask.push([g]);
+    }
+    // hwt: one ps didn't answer for is neither stopped nor forgotten: asked again once, and then
+    // kept for settleHeld, so a start waits seconds for a stuck ps, not minutes.
+    for (let go = 1; ask.length; go++) {
+      const again: typeof ask = [];
+      for (const a of ask) {
+        const look = groupLook(...a);
+        if (look === true) targets.push(a[0].pgid);
+        else if (look === 'unsure') again.push(a);
+      }
+      ask = again;
+      if (go === 2) break;
+      if (ask.length) await new Promise((r) => setTimeout(r, askAgainMs));
     }
     for (const pgid of targets) {
       this.log.warn('stopping a process group left over from a previous runner', { pgid });
@@ -547,6 +652,7 @@ export class ProcessRegistry {
     for (const pgid of stubborn) killGroup(pgid, 'SIGKILL');
     await waitGone(stubborn, 2000);
     this.entries.clear();
+    for (const [g] of ask) this.hold(g); // hwt
     // The leftovers' files go only once what's still to do from them is saved.
     if (this.save()) for (const f of handedFiles) fs.rmSync(f, { force: true });
     return targets.length;
@@ -650,9 +756,13 @@ function killTreeWindows(pid: number): boolean {
 }
 
 // True if the group is alive and still the one that was recorded.
-function sameGroup(g: Group & { startedAt?: string }, commandHint?: string): boolean {
+// hwt: 'unsure' when ps didn't say who leads it now: neither ours to stop nor anyone else's.
+// Was sameGroup, a plain boolean; a caller still by that name wouldn't compile, so a merge
+// can't bring in one that takes 'unsure' for a yes.
+function groupLook(g: Group & { startedAt?: string }, commandHint?: string): boolean | Unsure {
   if (!g || typeof g.pgid !== 'number' || g.pgid <= 1 || !groupAlive(g.pgid)) return false;
-  const leader = processInfo(g.pgid);
+  const leader = processLook(g.pgid);
+  if (leader === 'unsure') return 'unsure';
   // A pid is reused on Windows, and nothing holds it as a group does on a
   // Mac: unless the start time recorded matches, it isn't ours to stop.
   if (IS_WINDOWS) return Boolean(leader && g.lstart && sameStartTime(g.lstart, leader.lstart));
@@ -685,24 +795,35 @@ export type Started = { started?: string };
 export type ProcessInfo = { pgid: number; lstart: string; command: string } & Started;
 
 export function processInfo(pid: number): ProcessInfo | null {
+  const look = processLook(pid); // hwt
+  return look === 'unsure' ? null : look;
+}
+
+// hwt: what ps says of a process: null only when ps answered that there's no such process, and
+// 'unsure' when it didn't answer in LOOK_LIMIT_MS or couldn't be run. Anything that takes "no such
+// process" as leave to act (to take a lock, to stop a group) asks this, not processInfo.
+export function processLook(pid: number): ProcessInfo | null | Unsure {
   if (IS_WINDOWS) return processInfoWindows(pid);
+  const limit = lookLimit(pid);
+  if (!limit) return pidExists(pid) ? 'unsure' : null;
+  const until = performance.now() + limit;
   try {
     for (let tries = 1; ; tries++) {
       // Read /proc either side of ps: two different starts mean the pid was
       // reused meanwhile, so one process's start would pair with another's
       // group and command; read again. One side missing isn't that (it
       // exited just after ps, or /proc couldn't say), so keep the other
-      // rather than answer "gone": sameGroup takes a gone leader as its
+      // rather than answer "gone": groupLook takes a gone leader as its
       // group being the recorded one, which a stale record mustn't get.
       // On macOS the UTC reading comes first and the local one must be the
       // same process (group, command, and start moved by a real UTC
       // offset), or the pid may have changed hands between them: read
       // again. If they never agree (a process renaming itself, an odd TZ
       // in the runner's environment) the local reading stands alone, as
-      // before utc: was added; never null, which sameGroup takes for gone.
+      // before utc: was added; never null, which groupLook takes for gone.
       const before = linuxStart(pid);
-      const utc = process.platform === 'linux' ? undefined : psRow(pid, UTC_C_LOCALE);
-      const info = psRow(pid, C_LOCALE);
+      const utc = process.platform === 'linux' ? undefined : psRow(pid, UTC_C_LOCALE, until);
+      const info = psRow(pid, C_LOCALE, until);
       const after = linuxStart(pid);
       const agree = utc !== undefined && sameRow(utc, info);
       if (((before && after && before !== after) || (utc !== undefined && !agree)) && tries < 3) continue;
@@ -711,14 +832,15 @@ export function processInfo(pid: number): ProcessInfo | null {
       const started = before ?? after ?? (agree ? `utc:${lstartSeconds(utc!.lstart)}` : undefined);
       return started ? { ...info, started } : info;
     }
-  } catch {
-    return null;
+  } catch (e) {
+    return lookFailed(pid, e) === 'unsure' && pidExists(pid) ? 'unsure' : null; // hwt
   }
 }
 
 // One ps reading; throws if the process is gone.
-function psRow(pid: number, env: NodeJS.ProcessEnv): ProcessInfo | null {
-  const out = execFileSync('/bin/ps', ['-o', 'pgid=,lstart=,command=', '-p', String(pid)], { encoding: 'utf8', env }).trim();
+// until (hwt): when the look it's part of runs out, on performance.now's clock.
+function psRow(pid: number, env: NodeJS.ProcessEnv, until: number): ProcessInfo | null {
+  const out = psOf(pid, 'pgid=,lstart=,command=', until - performance.now(), env).trim();
   // lstart is five fields in the C locale: "Mon Oct 26 15:04:05 2026".
   const m = /^(\d+)\s+(\S+\s+\S+\s+\d+\s+[\d:]+\s+\d+)\s+(.*)$/.exec(out);
   return m ? { pgid: Number(m[1]), lstart: m[2].replace(/\s+/g, ' '), command: m[3] } : null;
@@ -886,18 +1008,13 @@ function linuxStart(pid: number): string | undefined {
 
 // `timeoutMs`: how long its ps may run before it is stopped (a caller that gives up on it
 // would otherwise leave it running, and a Mac it is slow on is a busy one).
-export function psTable(timeoutMs?: number): Promise<{ pid: number; ppid: number; pgid: number }[]> {
-  return new Promise((resolve, reject) => {
-    execFile('/bin/ps', ['-axo', 'pid=,ppid=,pgid='], { encoding: 'utf8', maxBuffer: 16 * 1024 * 1024, timeout: timeoutMs }, (err, stdout) => {
-      if (err) return reject(err);
-      const rows: { pid: number; ppid: number; pgid: number }[] = [];
-      for (const line of stdout.split('\n')) {
-        const m = /^\s*(\d+)\s+(\d+)\s+(\d+)/.exec(line);
-        if (m) rows.push({ pid: Number(m[1]), ppid: Number(m[2]), pgid: Number(m[3]) });
-      }
-      resolve(rows);
-    });
-  });
+export async function psTable(timeoutMs = TABLE_LIMIT_MS): Promise<{ pid: number; ppid: number; pgid: number }[]> {
+  const rows: { pid: number; ppid: number; pgid: number }[] = [];
+  for (const line of (await psText(['-axo', 'pid=,ppid=,pgid='], timeoutMs)).split('\n')) { // hwt: psText, whose limit holds
+    const m = /^\s*(\d+)\s+(\d+)\s+(\d+)/.exec(line);
+    if (m) rows.push({ pid: Number(m[1]), ppid: Number(m[2]), pgid: Number(m[3]) });
+  }
+  return rows;
 }
 
 // ps's etime ([[dd-]hh:]mm:ss) in seconds, or undefined.
@@ -918,8 +1035,8 @@ export function etimeSeconds(etime: string): number | undefined {
 export function descendantStartedSince(pid: number, since: number, groups: number[] = [], now = Date.now()): Promise<boolean | undefined> {
   if (IS_WINDOWS) return Promise.resolve(undefined);
   return new Promise((resolve) => {
-    execFile('/bin/ps', ['-axo', 'pid=,ppid=,pgid=,etime=,stat='], { encoding: 'utf8', maxBuffer: 16 * 1024 * 1024, timeout: 30_000 }, (err, stdout) => {
-      if (err) return resolve(undefined);
+    void psText(['-axo', 'pid=,ppid=,pgid=,etime=,stat='], 30_000).catch(() => undefined).then((stdout) => { // hwt: psText, whose limit holds
+      if (stdout === undefined) return resolve(undefined);
       type Row = { pid: number; pgid: number; fresh: boolean };
       const kids = new Map<number, Row[]>();
       // The agent's own group too: a non-detached shell's worker stays in it.

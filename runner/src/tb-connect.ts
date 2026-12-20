@@ -6,7 +6,7 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { execFileSync } from 'node:child_process';
-import { processInfo, psTable } from './proc.ts';
+import { processLook, psTable } from './proc.ts';
 import { DEFAULT_PORT, paths, readRunnerJson, readToken, runnerUrl, type Config } from './config.ts';
 import os from 'node:os';
 import { IS_WINDOWS, dataDirFor } from './platform.ts';
@@ -89,7 +89,8 @@ export function runnerStartingOrDraining(home: string): boolean {
     try {
       const d = JSON.parse(fs.readFileSync(path.join(runDir, n), 'utf8')) as { pid?: unknown };
       if (typeof d?.pid !== 'number') continue;
-      const info = processInfo(d.pid);
+      const info = processLook(d.pid);
+      if (info === 'unsure') return true; // hwt: there, and ps didn't say what it is: worth another try
       if (info && (/main\.ts/.test(info.command) || (IS_WINDOWS && /^node(\.exe)?$/i.test(info.command.trim())))) return true;
     } catch {
       // gone or unreadable

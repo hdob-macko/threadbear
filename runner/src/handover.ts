@@ -33,7 +33,7 @@ import { copyVideoInto, placeVideoPaths } from './media.ts';
 import type { CommandHost } from './sync.ts';
 import type { DrainProjectOp, MembershipChange, Projects } from './projects.ts';
 import type { DrainTaskOp, ProjectTaskStore, TaskControl } from './project-tasks-store.ts';
-import { processInfo, type Entry } from './proc.ts';
+import { processInfo, processLook, type Entry } from './proc.ts';
 import { IS_WINDOWS } from './platform.ts';
 import { movingFreezes } from './moves.ts';
 
@@ -94,6 +94,13 @@ export function listDrainInfos(home: string): DrainInfo[] {
 export function runnerAlive(pid: number, info = processInfo(pid), windows = IS_WINDOWS): boolean {
   if (!info) return false;
   return /main\.ts/.test(info.command) || (windows && /^node(\.exe)?$/i.test(info.command.trim()));
+}
+
+// hwt: as runnerAlive, and true for a process ps couldn't describe (processLook). What follows
+// "gone" is stopping its CLIs and taking its threads, which a ps that timed out is no reason for.
+function runnerMayBeAlive(pid: number, windows = IS_WINDOWS): boolean {
+  const info = processLook(pid);
+  return info === 'unsure' || runnerAlive(pid, info, windows);
 }
 
 function bucketOf(t: Pick<ThreadSummary, 'archivedAt' | 'snoozedUntil'>, now: number): Bucket {
@@ -328,6 +335,11 @@ export class Peers {
   }
 
   private alive(pid: number): boolean {
+    return (this.deps.alive ?? runnerMayBeAlive)(pid); // hwt: a maybe counts, as "gone" sweeps its CLIs
+  }
+
+  // hwt: certainly that runner, so it may be signalled: a pid ps can't describe may be anyone's by now.
+  private mayStop(pid: number): boolean {
     return (this.deps.alive ?? runnerAlive)(pid);
   }
 
@@ -424,7 +436,7 @@ export class Peers {
   }
 
   private identified(pid: number): boolean {
-    return (this.deps.identified ?? ((p: number) => runnerAlive(p, undefined, false)))(pid);
+    return (this.deps.identified ?? ((p: number) => runnerMayBeAlive(p, false)))(pid); // hwt
   }
 
   private async connect(info: DrainInfo, hardUntil: number): Promise<{ peer: Peer } | Failure> {
@@ -572,7 +584,7 @@ export class Peers {
     // runner on, and stopping it here would stop work that one has.
     if (this.closing) return;
     const sendSignal = this.deps.kill ?? ((pid: number, sig: NodeJS.Signals) => process.kill(pid, sig));
-    if (this.alive(peer.info.pid)) {
+    if (this.mayStop(peer.info.pid)) {
       this.deps.log.error('a draining runner stopped answering; stopping it', { pid: peer.info.pid });
       try {
         sendSignal(peer.info.pid, 'SIGTERM');
@@ -582,7 +594,7 @@ export class Peers {
       await this.waitGone(peer.info.pid, this.deps.killWaitMs ?? 5_000);
       if (this.closing) return;
     }
-    if (this.alive(peer.info.pid)) {
+    if (this.mayStop(peer.info.pid)) {
       this.deps.log.error('a draining runner did not exit on SIGTERM; killing it', { pid: peer.info.pid });
       try {
         sendSignal(peer.info.pid, 'SIGKILL');
@@ -615,7 +627,7 @@ export class Peers {
       }
       const sendSignal = this.deps.kill ?? ((pid: number, sig: NodeJS.Signals) => process.kill(pid, sig));
       try {
-        sendSignal(peer.info.pid, 'SIGKILL');
+        if (this.mayStop(peer.info.pid)) sendSignal(peer.info.pid, 'SIGKILL');
       } catch {
         // gone
       }

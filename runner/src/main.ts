@@ -937,6 +937,7 @@ async function main(): Promise<void> {
     sweep: async (pid) => {
       const theirs = new ProcessRegistry(paths.run(cfg.home), log, drainChildrenName(pid));
       const n = await theirs.sweepOrphans();
+      registry.takeHeld(theirs); // hwt: what ps couldn't place is this runner's to finish
       theirs.removeFile();
       if (n) log.warn('stopped process groups a draining runner left', { pid, count: n });
     },

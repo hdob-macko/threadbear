@@ -141,8 +141,9 @@ A key used from a process the lookup finds under no thread (one that started a n
 session) is taken at its word, like the token below. A client that isn't under
 a CLI (the app, a terminal, a patch's action, the runner's own jobs) is what it
 says it is, once the lookup has found it. A lookup that can't say (it fails, takes
-over 6 seconds, finds nobody holding the socket, or finds a holder `ps` doesn't
-list) closes the connection with 4503 before any request runs, the owner token's
+over 6 seconds, finds nobody holding the socket, finds a holder `ps` doesn't
+list, or can't tell whether its process group is still the one a thread's command
+ran in) closes the connection with 4503 before any request runs, the owner token's
 and a key's alike, on every system (Daybreak finding 175): an unplaced owner
 token used to count as the owner. A client may connect again. A Mac looks with
 `lsof` at its fixed path and `/bin/ps`; Linux reads `/proc/net/tcp`, each

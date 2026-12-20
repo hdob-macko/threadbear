@@ -10,7 +10,7 @@
 // tried again until something it builds or checks changes on main (a fix
 // to a test counts, though it changes nothing that runs), and a tree whose
 // release crashed at startup isn't tried again until main changes.
-import { spawn, spawnSync } from 'node:child_process';
+import { spawn } from 'node:child_process';
 import { hwtSkipFollowChecks } from './hwt/follow-checks.ts'; // hwt:
 import { insideWindow, readUpdateWindow, untilOpen, UPDATE_NOW_MS, type WindowSetting } from './hwt/update-window.ts'; // hwt:
 import crypto from 'node:crypto';
@@ -22,6 +22,7 @@ import { currentLink, readRelease, readState, releaseExists, statePath, type Rel
 import type { RestartResult } from './restart.ts';
 import { atomicWriteFileSync, readJsonSync } from './fsutil.ts';
 import { APP_STAGED_REASON, launcherKey, RUNS_NODE_REASON, stagedAppPath } from './reinstall.ts';
+import { LOOK_LIMIT_MS, lookFailed, psOf } from './hwt/ps-limit.ts'; // hwt
 import { inBackground } from './background.ts';
 import { IS_WINDOWS } from './platform.ts';
 import type { UpdateFailure } from './fix-update.ts';
@@ -1371,7 +1372,10 @@ export function launchAgentBehind(
   // Linux has no launcher app (systemd runs node; install-runner.sh).
   if (onMain && env.THREADBEAR_SUPERVISED === '1' && platform === 'darwin') {
     const app = env.THREADBEAR_RUNNER_APP || findApp();
-    if (!app) {
+    if (app === 'unsure') {
+      // hwt: ps didn't say what started launch.mjs. Nothing about the app until the next check:
+      // "runs node" would have it installed again.
+    } else if (!app) {
       why.push(RUNS_NODE_REASON);
     } else {
       // missing or unreadable: rebuilt by the same command
@@ -1394,11 +1398,21 @@ export function launchAgentBehind(
 // The launcher app this runner runs under, from the process tree: the
 // runner's parent is launch.mjs and launch.mjs's parent is the app's
 // executable. Undefined when it's anything else (node, a test, a shell).
+// hwt: 'unsure' when ps ran out of time or couldn't be run.
 function launcherAppAbove(): string | undefined {
-  const ps = (field: string, pid: number) => spawnSync('ps', ['-o', `${field}=`, '-p', String(pid)], { encoding: 'utf8' }).stdout?.trim() ?? '';
-  const grandparent = Number(ps('ppid', process.ppid));
+  const ps = (field: string, pid: number) => {
+    try {
+      return psOf(pid, `${field}=`, LOOK_LIMIT_MS).trim();
+    } catch (e) {
+      return lookFailed(pid, e) ?? '';
+    }
+  };
+  const above = ps('ppid', process.ppid);
+  if (above === 'unsure') return above;
+  const grandparent = Number(above);
   if (!grandparent || grandparent <= 1) return undefined;
-  return appOfExecutable(ps('comm', grandparent));
+  const program = ps('comm', grandparent);
+  return program === 'unsure' ? program : appOfExecutable(program);
 }
 
 // "<x>.app/Contents/MacOS/Threadbear Runner" to "<x>.app", else undefined.

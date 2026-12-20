@@ -468,7 +468,7 @@ export async function threadOfSocket(sock: PeerSocket, deps: PeerDeps): Promise<
     pids = holders.filter((p) => p !== process.pid);
     // Only the runner itself: its own connection, the owner's.
     if (pids.length === 0) return deps.includeOwnerPids ? { kind: 'owner', pids: [process.pid] } : OWNER_PEER;
-    if (!(windows && !deps.lsof)) table = await deadline((deps.table ?? (platform === 'linux' ? () => procTable(deps.procRoot) : psTable))(), ms);
+    if (!(windows && !deps.lsof)) table = await deadline((deps.table ?? (platform === 'linux' ? () => procTable(deps.procRoot) : () => psTable(ms)))(), ms); // hwt: its ps is stopped when this gives up on it
     // One that isn't in the process table has gone, or the table missed
     // it: either way its parents can't be walked.
     const live = new Set(table.map((r) => r.pid));

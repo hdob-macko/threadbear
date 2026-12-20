@@ -579,6 +579,11 @@ same checks as waiting for a thread. The first match stops the remaining checks.
   `tb runner` runs `/bin/ps` (or reads `/proc/<pid>/environ` on Linux) on
   its own parents to see whether it's in a thread's shell
   (`runner/src/tb-connect.ts`).
+  While a CLI is running the runner also lists every process's number,
+  parent and group with `/bin/ps` every 5 seconds, to know which ones a
+  thread's commands started (`runner/src/proc.ts`), and looks one up with
+  `/bin/ps`, through `/bin/sh`, before it stops it. It stops waiting for a
+  `ps` that doesn't answer (docs/hwt-ps-limit.md).
 - **Whether each Claude or Codex login is signed in** (`runner/src/sign-in-state.ts`):
   when the runner starts, every 10 minutes, and after a turn the login
   refused, it runs `claude auth status --json` once per Claude login, in

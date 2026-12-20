@@ -1,6 +1,6 @@
 import fs from 'node:fs';
 import path from 'node:path';
-import { ownStartTime, pidExists, processInfo, sameStart, sameStartTime, startOf, type Started } from './proc.ts';
+import { ownStartTime, pidExists, processInfo, processLook, sameStart, sameStartTime, startOf, type Started } from './proc.ts';
 import { IS_WINDOWS } from './platform.ts';
 
 // One runner per data dir. A second one (`npm start` while the LaunchAgent
@@ -73,7 +73,10 @@ function readHolder(file: string): Holder | null {
 
 function holderAlive(h: Holder): boolean {
   if (IS_WINDOWS) return holderAliveWindows(h);
-  const info = processInfo(h.pid);
+  const info = processLook(h.pid);
+  // hwt: there, but ps didn't say what it is: held, as on Windows below. Two runners on one
+  // data dir is the greater harm, and the next start asks again.
+  if (info === 'unsure') return true;
   if (!info) return false;
   // A runner under launch.mjs (a release) shows as launch.mjs, not main.ts.
   const runner = /main\.ts|launch\.mjs/.test(info.command);

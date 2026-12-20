@@ -6,6 +6,7 @@ import type { Clock, TimerHandle } from './clock.ts';
 import type { Logger } from './log.ts';
 import { isCliFor } from './stuck-jobs.ts';
 import { IS_WINDOWS } from './platform.ts';
+import { psText } from './hwt/ps-limit.ts'; // hwt
 
 // A CLI frozen on something only a person can answer (docs/protocol/updates.md,
 // "Frozen CLIs"). On 31 Oct 2026 a phone thread went to Bruce, its command
@@ -227,7 +228,7 @@ export function sampleSandbox(home: string): string {
 export function realProbe(): FrozenProbe {
   return {
     async processes() {
-      return parseProcs(await run('/bin/ps', ['-axo', 'pid=,command=']));
+      return parseProcs(await psText(['-axo', 'pid=,command='], 30_000)); // hwt: psText, whose limit holds
     },
     async stuckIn(pid) {
       const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'threadbear-sample-'));

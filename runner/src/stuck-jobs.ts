@@ -6,6 +6,7 @@ import type { Logger } from './log.ts';
 import type { BackgroundTask } from './adapters/types.ts';
 import { atomicWriteFileSync, readJsonSync } from './fsutil.ts';
 import { IS_WINDOWS } from './platform.ts';
+import { psText } from './hwt/ps-limit.ts'; // hwt
 
 // Background jobs that look stuck (docs/protocol/updates.md, "Stuck background
 // jobs"). A thread whose turn has ended stays in Running while its CLI
@@ -442,7 +443,7 @@ function realProbe(root = path.join('/tmp', `claude-${process.getuid?.() ?? 0}`)
     },
     async shells(sessionIds) {
       const out = new Map<string, BackgroundShell[]>();
-      const procs = parsePs(await run('ps', ['-axo', 'pid=,ppid=,time=,etime=,command=']));
+      const procs = parsePs(await psText(['-axo', 'pid=,ppid=,time=,etime=,command='], 60_000)); // hwt: psText, whose limit holds
       const lookedAt = Date.now();
       const kids = new Map<number, Proc[]>();
       for (const p of procs) kids.set(p.ppid, [...(kids.get(p.ppid) ?? []), p]);
