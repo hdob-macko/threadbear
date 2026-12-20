@@ -68,6 +68,8 @@ test("a fork's own patches show nothing of Mike's", async () => {
 // user" or "you". Comments are fine; debug-only Automation is skipped.
 const MIKE_MEANT = [
   /Mike'?s (new |newer |latest )?releases?\b/,
+  // The one thread his releases go into (bring-in.ts, Harry 19 Dec 2026).
+  /Mike'?s updates\b/,
   /releases? (from|Mike)|from Mike|Mike marked|Mike has a newer release|Mike hasn't made a release/i,
   /only Mike can fix/,
   /Made in Busselton by Mike/,

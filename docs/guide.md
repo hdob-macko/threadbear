@@ -3913,7 +3913,11 @@ changes merge with your own, without checking anything out, tells you what
 they bring and how it would settle any clashes, and asks. Nothing from the
 release runs until you say go: then it merges, runs the checks and lands. Let's Discuss starts one that
 talks the release through first, what's in it and what it means for your
-own changes, and changes nothing until you say. From a thread, `tb updates`
+own changes, and changes nothing until you say. The thread the runner starts
+by itself is the one "Mike's updates" thread: each newer release goes into it
+on top of the last, even after you've archived it (it comes back to your
+Inbox), and any work a release needs room for opens as a side thread under
+it. From a thread, `tb updates`
 says the same, and `tb updates check` looks again now.
 If you’ve turned on the [What’s new tour](#experiments),
 a small invitation appears once your app and runner are running the update.

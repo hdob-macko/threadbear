@@ -22,6 +22,14 @@ that folder. If something blocks it, report which step stopped and
 keep the prepared files for the owner. If they say they don't want
 these threads, or want them less often, change `releases.bringIn` in
 `runner.json` (a number of days, `"important"` or `"off"`).
+A thread the runner started is the one "Mike's updates" thread: every later
+release comes to it as a message on top of the last (it's brought back
+from the archive if need be), so keep it as the running record of what each
+release brought and what landed, and bring in the newest one waiting. Work
+that needs room of its own (settling a clash, fixing a failing check,
+trying something out) goes in a side thread you start from it with
+`create_thread`, which nests under it; bring what that finds back here
+before landing.
 A thread started by Let's Discuss uses section 1 to talk the release
 through first, and goes on to section 2 only once they say to.
 This copy of Threadbear is their fork of `mikecann/threadbear`: `origin` is

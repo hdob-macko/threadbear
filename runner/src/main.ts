@@ -34,7 +34,7 @@ import { dropScheduled, outsideElsewhere, scheduledSendMethods, sendScheduled, P
 import { RunnerUpdater, releaseTreeAt, releaseTreeAtAsync } from './update.ts';
 import { forgetProven, noteProven, readProven } from './proven-runners.ts';
 import { RELEASE_NOTES_SYSTEM, SETTLE_MS, Upstream } from './upstream.ts';
-import { BringIn } from './bring-in.ts';
+import { BringIn, UPDATES_TITLE } from './bring-in.ts';
 import { SwiftChanges } from './swift-changes.ts';
 import { commitBefore, commitOnMain, RemoteUpdateFixer, reportedOnDisk, UpdateFixer, type UpdateFailure } from './fix-update.ts';
 import { followOriginOn } from './follow-origin.ts';
@@ -1679,11 +1679,32 @@ async function main(): Promise<void> {
     // the checks in its worktree, then asks before landing.
     start: (r) => startOwnThread(runner, r, thisRelease?.checkout),
     open: openThread,
+    // Archived still counts: the one "Mike's updates" thread comes back
+    // with the next release on top (bring-in.ts). Only deleted doesn't.
+    exists: (threadId) => {
+      try {
+        runner.get(threadId);
+        return true;
+      } catch {
+        return false;
+      }
+    },
+    reopen: (threadId) => {
+      try {
+        runner.update({ threadId, archived: false });
+      } catch (e) {
+        log.warn('could not bring the updates thread back', { threadId, error: String((e as Error)?.message ?? e) });
+      }
+    },
     // The runner's, though shown as typed: it doesn't lift outside content's
     // hold (runner/outside.ts).
     send: (threadId, text) => void runner.send(threadId, text, [], { queue: true, notOwner: true, mikesAct: true }),
-    // The app's Bring Them In and Let's Discuss titles (UpdatesPanel).
-    openByHand: () => runner.list(['inbox', 'snoozed']).find((t) => /^(Bring in|Discuss) Mike's release /.test(t.title))?.id,
+    // The one updates thread if bring-in.json lost track of it (archived
+    // too), else the app's Bring Them In and Let's Discuss titles
+    // (UpdatesPanel) while they're open.
+    openByHand: () =>
+      runner.list(['inbox', 'snoozed', 'archived']).find((t) => t.title === UPDATES_TITLE)?.id ??
+      runner.list(['inbox', 'snoozed']).find((t) => /^(Bring in|Discuss) Mike's release /.test(t.title))?.id,
   });
   // A thread suggesting work when a login's week is about to go unused, and
   // the Usage panel's Find work for it (spare-week.ts). Only the main Mac's
