@@ -257,6 +257,16 @@ impl RunnerLogins {
             .map_or_else(|| provider_title(id), str::to_owned)
     }
 
+    /// The provider whose logo marks `pool` in the model picker's rail: the
+    /// one of its providers the pool is named after ("Claude", "Codex"),
+    /// else None, for a letter tile (`pool_monogram`), as Magpie's "M".
+    pub fn pool_mark_provider(&self, pool: &Pool) -> Option<String> {
+        let title = pool.title.trim();
+        crate::new_thread::pool_providers(pool, &self.accounts)
+            .into_iter()
+            .find(|p| self.provider_title(p).eq_ignore_ascii_case(title))
+    }
+
     pub fn cli_name(&self, id: &str) -> String {
         self.provider(id)
             .and_then(|p| p.cli_name.as_deref())
@@ -512,6 +522,45 @@ pub fn provider_title(id: &str) -> String {
                 .unwrap_or_default()
         }
     }
+}
+
+/// The letter on a pool's tile in the model picker's rail when no provider
+/// logo marks it (`RunnerLogins::pool_mark_provider`): its title's first
+/// letter or digit, uppercased, or "?" for a title with none.
+pub fn pool_monogram(title: &str) -> String {
+    title
+        .chars()
+        .find(|c| c.is_alphanumeric())
+        .map_or_else(|| "?".to_owned(), |c| c.to_uppercase().collect())
+}
+
+/// `pool_monogram` for each of `titles`, with two letters ("Wo", "We")
+/// where two pools would otherwise share one, so their tiles differ.
+pub fn pool_monograms(titles: &[&str]) -> Vec<String> {
+    let one: Vec<String> = titles.iter().map(|t| pool_monogram(t)).collect();
+    titles
+        .iter()
+        .zip(&one)
+        .map(|(title, letter)| {
+            if one.iter().filter(|l| *l == letter).count() < 2 {
+                return letter.clone();
+            }
+            let mut chars = title.chars().filter(|c| c.is_alphanumeric());
+            let first: String = chars
+                .next()
+                .map(|c| c.to_uppercase().collect())
+                .unwrap_or_default();
+            let second: String = chars
+                .next()
+                .map(|c| c.to_lowercase().collect())
+                .unwrap_or_default();
+            if first.is_empty() {
+                letter.clone()
+            } else {
+                first + &second
+            }
+        })
+        .collect()
 }
 
 /// Whether a provider's Auto mode is a real judge (Providers autoMode
@@ -1337,6 +1386,48 @@ impl<'a> ChipSettings<'a> {
             provider: provider.to_owned(),
             rows,
         }]
+    }
+
+    /// The model picker's rail with pools (fork change, Harry 20 Dec 2026):
+    /// every pool in order, then `UNPOOLED_COLUMN` when a login is outside
+    /// every pool. Empty without pools.
+    pub fn picker_pool_columns(&self) -> Vec<String> {
+        if !self.uses_pools() {
+            return Vec::new();
+        }
+        let mut columns: Vec<String> = self.logins.pools.iter().map(|p| p.id.clone()).collect();
+        if self.has_unpooled() {
+            columns.push(UNPOOLED_COLUMN.to_owned());
+        }
+        columns
+    }
+
+    /// The rail's Starred tab with pools: each starred model once, under
+    /// `prefer` (the pool showing) when it has it, else under the first pool
+    /// in rail order that does, as picking it moves the thread there. Pools
+    /// in rail order with `prefer` first, skipping those with none.
+    pub fn starred_by_pool(
+        &self,
+        starred: &[String],
+        prefer: &str,
+    ) -> Vec<(String, Vec<StarredPickerRow>)> {
+        let mut columns = self.picker_pool_columns();
+        if let Some(at) = columns.iter().position(|c| c == prefer) {
+            let first = columns.remove(at);
+            columns.insert(0, first);
+        }
+        let mut seen = std::collections::HashSet::new();
+        columns
+            .into_iter()
+            .filter_map(|column| {
+                let rows: Vec<_> = self
+                    .starred_rows(&column, starred)
+                    .into_iter()
+                    .filter(|item| seen.insert(starred_model_key(&item.provider, &item.row.id)))
+                    .collect();
+                (!rows.is_empty()).then_some((column, rows))
+            })
+            .collect()
     }
 
     pub fn effort_levels(&self) -> Vec<String> {
@@ -2212,6 +2303,54 @@ mod tests {
             RunnerLogins::default().provider_title("antigravity"),
             "Gemini"
         );
+    }
+
+    // Pools in the picker's rail (fork change, Harry 20 Dec 2026): a rail
+    // entry per pool, then No pool; a logo for a pool named after one of its
+    // providers, else a letter; Starred gathers every pool's stars.
+    #[test]
+    fn picker_rail_lists_pools_their_marks_and_starred_by_pool() {
+        let mut l = logins();
+        l.pools.push(Pool {
+            id: "magpie".into(),
+            title: "magpie".into(),
+            account_ids: vec!["claude-main".into(), "codex-main".into()],
+            ..Default::default()
+        });
+        let s = settings(&l);
+        assert_eq!(s.picker_pool_columns(), vec!["claude", "magpie"]);
+        assert_eq!(l.pool_mark_provider(&l.pools[0]).as_deref(), Some("claude"));
+        assert_eq!(l.pool_mark_provider(&l.pools[1]), None);
+        assert_eq!(pool_monogram("magpie"), "M");
+        assert_eq!(pool_monogram("  2nd pool"), "2");
+        assert_eq!(pool_monogram("--"), "?");
+        assert_eq!(
+            pool_monograms(&["Work", "Magpie", "weekends"]),
+            vec!["Wo", "M", "We"]
+        );
+
+        let starred = vec!["codex:gpt-6.1-sol".to_owned(), "claude:opus".to_owned()];
+        let ids =
+            |rows: &[StarredPickerRow]| rows.iter().map(|r| r.row.id.clone()).collect::<Vec<_>>();
+        // Each once: under the pool showing when it has it, else the first.
+        let by_pool = s.starred_by_pool(&starred, "claude");
+        assert_eq!(by_pool.len(), 2);
+        assert_eq!(by_pool[0].0, "claude");
+        assert_eq!(ids(&by_pool[0].1), vec!["opus"]);
+        assert_eq!(by_pool[1].0, "magpie");
+        assert_eq!(ids(&by_pool[1].1), vec!["gpt-6.1-sol"]);
+        let on_magpie = s.starred_by_pool(&starred, "magpie");
+        assert_eq!(on_magpie.len(), 1);
+        assert_eq!(on_magpie[0].0, "magpie");
+        assert_eq!(ids(&on_magpie[0].1), vec!["gpt-6.1-sol", "opus"]);
+
+        // A login outside every pool adds No pool at the end of the rail.
+        l.pools.truncate(1);
+        let s = settings(&l);
+        assert_eq!(s.picker_pool_columns(), vec!["claude", UNPOOLED_COLUMN]);
+        // Without pools the rail lists providers, not pools.
+        l.pools.clear();
+        assert!(settings(&l).picker_pool_columns().is_empty());
     }
 
     #[test]

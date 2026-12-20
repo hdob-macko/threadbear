@@ -69,24 +69,25 @@ Feature: The chips under the message box
     Then the "model" menu has a row "## Codex"
     And the "model" menu has a row "## Claude"
 
-  # Pool strip across the top, provider rail down the left, models on the right
-  # (Mike's pick, Option A, 26 Nov): the Swift app is frozen.
+  # Pools down the left rail, under Starred, and the chosen pool's models on
+  # the right, under each provider's name when it has more than one. Harry's
+  # fork, 20 Dec 2026, in place of Mike's pool strip across the top (26 Nov):
+  # "filter using the sidebar only".
   @composer.modelpicker
-  Scenario: Picking a pool, then a provider, then a model switches the thread
+  Scenario: Picking a pool in the rail, then a model, switches the thread
     When I open the model picker
     And I click "Pool: Personal" in the model picker
-    And I click "Provider: Codex" in the model picker
     And I click "GPT-6.1-Sol" in the model picker
     Then the model chip says "Personal · GPT-6.1-Sol · Low"
 
-  # Starred models live under the ★ tab at the top of the provider rail
-  # (Mike's pick, Option A, 29 Nov): the Swift app is frozen.
+  # Starred models live under the ★ tab at the top of the rail (Mike's pick,
+  # Option A, 29 Nov). With pools each shows once, under the pool showing when
+  # it has it, else the first that does, and picking one moves there.
   @composer.modelpicker
-  Scenario: Starring models collects them under the Starred tab in the provider rail
+  Scenario: Starring models collects them under the Starred tab in the rail
     When I open the model picker
     And I click "Star: Opus 5.5" in the model picker
     And I click "Pool: Personal" in the model picker
-    And I click "Provider: Codex" in the model picker
     And I click "Star: GPT-6.1-Sol" in the model picker
     And I click "Provider: Starred" in the model picker
     And I click "GPT-6.1-Sol" in the model picker
@@ -99,11 +100,10 @@ Feature: The chips under the message box
     And I click "Unstar: Opus 5.5" in the model picker
 
   @composer.modelpicker
-  Scenario: Switching pools stays on the active category from the previous pool
+  Scenario: Switching pools in the rail lists that pool's models, starred or not
     When I open the model picker
     And I click "Star: Fable 5.1" in the model picker
     And I click "Pool: Personal" in the model picker
-    And I click "Provider: Codex" in the model picker
     And I click "Star: GPT-6.1-Sol" in the model picker
     And I click "GPT-6.1-Sol" in the model picker
     Then the model chip says "Personal · GPT-6.1-Sol · Low"
@@ -119,8 +119,8 @@ Feature: The chips under the message box
     And I click "Unstar: GPT-6.1-Sol" in the model picker
     And I click "Unstar: Fable 5.1" in the model picker
 
-  # Logins not in any pool get a "No pool" tab at the end of the pool strip
-  # (Mike's pick, Option A, 26 Nov): the Swift app is frozen.
+  # Logins not in any pool get a "No pool" tab at the foot of the rail, after
+  # a divider (Mike's pick, 26 Nov, moved into the rail in Harry's fork).
   @composer.modelpicker
   Scenario: The No pool tab lets a thread pick models on logins outside any pool
     Given the runner also has logins outside any pool
@@ -137,13 +137,12 @@ Feature: The chips under the message box
     When I pick "Login: solo-low" from the "model" menu
     Then the model chip says "solo-low · Opus 5.5"
     And the "model" menu has a row "--- Login: solo-low (not in a pool)"
+    # It opens on No pool, Codex's models under Claude's, below the fold.
     When I open the model picker
-    And I click "Provider: Codex" in the model picker
-    And I click "GPT-6.1-Sol" in the model picker
+    And I search the model picker for "GPT-6.1-Sol" and press Return
     Then the model chip says "Codex solo-codex · GPT-6.1-Sol · Low"
     When I open the model picker
     And I click "Pool: Personal" in the model picker
-    And I click "Provider: Codex" in the model picker
     And I click "GPT-6.1-Sol" in the model picker
     Then the model chip says "Personal · GPT-6.1-Sol · Low"
 
@@ -154,7 +153,6 @@ Feature: The chips under the message box
     Given the runner also has a Gemini login and an OpenCode login
     When I open the model picker
     And I click "Pool: No pool" in the model picker
-    And I click "Provider: Gemini" in the model picker
     And I click "Gemini 4 Neon" in the model picker
     Then the model chip says "Gemini · Gemini 4 Neon · High"
     And the "model" menu has a row "[x] High"
@@ -168,7 +166,6 @@ Feature: The chips under the message box
     And the "model" menu has no row "[ ] Extra high"
     And the "model" menu has no row "[x] Extra high"
     When I open the model picker
-    And I click "Provider: OpenCode" in the model picker
     And I click "GPT-6 Astra" in the model picker
     Then the "model" menu has no row "[ ] High"
     When OpenCode finishes checking effort levels for GPT-6 Astra
@@ -184,7 +181,6 @@ Feature: The chips under the message box
     Then right-clicking Send doesn't offer "Send once in Persistent mode"
     When I open the model picker
     And I click "Pool: Personal" in the model picker
-    And I click "Provider: Codex" in the model picker
     And I click "GPT-6.3-Astra" in the model picker
     Then the "model" menu has no row "[ ] Persistent mode"
     And the model chip says "Personal · GPT-6.3-Astra · Low"

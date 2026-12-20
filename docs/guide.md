@@ -2492,17 +2492,22 @@ it off.
 
 OpenCode, Cursor and Grok, and other agent CLIs that speak the Agent Client
 Protocol, get threads of their own too. If one is installed and logged in
-it turns up as a login and a pool, with its models in the picker. In the model picker, pools sit across the top, the chosen pool's providers down
-the left, and that provider's models on the right (search looks across
-every provider in the chosen pool). Hover any model and click its star to keep
-your favourites under the ★ tab at the top of the provider rail, across all
-providers in the active pool (synced across your Mac and phones, along with
-your last-used pool/model picks, recent slash commands, accent colour and
-dictation words); each provider's default model is marked Default.
-When any login isn't in a pool, a **No pool**
-tab appears after a divider so you can still pick its models and pin the thread
-directly to it (or choose a specific login from the inline pills at the foot,
-which stay on one row with `+N` to expand when a pool has many logins). OpenCode's
+it turns up as a login and a pool, with its models in the picker. In the model picker, the
+rail down the left is the only filter: ★ Starred at the top, then one icon per
+pool (the pool's own icon, else its provider's logo when it's named after one,
+else its first letter, two when pools share one), then **No pool** after a
+divider when any login isn't in a pool. Hover an icon for the pool's name, how
+many logins it has and their room; a dot marks the pool new threads start on.
+Pick a pool and its models fill the right, under each provider's name when the
+pool has more than one, and search looks through that pool. Hover any model and
+click its star to keep it under ★: each starred model shows once, under the
+pool you're on when that pool has it, else the first pool that does, and
+picking it moves the thread there (stars sync across your Mac and phones, along
+with your last-used pool/model picks, recent slash commands, accent colour and
+dictation words); each provider's default model is marked Default. Without
+pools the rail lists providers instead. On **No pool** you can pin the thread
+straight to a login (or choose one from the inline pills at the foot, which
+stay on one row with `+N` to expand when a pool has many logins). OpenCode's
 free models work with no login; Cursor needs `agent login` first, and Grok
 `grok login`.
 Gemini on a Google AI plan (Pro or Ultra) runs through Google's own
