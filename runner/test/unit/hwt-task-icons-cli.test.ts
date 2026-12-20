@@ -204,6 +204,7 @@ test('inside a thread, tb icon self sets its task icon with its own key, notes a
     assert.equal(cleared.code, 0, cleared.err);
     assert.equal(cleared.out.trim(), `${me.id.slice(0, 8)} (no task icon)`);
     assert.equal(s.icon(me.id), undefined);
+    assert.equal(s.h.runner.get(me.id).startedBy, undefined, 'no "Started by Task" left on a thread that had no byline');
 
     // By a prefix of its id too, as tb takes ids.
     assert.equal((await s.tb(['icon', me.id.slice(0, 8), 'n8n'], as)).code, 0);

@@ -56,6 +56,11 @@ test('withTaskIcon sets, keeps the byline, and clears', () => {
   assert.deepEqual(withTaskIcon(set, ''), { kind: 'tool', label: 'Event Inbox', why: 'x' });
   assert.deepEqual(withTaskIcon(undefined, 'fillout'), { kind: 'tool', label: 'Task', icon: 'hwt:fillout' });
   assert.equal(withTaskIcon(undefined, ''), undefined);
+  // The stand-in byline goes with the icon, so the row doesn't say "Started by Task".
+  assert.equal(withTaskIcon(withTaskIcon(undefined, 'fillout'), ''), undefined);
+  // A byline with more to it than the stand-in stays.
+  assert.deepEqual(withTaskIcon({ kind: 'tool', label: 'Task', why: 'inc_1', icon: 'hwt:make' }, ''), { kind: 'tool', label: 'Task', why: 'inc_1' });
+  assert.deepEqual(withTaskIcon({ kind: 'thread', label: 'Task', threadId: 'p1', icon: 'hwt:make' }, ''), { kind: 'thread', label: 'Task', threadId: 'p1' });
   // An SF Symbol someone else set is left alone when clearing.
   const sym: ThreadStartedBy = { kind: 'tool', label: 'GitHub', icon: 'wrench' };
   assert.equal(taskIconKey(sym), undefined);
@@ -212,7 +217,7 @@ test('setThreadTaskIcon updates startedBy, marks dirty, and refuses bad ids/keys
   setThreadTaskIcon(f.r, 't1', 'make');
   assert.equal(f.rec.startedBy?.icon, 'hwt:make');
   setThreadTaskIcon(f.r, 't1', '');
-  assert.equal(f.rec.startedBy?.icon, undefined);
+  assert.equal(f.rec.startedBy, undefined, 'no byline left where there was none');
   assert.throws(() => setThreadTaskIcon(f.r, 'nope', 'make'));
   assert.throws(() => setThreadTaskIcon(f.r, 't1', 'Bad Key'));
 });

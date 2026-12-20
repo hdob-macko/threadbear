@@ -10,7 +10,10 @@ Threads without one keep the normal tile. Code: `runner/src/hwt/` (runner),
 The key rides on the existing `startedBy.icon` as `"hwt:<key>"`, so Convex,
 the mirror and other runners need no change. A thread with no `startedBy`
 gets `{ kind: "tool", label: "Task", icon: "hwt:<key>" }` (`kind` stays one
-the runner already accepts). Any other `startedBy.icon` is still an SF Symbol
+the runner already accepts). Clearing the icon takes that stand-in away
+again, so a thread that had no byline gets none back rather than "Started by
+Task" (a tool started with `--from Task` and nothing else loses its byline
+the same way). Any other `startedBy.icon` is still an SF Symbol
 for the byline; apps must not draw `hwt:*` as a symbol.
 
 ## Settings (runner.json `hwt.icons`)

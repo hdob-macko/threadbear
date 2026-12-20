@@ -19,18 +19,22 @@ import { playInto, type Play } from './routes.ts';
 import { call, load, memoryBackend } from './convex-memory.ts';
 import type { makeHarness } from './fakes.ts';
 import { Relay } from '../../src/relay.ts';
-import { ThreadIndex, type RemoteThreads } from '../../src/thread-index.ts';
+import { ThreadIndex, type RemoteThread, type RemoteThreads } from '../../src/thread-index.ts';
 import { nullLogger } from '../../src/log.ts';
 import { AGENT_MESSAGE_PREFIX } from '../../src/protocol.ts';
 import { phoneCommands } from '../../src/handover.ts';
 import { FAR_REPORT, farReportText } from '../../src/far-reports.ts';
 import { HWT_NOT_HELD, hwtSayNotHeld } from '../../src/hwt/not-held.ts';
-import { EVENT_INBOX_FOLDERS } from '../../src/hwt/task-icons.ts';
+import { EVENT_INBOX_FOLDERS, setThreadTaskIcon } from '../../src/hwt/task-icons.ts';
 
 type Harness = ReturnType<typeof makeHarness>;
 // What these read of an event and of the phone's row for a thread.
 type EventRow = { type: string; text?: unknown };
-type PhoneRow = { title: string; view?: string; archivedAt?: string; startedBy?: { icon?: string } };
+type PhoneRow = { title: string; view?: string; archivedAt?: string; startedBy?: { label?: string; icon?: string } };
+// What a play can do besides drive its thread: let the runner's sync write
+// what has changed (its timers run on the fake clock), and read the row
+// another Mac lists a thread by.
+type Mid = { settle(): Promise<void>; listed(id: string): Promise<RemoteThread | undefined> };
 
 const OWNER = 'owner-key';
 const TOKEN = 'phone-token';
@@ -39,10 +43,11 @@ const RUNNER = 'core0000001';
 const OTHER_MAC = 'mac00000002';
 
 // What a person sees of one thread on one route: its row (title, task icon,
-// whether it's archived) and what's in it (messages, then notes).
+// who started it, whether it's archived) and what's in it (messages, then notes).
 export type Seen = {
   title: string;
   icon: string | null;
+  byline: string | null;
   archived: boolean;
   messages: { role: 'user' | 'assistant'; text: string }[];
   notes: string[];
@@ -51,7 +56,7 @@ export type Seen = {
 // Plays one thread as playInto does (`p` drives it, `threadId` is it), with
 // the harness to set up any others, on a runner called `name`; then reads a
 // thread by its id here, through Convex as another Mac does, and as the phone does.
-async function hwtWays(play: (p: Play, h: Harness, threadId: string) => void | Promise<void>, name = 'harry-core') {
+async function hwtWays(play: (p: Play, h: Harness, threadId: string, mid: Mid) => void | Promise<void>, name = 'harry-core') {
   process.env.RUNNER_KEY = OWNER;
   delete process.env.RUNNER_KEY_NEXT;
   process.env.CONVEX_SITE_URL = 'https://site.example';
@@ -76,18 +81,6 @@ async function hwtWays(play: (p: Play, h: Harness, threadId: string) => void | P
     return run;
   };
   let h!: Harness;
-  const { sync, ids } = await playInto(post as never, { key: OWNER, runnerId: RUNNER, name }, [(p) => play(p, h, [...h.runner.threads.keys()].at(-1)!)], undefined, (made) => {
-    h = made;
-    return {};
-  });
-  const { sha256 } = load('lib') as { sha256: (s: string) => Promise<string> };
-  await b.ctx.db.insert('tokens', { hash: await sha256(TOKEN), name: 'iphone', kind: 'phone', expiresAt: Date.now() + 1e9, createdAt: Date.now() });
-
-  const here = (id: string): Seen => {
-    const t = h.runner.get(id);
-    const events = h.runner.events(id, {}).events as unknown as EventRow[];
-    return { title: t.title, icon: t.startedBy?.icon ?? null, archived: Boolean(t.archivedAt), messages: messagesOf(events), notes: notesOf(events) };
-  };
   // What another Mac's sidebar lists: that Mac's own thread index
   // (thread-index.ts), reading the backend as a current one does (the other
   // runners, then their rows changed since, sync:otherRunnersList and
@@ -126,6 +119,28 @@ async function hwtWays(play: (p: Play, h: Harness, threadId: string) => void | P
     assert.deepEqual(failed, [], "another Mac's reads of the backend didn't all answer");
     return listed;
   };
+  const mid: Mid = {
+    // As playInto does at the end, for the sidebar index's own timer.
+    settle: async () => {
+      for (let i = 0; i < 5; i++) {
+        h.clock.advance(1500);
+        await new Promise((r) => setTimeout(r, 20));
+      }
+    },
+    listed: async (id) => (await otherMacLists()).threads.find((r) => r.threadId === id),
+  };
+  const { sync, ids } = await playInto(post as never, { key: OWNER, runnerId: RUNNER, name }, [(p) => play(p, h, [...h.runner.threads.keys()].at(-1)!, mid)], undefined, (made) => {
+    h = made;
+    return {};
+  });
+  const { sha256 } = load('lib') as { sha256: (s: string) => Promise<string> };
+  await b.ctx.db.insert('tokens', { hash: await sha256(TOKEN), name: 'iphone', kind: 'phone', expiresAt: Date.now() + 1e9, createdAt: Date.now() });
+
+  const here = (id: string): Seen => {
+    const t = h.runner.get(id);
+    const events = h.runner.events(id, {}).events as unknown as EventRow[];
+    return { title: t.title, icon: t.startedBy?.icon ?? null, byline: t.startedBy?.label ?? null, archived: Boolean(t.archivedAt), messages: messagesOf(events), notes: notesOf(events) };
+  };
   // The row that Mac lists the thread by, and what opening it there shows,
   // through the relay as the Mac app reads it, with that list as its own.
   const viaRelay = async (id: string): Promise<Seen> => {
@@ -145,7 +160,7 @@ async function hwtWays(play: (p: Play, h: Harness, threadId: string) => void | P
     await relay.call(id, 'threads.events', { threadId: id });
     h.clock.advance(5000);
     const { events } = (await relay.call(id, 'threads.events', { threadId: id })) as { events: EventRow[] };
-    return { title: row.title, icon: row.startedBy?.icon ?? null, archived: Boolean(row.archivedAt), messages: messagesOf(events), notes: notesOf(events) };
+    return { title: row.title, icon: row.startedBy?.icon ?? null, byline: row.startedBy?.label ?? null, archived: Boolean(row.archivedAt), messages: messagesOf(events), notes: notesOf(events) };
   };
   // The phone and the website: the thread's row (phone:thread), and its
   // messages as they read them, from the page (phone:messages, with tool rows
@@ -157,6 +172,7 @@ async function hwtWays(play: (p: Play, h: Harness, threadId: string) => void | P
     return {
       title: thread.title,
       icon: thread.startedBy?.icon ?? null,
+      byline: thread.startedBy?.label ?? null,
       archived: thread.view === 'archived' || Boolean(thread.archivedAt),
       messages: page.messages.flatMap((m) => (m.role === 'user' || m.role === 'assistant' ? [{ role: m.role, text: m.text }] : [])),
       notes: page.messages.filter((m) => m.role === 'note').map((m) => m.text),
@@ -188,7 +204,7 @@ const ROUTES = [
 ] as const;
 
 // The same messages, and these notes, everywhere; the row as `row` says, everywhere.
-function sameEverywhere(ways: Record<'here' | 'relay' | 'phone', Seen>, want: { notes?: string[]; row?: Partial<Pick<Seen, 'title' | 'icon' | 'archived'>> }, what: string): void {
+function sameEverywhere(ways: Record<'here' | 'relay' | 'phone', Seen>, want: { notes?: string[]; row?: Partial<Pick<Seen, 'title' | 'icon' | 'byline' | 'archived'>> }, what: string): void {
   for (const note of want.notes ?? []) assert.ok(ways.here.notes.includes(note), `${what}: the note isn't here either: ${note}\nHere: ${JSON.stringify(ways.here.notes)}`);
   for (const [route, key] of ROUTES) {
     const seen = ways[key];
@@ -305,8 +321,36 @@ async function workerOutageGrouped(): Promise<void> {
   }
 }
 
+// ---- a task icon cleared (docs/hwt-task-icons.md) ---------------------------
+
+// On a thread with no byline of its own, as one Harry started: a task icon
+// set (as `tb icon` does) needs a stand-in byline to live in, and cleared,
+// it takes that with it. Once the other Mac has had the icon, no route may
+// still show it or "Started by Task": their rows must lose the byline, not
+// keep the one they had.
+async function taskIconCleared(): Promise<void> {
+  let before: { icon: string | null; byline: string | null } | undefined;
+  const w = await hwtWays(async (p, h, id, mid) => {
+    p.say('Done.');
+    p.endTurn({ needs: 'nothing' });
+    setThreadTaskIcon(h.runner, id, 'make');
+    await mid.settle();
+    const row = await mid.listed(id);
+    before = { icon: row?.startedBy?.icon ?? null, byline: row?.startedBy?.label ?? null };
+    setThreadTaskIcon(h.runner, id, '');
+  }, 'macbook');
+  try {
+    assert.deepEqual(w.refused, [], 'the backend took everything the runner sent');
+    assert.deepEqual(before, { icon: 'hwt:make', byline: 'Task' }, 'another Mac had the icon, on its stand-in byline, before it was cleared');
+    sameEverywhere(await w.ways(w.threadId), { row: { icon: null, byline: null } }, 'the thread whose task icon was cleared');
+  } finally {
+    await w.stop();
+  }
+}
+
 export const HWT_SCENARIOS: { name: string; run: () => Promise<void> }[] = [
   { name: "an agent's message from another runner, with its reply line, and the note that nothing holds the thread back", run: messagedFromAnotherRunner },
   { name: 'a reply passed back from a thread an agent here messaged on another runner', run: replyPassedBack },
   { name: "the leader of grouped Event Inbox worker reports: its title, icon and note, and the report put away under it with its own", run: workerOutageGrouped },
+  { name: 'a task icon set and cleared on a thread with no byline of its own leaves none behind', run: taskIconCleared },
 ];

@@ -233,15 +233,20 @@ export function taskIconKey(startedBy: ThreadStartedBy | undefined): string | un
   return icon && icon.startsWith(HWT_ICON_PREFIX) ? icon.slice(HWT_ICON_PREFIX.length) : undefined;
 }
 
-// startedBy with the task icon set ("" clears it). A thread with no startedBy
-// gets a tool byline labelled "Task" so the key has somewhere to live.
+// The byline a thread with no startedBy gets, so the key has somewhere to live.
+const STAND_IN: ThreadStartedBy = { kind: 'tool', label: 'Task' };
+
+// startedBy with the task icon set ("" clears it). Cleared, the stand-in goes
+// too: a thread with no byline of its own got none back and showed "Started
+// by Task" (a tool started with --from Task and nothing else loses its line
+// the same way).
 export function withTaskIcon(startedBy: ThreadStartedBy | undefined, key: string): ThreadStartedBy | undefined {
   if (!key) {
     if (!startedBy || !taskIconKey(startedBy)) return startedBy;
     const { icon: _drop, ...rest } = startedBy;
-    return rest;
+    return isDeepStrictEqual(rest, STAND_IN) ? undefined : rest;
   }
-  return { ...(startedBy ?? { kind: 'tool', label: 'Task' }), icon: HWT_ICON_PREFIX + key };
+  return { ...(startedBy ?? STAND_IN), icon: HWT_ICON_PREFIX + key };
 }
 
 // The runner pieces the RPCs need (Runner fits).
