@@ -9,7 +9,11 @@ import { peekRunnerJson, readRunnerJson, writeRunnerJson, type RunnerJson } from
 import { ErrorCode, RpcError, type ThreadStartedBy, type ThreadSummary } from '../protocol.ts';
 
 const HWT_ICON_PREFIX = 'hwt:';
-export const EVENT_INBOX_FOLDER = '/home/harry/event-inbox-worker';
+// The Event Inbox workers' folders on harry-core, Magpie's included.
+export const EVENT_INBOX_FOLDERS: readonly string[] = [
+  '/home/harry/event-inbox-worker',
+  '/home/harry/event-inbox-worker-magpie',
+];
 
 type IconEntry = { title: string; picture?: string; symbol?: string };
 type IconMode = 'task' | 'folder';
@@ -24,23 +28,44 @@ export type TaskIcons = {
   library: Record<string, IconEntry>;
 };
 
+// The one copy of the defaults: the app's built-in copy
+// (shared/hwt-icons/defaults.json) is only for a runner that hasn't answered,
+// and hwt-task-icons.test.ts fails when it drifts from this. A picture is a
+// name the app bundles: `full/<file>` for the square app icons
+// (shared/hwt-icons/full), `<name>.png` for the cut-out marks
+// (shared/hwt-icons/<name>.svg). A symbol is drawn when the picture can't be.
 const DEFAULT_LIBRARY: Record<string, IconEntry> = {
   'event-inbox': { title: 'Event Inbox', symbol: 'tray.full' },
-  fillout: { title: 'Fillout', picture: 'fillout.png' },
-  make: { title: 'Make', picture: 'make.png' },
-  n8n: { title: 'n8n', picture: 'n8n.png' },
-  airtable: { title: 'Airtable', picture: 'airtable.png' },
-  zite: { title: 'Zite', symbol: 'square.stack.3d.up' },
-  splose: { title: 'Splose', symbol: 'cross.case' },
-  stripe: { title: 'Stripe', picture: 'stripe.png' },
-  missive: { title: 'Missive', symbol: 'envelope.badge' },
-  gmail: { title: 'Gmail', picture: 'gmail.png' },
-  slack: { title: 'Slack', picture: 'slack.png' },
-  aircall: { title: 'Aircall', symbol: 'phone' },
-  whatsapp: { title: 'WhatsApp', picture: 'whatsapp.png' },
-  calendar: { title: 'Booking / Calendar', picture: 'googlecalendar.png' },
-  github: { title: 'GitHub', picture: 'github.png' },
-  executor: { title: 'Executor', symbol: 'bolt.horizontal' },
+  fillout: { title: 'Fillout', picture: 'full/fillout.png' },
+  'fillout-mark': { title: 'Fillout (mark)', picture: 'fillout.png' },
+  make: { title: 'Make', picture: 'full/make.png' },
+  'make-mark': { title: 'Make (mark)', picture: 'make.png' },
+  n8n: { title: 'n8n', picture: 'full/n8n.png' },
+  'n8n-mark': { title: 'n8n (mark)', picture: 'n8n.png' },
+  airtable: { title: 'Airtable', picture: 'full/airtable.png' },
+  'airtable-mark': { title: 'Airtable (mark)', picture: 'airtable.png' },
+  zite: { title: 'Zite', picture: 'full/zite.svg', symbol: 'square.stack.3d.up' },
+  'zite-mark': { title: 'Zite (mark)', symbol: 'square.stack.3d.up' },
+  splose: { title: 'Splose', picture: 'full/splose.png', symbol: 'cross.case' },
+  'splose-mark': { title: 'Splose (mark)', symbol: 'cross.case' },
+  stripe: { title: 'Stripe', picture: 'full/stripe.png' },
+  'stripe-mark': { title: 'Stripe (mark)', picture: 'stripe.png' },
+  missive: { title: 'Missive', picture: 'full/missive.png', symbol: 'envelope.badge' },
+  'missive-mark': { title: 'Missive (mark)', symbol: 'envelope.badge' },
+  gmail: { title: 'Gmail', picture: 'full/gmail.png' },
+  'gmail-mark': { title: 'Gmail (mark)', picture: 'gmail.png' },
+  slack: { title: 'Slack', picture: 'full/slack.png' },
+  'slack-mark': { title: 'Slack (mark)', picture: 'slack.png' },
+  aircall: { title: 'Aircall', picture: 'full/aircall.png', symbol: 'phone' },
+  'aircall-mark': { title: 'Aircall (mark)', symbol: 'phone' },
+  whatsapp: { title: 'WhatsApp', picture: 'full/whatsapp.png' },
+  'whatsapp-mark': { title: 'WhatsApp (mark)', picture: 'whatsapp.png' },
+  calendar: { title: 'Booking / Calendar', picture: 'full/calendar.png' },
+  'calendar-mark': { title: 'Booking / Calendar (mark)', picture: 'googlecalendar.svg' },
+  github: { title: 'GitHub', picture: 'full/github.png' },
+  'github-mark': { title: 'GitHub (mark)', picture: 'github.png' },
+  executor: { title: 'Executor', picture: 'full/executor.png', symbol: 'bolt.horizontal' },
+  'executor-mark': { title: 'Executor (mark)', symbol: 'bolt.horizontal' },
   folder: { title: 'Folder', symbol: 'folder' },
 };
 
@@ -48,7 +73,7 @@ export function defaultTaskIcons(): TaskIcons {
   return {
     mode: 'task',
     folderFallback: '',
-    folders: { [EVENT_INBOX_FOLDER]: 'event-inbox' },
+    folders: Object.fromEntries(EVENT_INBOX_FOLDERS.map((dir) => [dir, 'event-inbox'])),
     library: structuredClone(DEFAULT_LIBRARY),
   };
 }

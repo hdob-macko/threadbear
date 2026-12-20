@@ -6,9 +6,11 @@ import os from 'node:os';
 import path from 'node:path';
 import {
   cleanTaskIcons, defaultTaskIcons, getTaskIcons, hwtTaskIconMethods, mergeTaskIcons,
-  saveTaskIcons, setThreadTaskIcon, taskIconKey, withTaskIcon, EVENT_INBOX_FOLDER, type IconRunner,
+  saveTaskIcons, setThreadTaskIcon, taskIconKey, withTaskIcon, EVENT_INBOX_FOLDERS, type IconRunner,
 } from '../../src/hwt/task-icons.ts';
 import type { ThreadStartedBy, ThreadSummary } from '../../src/protocol.ts';
+
+const ROOT = path.resolve(import.meta.dirname, '../../..');
 
 function home(json: unknown = {}): string {
   const d = fs.mkdtempSync(path.join(os.tmpdir(), 'hwt-icons-'));
@@ -16,11 +18,28 @@ function home(json: unknown = {}): string {
   return d;
 }
 
-test('defaults: Event Inbox folder maps to event-inbox, task mode', () => {
+test('defaults: both Event Inbox worker folders map to event-inbox, task mode, no fallback', () => {
   const d = defaultTaskIcons();
   assert.equal(d.mode, 'task');
-  assert.equal(d.folders[EVENT_INBOX_FOLDER], 'event-inbox');
-  assert.ok(d.library.fillout && d.library.make && d.library['event-inbox']);
+  assert.equal(d.folderFallback, '');
+  assert.deepEqual(EVENT_INBOX_FOLDERS, ['/home/harry/event-inbox-worker', '/home/harry/event-inbox-worker-magpie']);
+  assert.deepEqual(d.folders, Object.fromEntries(EVENT_INBOX_FOLDERS.map((dir) => [dir, 'event-inbox'])));
+  assert.ok(d.library['event-inbox'] && d.library.fillout && d.library['fillout-mark']);
+});
+
+test('defaults: full app icons first, cut-outs as -mark, every picture bundled, and the app copy matches', () => {
+  const d = defaultTaskIcons();
+  assert.deepEqual(d.library.fillout, { title: 'Fillout', picture: 'full/fillout.png' });
+  assert.deepEqual(d.library.zite, { title: 'Zite', picture: 'full/zite.svg', symbol: 'square.stack.3d.up' });
+  assert.deepEqual(d.library['calendar-mark'], { title: 'Booking / Calendar (mark)', picture: 'googlecalendar.svg' });
+  for (const [k, e] of Object.entries(d.library)) {
+    if (!e.picture) continue;
+    // full/<file> is the app's bundled full icon; any other name a cut-out by its stem.
+    const file = e.picture.startsWith('full/') ? e.picture : e.picture.replace(/\.[^.]*$/, '') + '.svg';
+    assert.ok(fs.existsSync(path.join(ROOT, 'shared/hwt-icons', file)), `${k}: ${e.picture} isn't a picture the app bundles`);
+  }
+  const appCopy = JSON.parse(fs.readFileSync(path.join(ROOT, 'shared/hwt-icons/defaults.json'), 'utf8'));
+  assert.deepEqual(appCopy, d, "shared/hwt-icons/defaults.json is the app's built-in copy of defaultTaskIcons(): write it again from them");
 });
 
 test('withTaskIcon sets, keeps the byline, and clears', () => {
@@ -49,7 +68,7 @@ test('merge: user entries override defaults per key; a broken value falls back',
   const m = mergeTaskIcons({ library: { make: { title: 'Make.com', symbol: 'gearshape' }, custom: { title: 'C', symbol: 'star' } } });
   assert.equal(m.library.make.title, 'Make.com');
   assert.ok(m.library.custom && m.library.fillout);
-  assert.equal(m.folders[EVENT_INBOX_FOLDER], 'event-inbox');
+  assert.deepEqual(m.folders, defaultTaskIcons().folders);
   assert.deepEqual(mergeTaskIcons({ mode: 'nope' }), defaultTaskIcons());
 });
 
