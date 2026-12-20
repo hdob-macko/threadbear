@@ -89,11 +89,16 @@ export function insideWindow(w: UpdateWindow, now: number): boolean {
   return w.from < w.to ? t >= w.from && t < w.to : t >= w.from || t < w.to;
 }
 
-// How long until the window next opens (0 inside it), to the minute.
+// How long until the window next opens (0 inside it), to the minute. The wall
+// clock's gap, then put right by however far a clock change in between moved
+// the local time (London's 03:00 is two hours after midnight on 29 Mar 2026).
 export function untilOpen(w: UpdateWindow, now: number): number {
   if (insideWindow(w, now)) return 0;
-  const t = localMinutes(w, now);
-  return (((w.from - t) % 1440) + 1440) % 1440 * 60_000;
+  const minute = now - (now % 60_000);
+  const wall = (((w.from - localMinutes(w, minute)) % 1440) + 1440) % 1440;
+  const at = minute + wall * 60_000;
+  const off = ((((w.from - localMinutes(w, at)) % 1440) + 2160) % 1440) - 720;
+  return Math.max(0, at + off * 60_000 - now);
 }
 
 // `tb updates now` holds for this long at most: one build, not the rest of the day.

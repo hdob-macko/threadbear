@@ -4,7 +4,6 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
 import { tmpDir } from '../helpers/fakes.ts';
-import { FakeClock } from '../../src/clock.ts';
 import { nullLogger } from '../../src/log.ts';
 import { RunnerUpdater, type UpdateDeps } from '../../src/update.ts';
 import type { ReleaseJson } from '../../src/release.ts';
@@ -62,8 +61,20 @@ function harness(at: string, setting: unknown, extra: Partial<UpdateDeps> = {}) 
   fs.symlinkSync(path.join('releases', 'r1'), path.join(home, 'runner', 'current'));
   fs.writeFileSync(path.join(home, 'runner', 'state.json'), JSON.stringify({ current: 'r1', previous: null, lastGood: 'r1', boots: [] }));
   const release: ReleaseJson = { id: 'r1', commit: 'c1', dirty: false, builtAt: '2026-12-20T00:00:00Z', node: '24', checkout, prefix: 'runner/', tree: 'a+b+c+d' };
+  // Time moves only when a test says: no timer (updateNow's look soon, the
+  // next check) runs a check of its own between a test's steps.
+  const clock = {
+    t: Date.parse(at),
+    now() {
+      return this.t;
+    },
+    setTimeout: () => ({ cancel() {} }),
+    advance(ms: number) {
+      this.t += ms;
+    },
+  };
   const h = {
-    clock: new FakeClock(Date.parse(at)),
+    clock,
     deploys: 0,
     backend: 0,
     restarts: [] as string[],
@@ -100,7 +111,7 @@ function harness(at: string, setting: unknown, extra: Partial<UpdateDeps> = {}) 
     updateWindow: () => parseUpdateWindow(setting),
     ...extra,
   });
-  return { u, h };
+  return { u, h, home };
 }
 
 test('outside the window main is held (no backend deploy, no build); inside it, built as before', async () => {
@@ -145,18 +156,65 @@ test('tb updates now builds past the window, once', async () => {
 });
 
 test('tb updates now lapses after an hour with nothing built', async () => {
-  const t = harness('2026-12-20T14:02:00Z', '22:00-07:00 Europe/London');
-  t.h.main.tree = 'a+b+c+d';
-  t.u.updateNow();
+  for (const [after, built] of [[UPDATE_NOW_MS - 60_000, true], [UPDATE_NOW_MS, false]] as const) {
+    const t = harness('2026-12-20T14:02:00Z', '22:00-07:00 Europe/London');
+    t.h.main.tree = 'a+b+c+d';
+    await t.u.check(); // following main, so updateNow takes
+    t.u.updateNow();
+    assert.notEqual((t.u as unknown as { forceUntil?: number }).forceUntil, undefined);
+    assert.equal((await t.u.check())?.action, 'nothing', 'nothing to build yet');
+    t.h.clock.advance(after);
+    t.h.main.tree = 'x+b+c+d';
+    assert.equal((await t.u.check())?.action, built ? 'build' : 'nothing', `after ${after} ms`);
+    assert.equal(t.h.deploys, built ? 1 : 0);
+  }
+});
+
+test('a failed urgent build spends tb updates now, and the next main waits, not failed with the old error', async () => {
+  const t = harness('2026-12-20T14:02:00Z', '22:00-07:00 Europe/London', { deploy: async () => ({ ok: false, error: 'boom' }) });
   await t.u.check();
-  t.h.clock.advance(UPDATE_NOW_MS);
-  t.h.main.tree = 'x+b+c+d';
+  t.u.updateNow();
+  assert.deepEqual(await t.u.check(), { action: 'build' });
+  assert.equal(t.u.status().state, 'failed');
+  assert.equal((t.u as unknown as { forceUntil?: number }).forceUntil, undefined);
+  t.h.clock.advance(15 * 60_000);
+  t.h.main = { commit: 'c3', short: 'c3', subject: 'Fixed', tree: 'y+b+c+d' };
   assert.deepEqual(await t.u.check(), { action: 'nothing', why: 'waiting for the update window' });
-  assert.equal(t.h.deploys, 0);
+  const s = t.u.status();
+  assert.equal(s.state, 'idle');
+  assert.equal(s.waitingForWindow, '22:00-07:00 Europe/London');
+  assert.match(s.reason ?? '', /main at c3/);
+});
+
+test('a backend left half-deployed is put right outside the window, as before', async () => {
+  const t = harness('2026-12-20T07:03:00Z', '22:00-07:00 Europe/London');
+  fs.writeFileSync(path.join(t.home, 'backend.json'), JSON.stringify({ stepping: { at: 'c1' } }));
+  assert.deepEqual(await t.u.check(), { action: 'build' });
+  assert.equal(t.h.backend, 1);
+});
+
+test('untilOpen counts real time across a clock change', () => {
+  const w = win('03:00-07:00 Europe/London');
+  // 29 Mar 2026: London goes from 01:00 GMT to 02:00 BST, so its 03:00 is 02:00 UTC.
+  assert.equal(untilOpen(w, Date.parse('2026-03-29T00:00:00Z')), 2 * 3600_000);
+  // 25 Oct 2026: back from 02:00 BST to 01:00 GMT, so its 03:00 is 03:00 UTC.
+  assert.equal(untilOpen(w, Date.parse('2026-10-24T23:00:00Z')), 4 * 3600_000);
 });
 
 test('a setting that cannot be read holds nothing and says why', async () => {
   const t = harness('2026-12-20T14:02:00Z', '22:00-07:00 Mars/Olympus');
   assert.deepEqual(await t.u.check(), { action: 'build' });
   assert.match(t.u.status().windowProblem ?? '', /time zone/);
+});
+
+test("a followOrigin runner waiting for the window isn't said to be behind GitHub's main", async () => {
+  const at = '2026-12-20T14:02:00Z';
+  const t = harness(at, '22:00-07:00 Europe/London', {
+    followsOrigin: () => true,
+    fetchOrigin: async () => ({ ref: 'refs/remotes/origin/main' }),
+    // main has had something this runner hasn't since 08:00.
+    oldestMissing: async () => Date.parse('2026-12-20T08:00:00Z'),
+  });
+  assert.deepEqual(await t.u.check(), { action: 'nothing', why: 'waiting for the update window' });
+  assert.equal(t.u.status().followProblem, undefined);
 });

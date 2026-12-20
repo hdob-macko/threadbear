@@ -372,6 +372,9 @@ pub struct ThreadPane {
     /// read is the newest (a retry of an older one is let go).
     unreachable: Unreachable,
     load_gen: u64,
+    /// When the newest read began: the grace counts from the first failing
+    /// read's start, not its timeout.
+    read_began: std::time::Instant,
     error: Option<String>,
     /// The wait before a message still queued on an idle thread is let go
     /// (`check_queued`).
@@ -439,6 +442,7 @@ impl ThreadPane {
             load: ThreadLoad::opening(),
             unreachable: Unreachable::default(),
             load_gen: 0,
+            read_began: std::time::Instant::now(),
             error: None,
             queued_check: None,
             subagent_id: None,
@@ -491,6 +495,7 @@ impl ThreadPane {
             load: ThreadLoad::opening(),
             unreachable: Unreachable::default(),
             load_gen: 0,
+            read_began: std::time::Instant::now(),
             error: None,
             queued_check: None,
             subagent_id: Some(subagent_id),
@@ -803,6 +808,7 @@ impl ThreadPane {
     pub fn load(&mut self, cx: &mut Context<Self>) {
         // hwt: a retry still waiting (`read_failed`) is let go.
         self.load_gen += 1;
+        self.read_began = std::time::Instant::now();
         if self.subagent_id.is_some() {
             return self.load_subagent(cx);
         }
@@ -957,23 +963,21 @@ impl ThreadPane {
     /// as before: "Couldn't load this thread." with Try again, or the error
     /// line over rows already shown.
     fn read_failed(&mut self, e: RpcError, cx: &mut Context<Self>) {
-        if !(e.is_connection() && self.unreachable.failed(std::time::Instant::now())) {
+        let now = std::time::Instant::now();
+        if !(e.is_connection() && self.unreachable.failed(self.read_began, now)) {
             self.unreachable.reached();
             self.move_load(LoadEvent::ReadFailed { message: e.message }, cx);
             return;
         }
         self.move_load(LoadEvent::Unreachable, cx);
-        // A pane kept out of sight catches up when it's shown again; the one
-        // on show reads again soon, unless a newer read (the connection
-        // coming back) has begun by then.
-        if self.behind {
-            return;
-        }
+        // It reads again soon, unless a newer read (the connection coming
+        // back) has begun by then. Out of sight too: a panel's tab shown
+        // again only clears `behind` (thread_panels.rs), reading nothing.
         let gen = self.load_gen;
         cx.spawn(async move |this, cx| {
             cx.background_executor().timer(UNREACHABLE_RETRY).await;
             this.update(cx, |this, cx| {
-                if this.load_gen == gen && !this.behind {
+                if this.load_gen == gen {
                     this.load(cx);
                 }
             })

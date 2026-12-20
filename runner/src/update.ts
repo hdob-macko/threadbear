@@ -854,7 +854,10 @@ export class RunnerUpdater {
         this.tick();
         return;
       }
-      this.timer = this.deps.clock.setTimeout(() => this.tick(), CHECK_INTERVAL_MS);
+      // hwt: a held main looks again as the update window opens, so a window
+      // shorter than the five minutes between checks isn't missed.
+      const opens = this.windowOpensAt ? Date.parse(this.windowOpensAt) - this.deps.clock.now() : CHECK_INTERVAL_MS;
+      this.timer = this.deps.clock.setTimeout(() => this.tick(), Math.min(CHECK_INTERVAL_MS, Math.max(SOON_MS, opens)));
     });
   }
 
@@ -965,7 +968,13 @@ export class RunnerUpdater {
       if (origin) this.deps.onChange?.();
       // hwt: outside hwt.updateWindow, a main worth building waits for the window
       // (backend deploy, build and switch all), unless `tb updates now` said go.
-      if (this.holdForWindow(main, release, wasFailed)) return { action: 'nothing', why: 'waiting for the update window' };
+      if (this.holdForWindow(main, release)) {
+        // Waiting on purpose isn't falling behind GitHub's main.
+        this.behindNote = undefined;
+        this.behindSeenAt = undefined;
+        this.followProblem = this.originTrouble;
+        return { action: 'nothing', why: 'waiting for the update window' };
+      }
       if (main.commit !== this.backendTried) {
         this.backendTried = main.commit;
         const b = await (this.deps.deployBackend ?? runBackendDeploy)(dir, path.join(dir, release.prefix), home, main.commit, backendLogPath(home));
@@ -1053,6 +1062,9 @@ export class RunnerUpdater {
       const builds = main.buildTree ?? main.tree;
       const tries = !result.ok && (result.slept || result.unavailable) ? (this.slept?.tree === builds ? this.slept.tries : 0) + 1 : 0;
       this.slept = tries ? { tree: builds, tries } : undefined;
+      // hwt: `tb updates now` is spent on a build that ran, whether it worked or
+      // not; only a sleep it will try again keeps it.
+      if (result.ok || !(result.transient && tries < MAX_SLEPT_TRIES)) this.forceUntil = undefined;
       if (!result.ok) {
         const activation = this.recoverActivation(release.id);
         if (activation) {
@@ -1168,7 +1180,7 @@ export class RunnerUpdater {
   }
 
   // hwt: whether main waits for the update window; sets the state and reason when it does.
-  private holdForWindow(main: MainInfo, release: ReleaseJson, wasFailed: boolean): boolean {
+  private holdForWindow(main: MainInfo, release: ReleaseJson): boolean {
     const setting = (this.deps.updateWindow ?? (() => readUpdateWindow(this.deps.home)))();
     const problem = setting && 'problem' in setting ? setting.problem : undefined;
     if (problem !== this.windowProblem && problem) this.deps.log.warn('update window ignored', { problem });
@@ -1180,6 +1192,10 @@ export class RunnerUpdater {
     const now = this.deps.clock.now();
     if (this.forceUntil !== undefined && now >= this.forceUntil) this.forceUntil = undefined;
     if (!w || this.forceUntil !== undefined || insideWindow(w, now)) return false;
+    // A backend left half-deployed (a stepping stone live, timers to deliver
+    // again) is put right at the next check, as before, window or not.
+    const left = readJsonSync<{ stepping?: unknown; rearmDue?: unknown }>(path.join(this.deps.home, 'backend.json'));
+    if (left?.stepping !== undefined || left?.rearmDue === true) return false;
     // Only when there'd be a build: up to date, a pending restart or a release
     // waiting to start say so as before.
     const treeOf = this.deps.treeOf ?? releaseTreeAt;
@@ -1198,8 +1214,10 @@ export class RunnerUpdater {
     const opens = now + untilOpen(w, now);
     this.waitingForWindow = w.label;
     this.windowOpensAt = new Date(opens).toISOString();
-    this.state = wasFailed ? 'failed' : 'idle';
-    if (!wasFailed) this.reason = `waiting for the update window (${w.label}) to update to main at ${main.short}; tb updates now updates straight away`;
+    // A failure of this same main decides 'nothing' above, so one still on show
+    // is an older commit's: this one hasn't been built.
+    this.state = 'idle';
+    this.reason = `waiting for the update window (${w.label}) to update to main at ${main.short}; tb updates now updates straight away`;
     this.deps.log.debug('main held for the update window', { commit: main.short, window: w.label });
     return true;
   }

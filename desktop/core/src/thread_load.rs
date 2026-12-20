@@ -39,10 +39,12 @@ pub struct Unreachable {
 }
 
 impl Unreachable {
-    /// A read failed on the connection at `now`: still within the grace, so
-    /// `Event::Unreachable` rather than `Event::ReadFailed`.
-    pub fn failed(&mut self, now: std::time::Instant) -> bool {
-        let since = *self.since.get_or_insert(now);
+    /// A read that began at `began` failed on the connection at `now`: still
+    /// within the grace, so `Event::Unreachable` rather than
+    /// `Event::ReadFailed`. The grace counts from the first failing read's
+    /// start, so a read that took its whole timeout to fail counts that wait.
+    pub fn failed(&mut self, began: std::time::Instant, now: std::time::Instant) -> bool {
+        let since = *self.since.get_or_insert(began.min(now));
         now.saturating_duration_since(since) < UNREACHABLE_GRACE
     }
 

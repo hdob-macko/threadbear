@@ -53,7 +53,7 @@ Feature: Staying connected to the runner
   # waits under the connection bar and shows once it's back.
   @foundation.rpc
   Scenario: A thread opened while the runner restarts waits for it rather than failing
-    When the runner restarts and is gone for 6 seconds
+    When the runner restarts and is gone for 10 seconds
     And the app has lost the runner
     And I open the thread "Morning brief" while the runner is away
     Then the transcript doesn't say it couldn't be loaded while the app connects again

@@ -299,15 +299,19 @@ fn an_unreachable_runner_keeps_what_shows_and_says_nothing() {
 #[test]
 fn unreachable_lasts_the_grace_then_fails() {
     let t0 = std::time::Instant::now();
+    let s = std::time::Duration::from_secs;
     let mut u = Unreachable::default();
-    assert!(u.failed(t0));
-    assert!(u.failed(t0 + UNREACHABLE_GRACE - std::time::Duration::from_secs(1)));
-    assert!(!u.failed(t0 + UNREACHABLE_GRACE));
+    assert!(u.failed(t0, t0));
+    assert!(u.failed(t0, t0 + UNREACHABLE_GRACE - s(1)));
+    assert!(!u.failed(t0, t0 + UNREACHABLE_GRACE));
     u.reached();
-    assert!(
-        u.failed(t0 + UNREACHABLE_GRACE * 2),
-        "starts over once reached"
-    );
+    let t1 = t0 + UNREACHABLE_GRACE * 2;
+    assert!(u.failed(t1, t1), "starts over once reached");
+    // Reads that each take a 120 s timeout to fail: the grace counts from the
+    // first one's start, so the second (failing at 245 s) is past it.
+    let mut slow = Unreachable::default();
+    assert!(slow.failed(t0, t0 + s(120)));
+    assert!(!slow.failed(t0 + s(125), t0 + s(245)));
 }
 
 #[test]

@@ -67,14 +67,18 @@ When('I open the thread {string}, which fails to load', async function (this: Th
 When('I open the thread {string} while the runner is away', async function (this: ThreadbearWorld, title: string) {
   const t = await this.until(`a thread called "${title}"`, (d) => this.thread(d, title));
   await this.app.do({ cmd: 'open', id: t.id }).catch(() => undefined);
+  // Its spinner, with the runner still away: opened then, not once it's back.
+  await this.until(`"${title}" waiting on its spinner while the runner is away`, (d) => {
+    assert.notEqual(d.connection, 'connected', `the runner came back before "${title}" showed its spinner`);
+    return d.selection?.title === title && d.transcript?.state === 'loading' && d.transcript.spinner === true;
+  });
 });
 
 Then("the transcript doesn't say it couldn't be loaded while the app connects again", async function (this: ThreadbearWorld) {
-  const d = await this.until('the app connected again, never failing the read meanwhile', (d) => {
+  await this.until('the app connected again, never failing the read meanwhile', (d) => {
     assert.ok(!(d.transcript?.state ?? '').startsWith('failed:'), `the transcript failed: ${d.transcript?.state}`);
-    return d.connection === 'connected' && d;
+    return d.connection === 'connected';
   }, 30_000);
-  assert.ok(!(d.transcript?.state ?? '').startsWith('failed:'));
 });
 
 Then("the transcript says it couldn't be loaded", async function (this: ThreadbearWorld) {
