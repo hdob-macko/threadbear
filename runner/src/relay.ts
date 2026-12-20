@@ -2815,10 +2815,23 @@ export class Relay {
     const picked = own ? (login ? (matched.find((a) => !a.planEnded && !a.signedOut) ?? matched[0]) : (matched.find((a) => a.id === 'claude-main') ?? matched[0])) : undefined;
     const mine = own ? (picked ? [{ ...picked, id: 'claude-main' }] : []) : matched;
     const accounts = mine.map(({ runnerId: _r, ...a }) => ({ ...a, configDir: '' }));
-    const recent = this.deps.remote().threads.filter((t) => t.runnerId === runnerId).sort((a, b) => b.lastActivityAt.localeCompare(a.lastActivityAt))[0];
+    // hwt: the folder offered is the newest open thread's that isn't a temp
+    // folder. On 20 Dec six archived Magpie test threads in /tmp made every
+    // new harry-main thread start in /tmp, though its runner.json says
+    // ~/Projects. With none, '' lets that runner use its own default folder.
+    const threads = this.deps.remote().threads.filter((t) => t.runnerId === runnerId).sort((a, b) => b.lastActivityAt.localeCompare(a.lastActivityAt));
+    const recent = threads[0];
+    const folder = threads.find((t) => !t.archivedAt && t.cwd && !isTempFolder(t.cwd))?.cwd ?? '';
     const usagePools = !box && (this.src().apiVersion ?? 0) >= 101 ? await this.read('relay:remotePools', { runnerId }) : undefined;
-    return { accounts, pools: [], ...(Array.isArray(usagePools) ? { usagePools } : {}), defaults: { cwd: recent?.cwd ?? '', accountId: own ? (accounts[0]?.id ?? 'claude-main') : (recent?.accountId ?? accounts[0]?.id ?? ''), models: {}, efforts: {} } };
+    return { accounts, pools: [], ...(Array.isArray(usagePools) ? { usagePools } : {}), defaults: { cwd: folder, accountId: own ? (accounts[0]?.id ?? 'claude-main') : (recent?.accountId ?? accounts[0]?.id ?? ''), models: {}, efforts: {} } };
   }
+}
+
+// hwt: a scratch folder no new thread should start in by default: /tmp,
+// /var/tmp, macOS's /private/tmp and per-user /var/folders, and Linux's /dev/shm.
+export function isTempFolder(cwd: string): boolean {
+  const p = cwd.replace(/\\/g, '/').replace(/\/+$/, '');
+  return /^(?:\/private)?\/(?:tmp|var\/tmp|var\/folders)(?:\/|$)/.test(p) || /^\/dev\/shm(?:\/|$)/.test(p) || /^[a-z]:\/(?:windows\/)?temp(?:\/|$)/i.test(p) || /\/appdata\/local\/temp(?:\/|$)/i.test(p);
 }
 
 type Share = { access: 'off' | 'link'; slug: string };

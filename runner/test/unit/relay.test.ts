@@ -4,7 +4,7 @@
 // runner's own listeners (sync would mirror them as this runner's).
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { MAX_CARDS, MAX_HELD, MAX_RELAY_SEQ, PICTURE_WAIT_MS, Relay, SCALE, isRelaySeq, mergeTail, relayEvents, type RelayRow, type RelayThreadRow } from '../../src/relay.ts';
+import { MAX_CARDS, MAX_HELD, MAX_RELAY_SEQ, PICTURE_WAIT_MS, Relay, SCALE, isRelaySeq, mergeTail, relayEvents, isTempFolder, type RelayRow, type RelayThreadRow } from '../../src/relay.ts';
 import { ErrorCode, RpcError } from '../../src/protocol.ts';
 import { FakeClock } from '../../src/clock.ts';
 import { nullLogger } from '../../src/log.ts';
@@ -1193,6 +1193,20 @@ test("a new thread there, a folder there and that runner's logins", async () => 
   const logins = await h.relay.logins('mac-mini');
   assert.equal(logins.defaults.cwd, '/Users/b/x');
   assert.deepEqual(logins.accounts, [{ id: 'claude-main', provider: 'claude', title: 'Claude', configDir: '' }]);
+});
+
+// hwt (20 Dec 2026): archived /tmp test threads made every new harry-main thread start in /tmp.
+test("another runner's new threads skip archived and temp-folder threads for their folder", async () => {
+  const h = harness();
+  const base = h.remote.threads[0]!;
+  const row = (threadId: string, cwd: string, ms: number, archived = false): RemoteThread => ({ ...base, threadId, cwd, lastActivityAt: new Date(Date.UTC(2026, 11, 20, 0, 0, ms)).toISOString(), ...(archived ? { archivedAt: 'x' } : {}) });
+  h.remote.threads = [row('old', '/Users/b/x', 1), row('test', '/Users/b/proj', 5, true), row('tmp', '/tmp', 9), row('mac', '/private/var/folders/ab/T/x', 8)];
+  assert.equal((await h.relay.logins('mac-mini')).defaults.cwd, '/Users/b/x');
+  h.remote.threads = [row('tmp', '/tmp/', 9), row('shm', '/dev/shm', 3)];
+  assert.equal((await h.relay.logins('mac-mini')).defaults.cwd, '', "none left: '' so that runner's own default folder is used");
+  for (const [cwd, temp] of [['/tmp', true], ['/var/tmp/a', true], ['/private/tmp', true], ['C:\\Users\\a\\AppData\\Local\\Temp\\x', true], ['/home/harry/Projects', false], ['/Users/b/tmpl', false], ['/srv/tmp', false]] as const) {
+    assert.equal(isTempFolder(cwd), temp, cwd);
+  }
 });
 
 test('an opened tool fills in from its body: its real call, result and diffs, in seqs of their own', () => {
