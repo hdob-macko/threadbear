@@ -8,7 +8,8 @@ import {
   cleanTaskIcons, defaultTaskIcons, getTaskIcons, hwtTaskIconMethods, mergeTaskIcons, saveTaskIcons,
   setThreadTaskIcon, taskIconKey, withTaskIcon, EVENT_INBOX_FOLDERS, type IconRunner, type TaskIcons,
 } from '../../src/hwt/task-icons.ts';
-import type { ThreadStartedBy, ThreadSummary } from '../../src/protocol.ts';
+import { ErrorCode, RpcError, type PermissionMode, type ThreadStartedBy, type ThreadSummary } from '../../src/protocol.ts';
+import { CallerGate, GATED_READS, OUTSIDE_KEY_REFUSED, type CallerGateDeps } from '../../src/rpc-gate.ts';
 
 const ROOT = path.resolve(import.meta.dirname, '../../..');
 
@@ -234,4 +235,154 @@ test('RPC methods: get with the defaults, save broadcasts, threadIcon.set', () =
   m['hwt.threadIcon.set']({ threadId: 't1', key: 'make' });
   assert.equal(f.rec.startedBy?.icon, 'hwt:make');
   assert.throws(() => m['hwt.threadIcon.set']({ threadId: 't1' }));
+});
+
+// ---- what a thread's own key may do with them ------------------------------
+// runner/src/rpc-gate.ts has two hwt lines: hwt.icons.get is open to every
+// thread (kept off Mike's GATED_READS, which rpc-gate.test.ts pins exactly),
+// and a thread may set its own task icon whatever its access. The rest of the
+// icon calls go through Mike's rules: Full access, nothing for a thread an
+// email holds back, and only reads for one the runner can't place. Asked of
+// the gate itself with made-up threads, as rpc-gate.test.ts does; the CLI
+// tests (hwt-task-icons-cli.test.ts) go through a real server and tb.
+
+type GateThread = { title: string; permissionMode?: PermissionMode; live?: PermissionMode; outside?: { source: string } };
+const MODES = ['full', 'auto', 'ask', 'plan'] as const;
+const LIMITED = ['auto', 'ask', 'plan'] as const;
+const MODE_NAME: Record<PermissionMode, string> = { full: 'Full access', auto: 'Auto', ask: 'Ask before edits', plan: 'Plan first' };
+const ME: Record<PermissionMode, string> = { full: 'caller-full-0001', auto: 'caller-auto-0001', ask: 'caller-ask-00001', plan: 'caller-plan-0001' };
+const THEM: Record<PermissionMode, string> = { full: 'target-full-0002', auto: 'target-auto-0002', ask: 'target-ask-00002', plan: 'target-plan-0002' };
+// Saved as Ask, its running turn still on Full.
+const LOWERED = 'caller-lowered-0003';
+// Held back by an email, on Full access and on Ask.
+const HELD = 'caller-held-0004';
+const HELD_ASK = 'caller-held-ask-0005';
+// One nobody has here: deleted, or another runner's.
+const GONE = 'elsewhere-thread-0006';
+// Ones a draining runner still has: held back by an email, and not.
+const KEPT_HELD = 'kept-held-0007';
+const KEPT = 'kept-thread-0008';
+
+function iconGate(): CallerGate {
+  const all: Record<string, GateThread> = {
+    [LOWERED]: { title: 'Lowered', permissionMode: 'ask', live: 'full' },
+    [HELD]: { title: 'Held', permissionMode: 'full', outside: { source: 'email' } },
+    [HELD_ASK]: { title: 'Held on Ask', permissionMode: 'ask', outside: { source: 'email' } },
+  };
+  for (const m of MODES) {
+    all[ME[m]] = { title: `Caller ${m}`, permissionMode: m };
+    all[THEM[m]] = { title: `Target ${m}`, permissionMode: m };
+  }
+  const kept = [
+    { id: KEPT_HELD, title: 'Mail triage', permissionMode: 'auto' as const, outside: { source: 'email' } },
+    { id: KEPT, title: 'Kept', permissionMode: 'auto' as const },
+  ];
+  const remote: NonNullable<CallerGateDeps['remote']> = {
+    owns: (id) => kept.some((k) => k.id === id),
+    authorityMode: () => 'auto',
+    summaries: () => kept,
+  };
+  return new CallerGate({
+    runner: {
+      has: (id) => Object.hasOwn(all, id),
+      get: (id) => all[id]!,
+      accessOf: (id) => all[id]!.live ?? all[id]!.permissionMode ?? 'full',
+    },
+    remote,
+  });
+}
+
+// The refusal a call got: always the not-allowed code.
+function gateRefusal(call: () => unknown, what: string): string {
+  try {
+    call();
+  } catch (e) {
+    if (!(e instanceof RpcError)) throw e;
+    assert.equal(e.code, ErrorCode.notAllowed, what);
+    return e.message;
+  }
+  return assert.fail(`${what} was let through`);
+}
+
+test('gate: every thread reads the icon settings, held back by an email or not, and hwt.icons.get stays off Mike\'s pinned reads', () => {
+  const gate = iconGate();
+  assert.equal(GATED_READS.has('hwt.icons.get'), false, "rpc-gate.test.ts pins Mike's list exactly: our read has its own line");
+  for (const caller of [...Object.values(ME), LOWERED, HELD, HELD_ASK, GONE, KEPT_HELD, KEPT]) {
+    assert.deepEqual(gate.check(caller, 'hwt.icons.get', {}), {}, caller);
+  }
+});
+
+test('gate: saving the icon settings takes Full access, never a held thread, and nothing from one the runner can\'t place', () => {
+  const gate = iconGate();
+  const icons = { mode: 'folder' };
+  assert.deepEqual(gate.check(ME.full, 'hwt.icons.save', { icons }), { icons }, 'Full access saves them as asked');
+  for (const m of LIMITED) {
+    const message = gateRefusal(() => gate.check(ME[m], 'hwt.icons.save', { icons }), m);
+    assert.ok(message.startsWith(`This thread is on ${MODE_NAME[m]}, so calling hwt.icons.save needs the user's OK.`), message);
+    assert.match(message, /Ask them to do it in the app/);
+  }
+  // Saved as Ask, though its turn still runs on Full.
+  assert.match(gateRefusal(() => gate.check(LOWERED, 'hwt.icons.save', { icons }), 'lowered'), /^This thread is on Ask before edits/);
+  for (const held of [HELD, HELD_ASK, KEPT_HELD]) assert.equal(gateRefusal(() => gate.check(held, 'hwt.icons.save', { icons }), held), OUTSIDE_KEY_REFUSED);
+  assert.match(gateRefusal(() => gate.check(GONE, 'hwt.icons.save', { icons }), 'gone'), /isn't one the runner knows now, so it can only read/);
+  assert.match(gateRefusal(() => gate.check(KEPT, 'hwt.icons.save', { icons }), 'kept'), /^This thread is on Auto, so calling hwt\.icons\.save/);
+});
+
+test("gate: a thread sets its own task icon at any access; another thread's takes Full", () => {
+  const gate = iconGate();
+  for (const m of MODES) {
+    assert.deepEqual(gate.check(ME[m], 'hwt.threadIcon.set', { threadId: ME[m], key: 'make' }), { threadId: ME[m], key: 'make' }, `${m}: its own`);
+    assert.deepEqual(gate.check(ME[m], 'hwt.threadIcon.set', { threadId: ME[m], key: '' }), { threadId: ME[m], key: '' }, `${m}: clearing its own`);
+  }
+  for (const target of Object.values(THEM)) assert.deepEqual(gate.check(ME.full, 'hwt.threadIcon.set', { threadId: target, key: 'n8n' }), { threadId: target, key: 'n8n' });
+  for (const m of LIMITED) {
+    for (const target of [THEM.ask, THEM.full, ME.full]) {
+      const message = gateRefusal(() => gate.check(ME[m], 'hwt.threadIcon.set', { threadId: target, key: 'n8n' }), `${m} -> ${target}`);
+      assert.ok(message.startsWith(`This thread is on ${MODE_NAME[m]}, so calling hwt.threadIcon.set needs the user's OK.`), message);
+    }
+    // A call naming no thread isn't its own.
+    gateRefusal(() => gate.check(ME[m], 'hwt.threadIcon.set', { key: 'n8n' }), `${m} with no threadId`);
+  }
+  // Lowered mid-turn: by its saved mode, so its own and no other.
+  assert.deepEqual(gate.check(LOWERED, 'hwt.threadIcon.set', { threadId: LOWERED, key: 'make' }), { threadId: LOWERED, key: 'make' });
+  assert.match(gateRefusal(() => gate.check(LOWERED, 'hwt.threadIcon.set', { threadId: THEM.ask, key: 'make' }), 'lowered'), /^This thread is on Ask before edits/);
+});
+
+test('gate: a thread an email holds back sets no task icon, not even its own', () => {
+  const gate = iconGate();
+  for (const held of [HELD, HELD_ASK, KEPT_HELD]) {
+    for (const threadId of [held, THEM.ask]) {
+      assert.equal(gateRefusal(() => gate.check(held, 'hwt.threadIcon.set', { threadId, key: 'make' }), `${held} -> ${threadId}`), OUTSIDE_KEY_REFUSED);
+    }
+  }
+});
+
+test("gate: a thread this runner can't set an icon on gets nowhere, through the gate or past it", () => {
+  const gate = iconGate();
+  const h = home({});
+  const f = fakeRunner();
+  const m = hwtTaskIconMethods({ home: h, runner: f.r, publish: () => {} });
+  // Another thread's: only reads for a thread the runner can't place.
+  assert.match(gateRefusal(() => gate.check(GONE, 'hwt.threadIcon.set', { threadId: 't1', key: 'make' }), 'gone'), /can only read/);
+  // Its own passes the gate (the own-icon line comes before that check), and
+  // the runner then has no such thread, so nothing changes anywhere.
+  for (const caller of [GONE, KEPT]) {
+    const p = gate.check(caller, 'hwt.threadIcon.set', { threadId: caller, key: 'make' });
+    assert.throws(() => m['hwt.threadIcon.set'](p), (e: unknown) => e instanceof RpcError && e.code === ErrorCode.threadNotFound && /Set its icon on the runner that has it/.test(e.message), caller);
+  }
+  assert.equal(f.rec.startedBy, undefined);
+  assert.equal(f.dirty(), 0);
+});
+
+test('gate: a thread it starts keeps the task icon its tb new gave it, at any access', () => {
+  // tb new --task-icon (task-icons-cli.ts withTaskIcon) puts the key on
+  // startedBy.icon. The gate rewrites who started a thread, and must keep it.
+  const gate = iconGate();
+  for (const m of MODES) {
+    const tool = gate.check(ME[m], 'threads.create', { text: 'x', startedBy: { kind: 'tool', label: 'Event Inbox', icon: 'hwt:make', why: 'From the router' } });
+    assert.deepEqual(tool.startedBy, { kind: 'tool', label: 'Event Inbox', icon: 'hwt:make', why: 'From the router', threadId: ME[m] }, m);
+    const own = gate.check(ME[m], 'threads.create', { text: 'x', startedBy: withTaskIcon({ kind: 'thread', label: 'Agent', threadId: ME[m] }, 'fillout') });
+    assert.deepEqual(own.startedBy, { kind: 'thread', label: 'Agent', threadId: ME[m], icon: 'hwt:fillout' }, m);
+    assert.equal(taskIconKey(own.startedBy as ThreadStartedBy), 'fillout');
+  }
 });
