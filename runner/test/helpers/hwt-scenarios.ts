@@ -19,6 +19,7 @@ import { playInto, type Play } from './routes.ts';
 import { call, load, memoryBackend } from './convex-memory.ts';
 import type { makeHarness } from './fakes.ts';
 import { Relay } from '../../src/relay.ts';
+import type { RemoteThread } from '../../src/thread-index.ts';
 import { nullLogger } from '../../src/log.ts';
 import { AGENT_MESSAGE_PREFIX } from '../../src/protocol.ts';
 import { phoneCommands } from '../../src/handover.ts';
@@ -27,15 +28,15 @@ import { HWT_NOT_HELD, hwtSayNotHeld } from '../../src/hwt/not-held.ts';
 import { EVENT_INBOX_FOLDERS } from '../../src/hwt/task-icons.ts';
 
 type Harness = ReturnType<typeof makeHarness>;
-// What these read of an event, of another Mac's row for a thread (thread-index.ts)
-// and of the phone's.
+// What these read of an event and of the phone's row for a thread.
 type EventRow = { type: string; text?: unknown };
-type ListedRow = { threadId: string; title?: string; archivedAt?: string; startedBy?: { icon?: string } };
 type PhoneRow = { title: string; view?: string; archivedAt?: string; startedBy?: { icon?: string } };
 
 const OWNER = 'owner-key';
 const TOKEN = 'phone-token';
 const RUNNER = 'core0000001';
+// The other Mac that lists this runner's threads.
+const OTHER_MAC = 'mac00000002';
 
 // What a person sees of one thread on one route: its row (title, task icon,
 // whether it's archived) and what's in it (messages, then notes).
@@ -87,15 +88,18 @@ async function hwtWays(play: (p: Play, h: Harness, threadId: string) => void | P
     const events = h.runner.events(id, {}).events as unknown as EventRow[];
     return { title: t.title, icon: t.startedBy?.icon ?? null, archived: Boolean(t.archivedAt), messages: messagesOf(events), notes: notesOf(events) };
   };
-  // The row another Mac's sidebar lists it by (thread-index.ts), and what
-  // opening it there shows, through the relay as the Mac app reads it.
+  // The row another Mac's sidebar lists it by: what that Mac's thread index
+  // reads (sync:otherRunnersThreads, which leaves out deleted rows), asked
+  // as a second runner. Then what opening it there shows, through the relay
+  // as the Mac app reads it, with that row as its thread.
   const viaRelay = async (id: string): Promise<Seen> => {
-    const row = ((await b.ctx.db.query('threadIndex').collect()) as unknown as ListedRow[]).find((r) => r.threadId === id);
+    const listed = (await call(b.ctx, mods.sync!.otherRunnersThreads!, { key: OWNER, runnerId: OTHER_MAC })) as { threads: RemoteThread[] };
+    const row = listed.threads.find((r) => r.threadId === id);
+    assert.ok(row, `another Mac doesn't list thread ${id}`);
     const at = new Date(h.clock.now()).toISOString();
-    const remote = () => ({ runners: [{ id: RUNNER, name, online: true, lastSeenAt: at }], threads: [{ runnerId: RUNNER, threadId: id, title: String(row?.title ?? ''), cwd: '/x', accountId: 'a', provider: 'claude', status: 'idle', needsYou: false, unread: true, preview: '', createdAt: at, lastActivityAt: at }] });
     const relay = new Relay({
       source: () => ({ key: OWNER, post: post as never, apiVersion: 999, download: async () => new Uint8Array() }),
-      remote,
+      remote: () => ({ runners: [{ id: RUNNER, name, online: true, lastSeenAt: at }], threads: [row] }),
       subscribed: () => false,
       publish: () => {},
       clock: h.clock,
@@ -105,16 +109,20 @@ async function hwtWays(play: (p: Play, h: Harness, threadId: string) => void | P
     await relay.call(id, 'threads.events', { threadId: id });
     h.clock.advance(5000);
     const { events } = (await relay.call(id, 'threads.events', { threadId: id })) as { events: EventRow[] };
-    return { title: String(row?.title ?? ''), icon: row?.startedBy?.icon ?? null, archived: Boolean(row?.archivedAt), messages: messagesOf(events), notes: notesOf(events) };
+    return { title: row.title, icon: row.startedBy?.icon ?? null, archived: Boolean(row.archivedAt), messages: messagesOf(events), notes: notesOf(events) };
   };
+  // The phone and the website: the thread's row (phone:thread), and its
+  // messages as they read them, from the page (phone:messages, with tool rows
+  // and notes, as the iPhone app asks), not phone:thread's own copy.
   const viaPhone = async (id: string): Promise<Seen> => {
-    const r = (await call(b.ctx, mods.phone!.thread!, { token: TOKEN, threadId: id })) as { thread: PhoneRow; messages: { role: 'user' | 'assistant'; text: string }[] };
-    const page = (await call(b.ctx, mods.phone!.messages!, { token: TOKEN, threadId: id, notes: true })) as { messages: { role: string; text: string }[] };
+    const { thread } = (await call(b.ctx, mods.phone!.thread!, { token: TOKEN, threadId: id })) as { thread: PhoneRow };
+    const page = (await call(b.ctx, mods.phone!.messages!, { token: TOKEN, threadId: id, tools: true, notes: true })) as { messages: { role: string; text: string }[]; hasMore: boolean };
+    assert.equal(page.hasMore, false, 'the whole thread on one page');
     return {
-      title: String(r.thread.title),
-      icon: r.thread.startedBy?.icon ?? null,
-      archived: r.thread.view === 'archived' || Boolean(r.thread.archivedAt),
-      messages: r.messages.map((m) => ({ role: m.role, text: m.text })),
+      title: thread.title,
+      icon: thread.startedBy?.icon ?? null,
+      archived: thread.view === 'archived' || Boolean(thread.archivedAt),
+      messages: page.messages.flatMap((m) => (m.role === 'user' || m.role === 'assistant' ? [{ role: m.role, text: m.text }] : [])),
       notes: page.messages.filter((m) => m.role === 'note').map((m) => m.text),
     };
   };

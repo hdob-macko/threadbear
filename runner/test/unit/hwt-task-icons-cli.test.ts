@@ -51,7 +51,8 @@ async function serve() {
     });
     p.stdout.on('data', (d) => (out += d));
     p.stderr.on('data', (d) => (err += d));
-    return new Promise<{ code: number | null; out: string; err: string }>((r) => p.once('exit', (code) => r({ code, out, err })));
+    // close, not exit: by then stdout and stderr have both been read to the end.
+    return new Promise<{ code: number | null; out: string; err: string }>((r) => p.once('close', (code) => r({ code, out, err })));
   };
   const thread = (mode: PermissionMode, title: string = mode) => h.runner.create({ text: title, accountId: 'claude-3', permissionMode: mode }).thread;
   const icon = (id: string) => h.runner.get(id).startedBy?.icon;
@@ -212,14 +213,16 @@ test('inside a thread, tb icon self sets its task icon with its own key, notes a
   }
 });
 
-test('tb icon self outside a thread, or with nothing to set, says how it is used', async () => {
+// Only these two: tb icon with a thread and no key clears that thread's icon
+// (task-icons-cli.ts takes a missing key as "none"), so it isn't here.
+test('tb icon self outside a thread says it only works inside one, and tb icon naming no thread says how it is used', async () => {
   const s = await serve();
   try {
-    const [self, none] = await Promise.all([s.tb(['icon', 'self', 'make']), s.tb(['icon'])]);
+    const [self, noThread] = await Promise.all([s.tb(['icon', 'self', 'make']), s.tb(['icon'])]);
     assert.equal(self.code, 1);
     assert.match(self.err, /tb icon self only works inside a Threadbear thread \(THREADBEAR_THREAD_ID is not set\)/);
-    assert.equal(none.code, 1);
-    assert.match(none.err, /^Usage: tb icon <threadId\|self> <key>/m);
+    assert.equal(noThread.code, 1);
+    assert.match(noThread.err, /^Usage: tb icon <threadId\|self> <key>/m);
   } finally {
     await s.server.close();
   }

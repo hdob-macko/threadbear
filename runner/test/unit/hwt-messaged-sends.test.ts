@@ -15,8 +15,9 @@ const FAR = 'ba5bb5ec-15bf-4382-9812-2b0fe15f4087';
 const OTHER = 'c0ffee01-aaaa-4bbb-8ccc-000000000001';
 const HINT = /Your reply as this turn ends is passed back/;
 
-// primary: as a draining runner's tools have it (main.ts remoteControl), the
-// other runners' threads through the primary's link (handover.ts primaryRemote).
+// primary: the other runners' threads through the primary runner's link
+// (handover.ts primaryRemote), the remote control main.ts gives a draining
+// runner's tools; `link` keeps each call passed on to the primary.
 function setup(opts: { watchReply?: RemoteControl['watchReply']; failSend?: boolean; first?: string; primary?: true } = {}) {
   const h = makeHarness();
   const { thread: me } = h.runner.create({ text: opts.first ?? 'Ask the cloud box', accountId: 'claude-3' });
@@ -27,11 +28,12 @@ function setup(opts: { watchReply?: RemoteControl['watchReply']; failSend?: bool
     threads: [{ runnerId: 'cloud', threadId: FAR, title: 'Rust port', cwd: '/root', accountId: 'claude-main', provider: 'claude', status: 'idle', needsYou: false, unread: false, preview: '', createdAt: at, lastActivityAt: at }],
   };
   const sent: string[] = [];
+  const link: { method: string; params: Record<string, unknown> }[] = [];
   const remote: RemoteControl = opts.primary
     ? primaryRemote({
         call: async <T,>(method: string, p?: unknown) => {
           if (method === 'remoteThreads.list') return list as T;
-          sent.push(String((p as { text?: unknown }).text));
+          link.push({ method, params: (p ?? {}) as Record<string, unknown> });
           return {} as T;
         },
       })
@@ -49,7 +51,7 @@ function setup(opts: { watchReply?: RemoteControl['watchReply']; failSend?: bool
     const r = (await tools.find((x) => x.name === 'send_message')!.handler({ threadId, text: 'How far did it get?' } as never, {})) as { content: { text: string }[]; isError?: boolean };
     return { text: r.content.map((c) => c.text).join('\n'), error: Boolean(r.isError) };
   };
-  return { sent, send };
+  return { sent, link, send };
 }
 
 test('a send whose watch is made carries the reply hint, and a send that fails undoes it', async () => {
@@ -73,18 +75,22 @@ test('a thread already watched for another thread here: the sender is told where
   assert.doesNotMatch(s.sent[0]!, HINT);
 });
 
-// 19 Dec review, test gaps: "no watch on a draining runner". Its far reports
-// have stopped (main.ts, FarReports active), so nothing would pass a reply
-// back: the message goes through the primary without the line saying one
-// comes, and the sender isn't told otherwise.
-test('from a draining runner the message goes through the primary, with no watch and no hint', async () => {
+// 19 Dec review, test gaps: "no watch on a draining runner". A draining
+// runner's tools reach other runners' threads through the primary: main.ts
+// (remoteControl) hands them primaryRemote, which this uses; that choice,
+// inside main(), isn't reachable from a unit test. Its far reports have
+// stopped (main.ts, FarReports active), so nothing would pass a reply back:
+// the message goes to the primary as that thread's threads.send, an agent's,
+// without the line saying a reply comes, and the sender isn't told otherwise.
+test("through the primary, as a draining runner sends, the message goes as that thread's send, with no watch and no hint", async () => {
   const s = setup({ primary: true });
   const r = await s.send(FAR);
   assert.equal(r.error, false, r.text);
   assert.equal(r.text, 'Sent to ba5bb5ec "Rust port" on Cloud.');
-  assert.equal(s.sent.length, 1);
-  assert.ok(s.sent[0]!.endsWith('How far did it get?'), s.sent[0]);
-  assert.doesNotMatch(s.sent[0]!, HINT);
+  assert.deepEqual(s.link.map((c) => [c.method, c.params.threadId, c.params.notOwner]), [['threads.send', FAR, true]]);
+  const text = String(s.link[0]!.params.text);
+  assert.ok(text.startsWith(AGENT_MESSAGE_PREFIX) && text.endsWith('\n\nHow far did it get?'), text);
+  assert.doesNotMatch(text, HINT);
 });
 
 test("a watch that can't be made leaves the send going, without the hint", async () => {
