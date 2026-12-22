@@ -636,8 +636,20 @@ function formatUpdate(u: NonNullable<RunnerStatus['update']>, now: number): stri
         const opens = u.windowOpensAt ? `, which opens in ${duration(Math.max(0, Date.parse(u.windowOpensAt) - now))}` : '';
         return `${label}: main${at} is newer, waiting for the update window (${u.waitingForWindow})${opens}${checked}. tb updates now updates straight away.`;
       }
+      if (u.hostWait) return `${label}: ${hostWaitWords(u.hostWait, u.commit)}`;
       return `${label}: up to date${at}${checked}${u.windowProblem ? ` (${u.windowProblem})` : ''}`;
   }
+}
+
+// Main's build waiting for a check host (update.ts hostWait), which read as
+// up to date for up to 6 hours before 21 Dec 2026.
+export function hostWaitWords(w: { since: string; until: string; hosts: string[] }, commit?: string): string {
+  const time = (iso: string) => new Date(iso).toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' });
+  const h = w.hosts;
+  const who = h.length === 0 ? 'a check host' : h.length === 1 ? h[0] : `${h.slice(0, -1).join(', ')} or ${h[h.length - 1]}`;
+  const none = h.length === 1 ? "it hasn't" : h.length === 2 ? 'neither has' : 'none has';
+  const at = commit ? ` at ${commit.slice(0, 7)}` : '';
+  return `waiting for ${who} to check main${at} (${none} been free since ${time(w.since)}; it keeps trying until ${time(w.until)}, then says the update failed)`;
 }
 
 // Mike's runner, when GitHub's checks keep main's tip from being today's

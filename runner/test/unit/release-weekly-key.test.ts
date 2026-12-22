@@ -270,21 +270,16 @@ test("the release key signs instead until forks have the check, when the weekly 
 test("Mike's runner signs with the weekly key while its local day isn't UTC's, naming it UTC's", async (t) => {
   const w = world();
   readyToDelegate(w);
-  // In Perth's zone, whatever this machine's: in Greenwich's (this Mac's, in
-  // winter) no moment has a local day other than UTC's, and the test used to
-  // end here having tested nothing.
-  const zone = process.env.TZ;
-  process.env.TZ = 'Australia/Perth';
+  // Exercise the Perth morning even on a check host running in UTC.
+  const originalZone = process.env.TZ;
   t.after(() => {
-    if (zone === undefined) delete process.env.TZ;
-    else process.env.TZ = zone;
+    if (originalZone === undefined) delete process.env.TZ;
+    else process.env.TZ = originalZone;
   });
-  // A moment whose local day isn't UTC's: 23:30 UTC east of Greenwich, 00:30
-  // UTC west, a day or two back.
-  const off = new Date().getTimezoneOffset();
-  assert.ok(off < 0, `Perth is east of Greenwich, got ${off}`);
-  const d = new Date(Date.now() - 2 * 24 * 60 * 60_000);
-  const at = Date.UTC(d.getUTCFullYear(), d.getUTCMonth(), d.getUTCDate(), off < 0 ? 23 : 0, 30);
+  process.env.TZ = 'Australia/Perth';
+  const morning = new Date(Date.now() - 2 * 24 * 60 * 60_000);
+  const at = morning.setUTCHours(23, 30, 0, 0);
+  assert.notEqual(morning.getDate(), morning.getUTCDate());
   // Committed a couple of hours before, so main has settled by then.
   fs.writeFileSync(path.join(w.mike, 'b.txt'), 'Newer work');
   git(w.mike, 'add', 'b.txt');
