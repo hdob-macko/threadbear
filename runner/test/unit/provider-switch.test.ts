@@ -332,9 +332,9 @@ test('who changed it is told apart: the Mac app, tb, the main Mac, the phone, an
     [{ threadId: thread.id, accountId: 'claude-3', changedBy: { kind: 'mac', device: 'tb' } }, / · from tb on the command line · /],
     [{ threadId: thread.id, accountId: 'claude-main', changedBy: { kind: 'mac', device: 'main Mac' } }, / · from the main Mac · /],
     [{ threadId: thread.id, accountId: 'claude-3', changedBy: { kind: 'phone' } }, / · from the phone or website · /],
-    [{ threadId: thread.id, accountId: 'claude-main', byAgent: true, changedBy: { kind: 'agent', threadId: other } }, / · by an agent in thread b7c41e2a · /],
-    [{ threadId: thread.id, accountId: 'claude-3', byAgent: true, changedBy: { kind: 'agent', threadId: thread.id } }, / · by this thread's agent · /],
-    [{ threadId: thread.id, accountId: 'claude-main', byAgent: true }, / · by an agent · /],
+    [{ threadId: thread.id, accountId: 'claude-main', byAgent: true, changedBy: { kind: 'agent', threadId: other } }, /^Login changed by an agent in thread b7c41e2a on /],
+    [{ threadId: thread.id, accountId: 'claude-3', byAgent: true, changedBy: { kind: 'agent', threadId: thread.id } }, /^Login changed by this thread’s agent on /],
+    [{ threadId: thread.id, accountId: 'claude-main', byAgent: true }, /^Login changed by an agent on /],
     [{ threadId: thread.id, accountId: 'claude-3' }, / · by Threadbear · /],
   ];
   for (const [p] of moves) h.runner.update(p);
